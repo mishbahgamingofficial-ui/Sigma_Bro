@@ -405,5 +405,22 @@ has no custom buttons and no UID submissions (it pre-dates both), and
 its `button_forwards` (hack/prediction) are dead — that system was
 removed, so those entries are ignored on restore.
 
+## MySQL mode (permanent database, branch `mysql-migration`)
+
+SQLite is the default. Set `MYSQL_HOST`, `MYSQL_DATABASE`, `MYSQL_USER`
+(`MYSQL_PASSWORD`, `MYSQL_PORT=3306`) and the bot uses MySQL instead —
+same code, same behaviour, data survives deploys. Without those vars it
+keeps using `bot_data.db`, so rollback is just removing the env vars.
+The MySQL database must allow remote access from Render (Hostinger:
+Remote MySQL → Any Host `%`). Tables are `utf8mb4` /
+`utf8mb4_unicode_ci`, ids are `BIGINT`. Cutover: deploy the branch,
+then restore a fresh backup JSON into MySQL (`/restore` in the bot) —
+the restore is batched, a ~5,300-user backup takes ~75s over the
+Render→Hostinger link. Note the link is slow (~0.5s round trip), so
+each bot DB operation costs ~1s; the bot still works, just less snappy
+than on local SQLite. Tests: `python -m unittest discover -s tests`
+(SQLite, 245 tests); `SIGMA_TEST_MYSQL=1` + `MYSQL_*` runs
+`tests/test_mysql.py` against a real MySQL/MariaDB.
+
 Source: transferred from `mishbahgamingofficial-ui/Arsh_admin` (only the
 necessary bot files — `index.html` and the Pages workflow were left out).

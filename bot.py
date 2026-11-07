@@ -1319,6 +1319,455 @@ ADMIN_IDS = list(ROOT_ADMINS)
 # ------------------ DATABASE & STATE ------------------
 DB_PATH = Path("bot_data.db")
 
+# ------------------ DATABASE BACKEND (SQLite / MySQL) ------------------
+# All data lives behind get_connection(). SQLite (bot_data.db) is the
+# default and behaves exactly as before. When MYSQL_* env vars are set
+# (Hostinger MySQL: MYSQL_HOST, MYSQL_PORT=3306, MYSQL_DATABASE,
+# MYSQL_USER, MYSQL_PASSWORD) the same code talks to MySQL instead.
+# The switch is read lazily on every get_connection() call so tests
+# can flip it, and the SQLite path is never touched by the MySQL code.
+#
+# MySQL notes (why this shape):
+# - One small wrapper translates the SQLite-flavoured SQL the code
+#   already writes (? placeholders, INSERT OR REPLACE / OR IGNORE)
+#   into MySQL at a single choke point, instead of touching 40+
+#   call sites. The SQLite path never sees the translation.
+# - mysql-connector-python connection POOL (2 warm connections):
+#   every call site borrows one per operation, so without a pool
+#   each tiny query would pay a fresh TCP + auth round trip to
+#   Hostinger (Render -> Hostinger is a network hop; measured
+#   ~0.5s RTT from this VM, ~1.8s per fresh connection). The pool
+#   keeps connections warm; pool_reset_session is OFF because the
+#   reset costs an extra ~1.5s per borrow on this link and the code
+#   never leaves session state behind (every `with` block commits
+#   or rolls back). A stale connection (server-side wait_timeout)
+#   is detected and retried once.
+# - All id/hash columns are BIGINT in MySQL: Telegram ids and
+#   access_hashes exceed 32-bit INT. TEXT stays TEXT (utf8mb4, so
+#   emoji / premium-emoji text stores correctly). The only columns
+#   that cannot stay TEXT are the keyed ones (MySQL forbids UNIQUE /
+#   PRIMARY KEY on TEXT without a length): settings.key,
+#   auto_replies.keyword -> VARCHAR(191), custom_buttons.name ->
+#   VARCHAR(64) (names are capped at 30 chars in code). With the
+#   utf8mb4_unicode_ci collation those UNIQUEs stay case-insensitive,
+#   as the button-name rule requires.
+# - `key` is a reserved word in MySQL, so the settings SQL quotes it
+#   with backticks — SQLite accepts backticks as identifier quotes
+#   too, so that SQL is identical in both modes.
+MYSQL_TABLES = (
+    "users", "messages", "settings", "auto_replies", "admins", "banned",
+    "uid_submissions", "custom_buttons", "custom_button_messages",
+    "support_tickets", "support_ticket_messages", "button_click_events",
+)
+
+# MySQL DDL, mirroring the SQLite CREATE TABLEs in init_db()
+# (INTEGER -> BIGINT, AUTOINCREMENT -> AUTO_INCREMENT, keyed TEXT ->
+# VARCHAR, everything utf8mb4 / utf8mb4_unicode_ci).
+_MYSQL_DDL = {
+    "users": (
+        "CREATE TABLE IF NOT EXISTS users ("
+        "user_id BIGINT NOT NULL PRIMARY KEY, access_hash BIGINT NOT NULL, "
+        "blocked BIGINT DEFAULT 0, joined_date TEXT, "
+        "referred_by BIGINT DEFAULT 0, referrals BIGINT DEFAULT 0, "
+        "last_seen TEXT, vip BIGINT DEFAULT 0, "
+        "tier TEXT DEFAULT 'none') "
+        "DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci"
+    ),
+    "messages": (
+        "CREATE TABLE IF NOT EXISTS messages ("
+        "step BIGINT NOT NULL PRIMARY KEY, msg_type TEXT, text TEXT, "
+        "msg_id BIGINT, from_chat BIGINT) "
+        "DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci"
+    ),
+    "settings": (
+        "CREATE TABLE IF NOT EXISTS settings ("
+        "`key` VARCHAR(191) NOT NULL PRIMARY KEY, value TEXT) "
+        "DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci"
+    ),
+    "auto_replies": (
+        "CREATE TABLE IF NOT EXISTS auto_replies ("
+        "keyword VARCHAR(191) NOT NULL PRIMARY KEY, response TEXT) "
+        "DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci"
+    ),
+    "admins": (
+        "CREATE TABLE IF NOT EXISTS admins ("
+        "user_id BIGINT NOT NULL PRIMARY KEY) "
+        "DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci"
+    ),
+    "banned": (
+        "CREATE TABLE IF NOT EXISTS banned ("
+        "user_id BIGINT NOT NULL PRIMARY KEY) "
+        "DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci"
+    ),
+    "uid_submissions": (
+        "CREATE TABLE IF NOT EXISTS uid_submissions ("
+        "id BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY, "
+        "telegram_id BIGINT NOT NULL, uid TEXT NOT NULL, "
+        "status TEXT DEFAULT 'pending', created_at TEXT NOT NULL) "
+        "DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci"
+    ),
+    "custom_buttons": (
+        "CREATE TABLE IF NOT EXISTS custom_buttons ("
+        "id BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY, "
+        "name VARCHAR(64) NOT NULL UNIQUE, text TEXT NOT NULL, "
+        "style TEXT NOT NULL DEFAULT 'blue', "
+        "created_by BIGINT NOT NULL DEFAULT 0, created_at TEXT NOT NULL, "
+        "icon BIGINT, entities_json TEXT NOT NULL DEFAULT '[]', "
+        "name_entities_json TEXT NOT NULL DEFAULT '[]', "
+        "clicks BIGINT NOT NULL DEFAULT 0, live_from TEXT, live_until TEXT) "
+        "DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci"
+    ),
+    "custom_button_messages": (
+        "CREATE TABLE IF NOT EXISTS custom_button_messages ("
+        "id BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY, "
+        "button_id BIGINT NOT NULL, position BIGINT NOT NULL, "
+        "text TEXT NOT NULL, entities_json TEXT NOT NULL DEFAULT '[]', "
+        "media_json TEXT NOT NULL DEFAULT '', "
+        "UNIQUE KEY uq_button_position (button_id, position)) "
+        "DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci"
+    ),
+    "support_tickets": (
+        "CREATE TABLE IF NOT EXISTS support_tickets ("
+        "id BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY, "
+        "user_id BIGINT NOT NULL, status TEXT NOT NULL DEFAULT 'open', "
+        "created_at TEXT NOT NULL, closed_at TEXT, last_message_at TEXT) "
+        "DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci"
+    ),
+    "support_ticket_messages": (
+        "CREATE TABLE IF NOT EXISTS support_ticket_messages ("
+        "id BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY, "
+        "ticket_id BIGINT NOT NULL, sender TEXT NOT NULL, "
+        "text TEXT NOT NULL, created_at TEXT NOT NULL) "
+        "DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci"
+    ),
+    "button_click_events": (
+        "CREATE TABLE IF NOT EXISTS button_click_events ("
+        "id BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY, "
+        "button_id BIGINT NOT NULL, user_id BIGINT NOT NULL, "
+        "user_name TEXT NOT NULL DEFAULT '', clicked_at TEXT NOT NULL) "
+        "DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci"
+    ),
+}
+
+_MYSQL_POOL = None
+
+
+def mysql_enabled() -> bool:
+    """True when the MYSQL_* env vars point at a server. The password
+    may be empty; host / database / user must be set."""
+    return bool(
+        os.environ.get("MYSQL_HOST")
+        and os.environ.get("MYSQL_DATABASE")
+        and os.environ.get("MYSQL_USER")
+    )
+
+
+def _mysql_config() -> dict:
+    return {
+        "host": os.environ.get("MYSQL_HOST", ""),
+        "port": int(os.environ.get("MYSQL_PORT", "3306") or 3306),
+        "database": os.environ.get("MYSQL_DATABASE", ""),
+        "user": os.environ.get("MYSQL_USER", ""),
+        "password": os.environ.get("MYSQL_PASSWORD", ""),
+        "charset": "utf8mb4",
+        "collation": "utf8mb4_unicode_ci",
+        "autocommit": False,
+        # 30s: the VM -> Hostinger link stalls occasionally (a 10s
+        # timeout tripped during pool creation in testing).
+        "connection_timeout": 30,
+    }
+
+
+def _get_mysql_pool():
+    global _MYSQL_POOL
+    if _MYSQL_POOL is None:
+        import mysql.connector.pooling as _pooling
+
+        _MYSQL_POOL = _pooling.MySQLConnectionPool(
+            pool_name="sigma_bro",
+            pool_size=2,
+            pool_reset_session=False,
+            **_mysql_config(),
+        )
+    return _MYSQL_POOL
+
+
+def _reset_mysql_pool() -> None:
+    """Drop the cached pool (tests only — forces a fresh pool, e.g.
+    after the MYSQL_* env vars change)."""
+    global _MYSQL_POOL
+    _MYSQL_POOL = None
+
+
+def _translate_sql(sql: str) -> str:
+    """SQLite-flavoured SQL -> MySQL. Only applied in MySQL mode.
+    - `?` placeholders -> `%s`, but only outside single-quoted
+      string literals (a `?` inside '...' is data, not a param).
+    - INSERT OR REPLACE -> REPLACE INTO (same upsert semantics here:
+      no foreign keys, PK/UNIQUE conflict replaces the row).
+    - INSERT OR IGNORE -> INSERT IGNORE INTO."""
+    sql = re.sub(r"(?i)\bINSERT\s+OR\s+REPLACE\b", "REPLACE", sql)
+    sql = re.sub(r"(?i)\bINSERT\s+OR\s+IGNORE\b", "INSERT IGNORE", sql)
+    out = []
+    in_str = False
+    i = 0
+    while i < len(sql):
+        ch = sql[i]
+        if in_str:
+            out.append(ch)
+            if ch == "'":
+                if i + 1 < len(sql) and sql[i + 1] == "'":
+                    out.append("'")
+                    i += 2
+                    continue
+                in_str = False
+        elif ch == "'":
+            in_str = True
+            out.append(ch)
+        elif ch == "?":
+            out.append("%s")
+        else:
+            out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+class _MySQLCursor:
+    """mysql-connector cursor with the sqlite3-cursor API the code
+    uses: execute / executemany / fetchone / fetchall / lastrowid.
+    Translates SQL, maps duplicate-key errors to
+    sqlite3.IntegrityError (the one error type call sites catch),
+    and retries once when the server dropped an idle pooled
+    connection (2006/2013/2055)."""
+
+    _GONE_AWAY = (2006, 2013, 2055)
+
+    def __init__(self, conn):
+        self._conn = conn  # _MySQLConnection
+        self._cur = conn._cnx.cursor()
+
+    def _reconnect(self):
+        try:
+            self._cur.close()
+        except Exception:
+            pass
+        self._conn._reacquire()
+        self._cur = self._conn._cnx.cursor()
+
+    def execute(self, sql, params=None):
+        import mysql.connector as _mc
+
+        sql = _translate_sql(sql)
+        try:
+            self._cur.execute(sql, params)
+        except _mc.errors.IntegrityError as exc:
+            raise sqlite3.IntegrityError(str(exc)) from exc
+        except _mc.errors.OperationalError as exc:
+            if exc.errno in self._GONE_AWAY:
+                self._reconnect()
+                try:
+                    self._cur.execute(sql, params)
+                except _mc.errors.IntegrityError as exc2:
+                    raise sqlite3.IntegrityError(str(exc2)) from exc2
+            else:
+                raise
+        return self
+
+    def executemany(self, sql, seq_of_params):
+        import mysql.connector as _mc
+
+        sql = _translate_sql(sql)
+        try:
+            self._cur.executemany(sql, seq_of_params)
+        except _mc.errors.IntegrityError as exc:
+            raise sqlite3.IntegrityError(str(exc)) from exc
+        except _mc.errors.OperationalError as exc:
+            if exc.errno in self._GONE_AWAY:
+                self._reconnect()
+                try:
+                    self._cur.executemany(sql, seq_of_params)
+                except _mc.errors.IntegrityError as exc2:
+                    raise sqlite3.IntegrityError(str(exc2)) from exc2
+            else:
+                raise
+        return self
+
+    def fetchone(self):
+        return self._cur.fetchone()
+
+    def fetchall(self):
+        return self._cur.fetchall()
+
+    @property
+    def lastrowid(self):
+        return self._cur.lastrowid
+
+    def close(self):
+        self._cur.close()
+
+
+class _MySQLConnection:
+    """Pooled MySQL connection with the sqlite3-connection API the
+    code uses: execute / cursor / executescript / commit / rollback /
+    close, and the `with` protocol (commit on clean exit, rollback on
+    exception — same as sqlite3). Closing returns the connection to
+    the pool instead of dropping the TCP session."""
+
+    def __init__(self, cnx):
+        self._cnx = cnx
+
+    def _reacquire(self):
+        try:
+            self._cnx.close()
+        except Exception:
+            pass
+        self._cnx = _get_mysql_pool().get_connection()
+
+    def cursor(self):
+        return _MySQLCursor(self)
+
+    def execute(self, sql, params=None):
+        return self.cursor().execute(sql, params)
+
+    def executemany(self, sql, seq_of_params):
+        return self.cursor().executemany(sql, seq_of_params)
+
+    def executescript(self, sql):
+        # DDL only in this codebase; split on ';' (no statement here
+        # contains a ';' inside a string literal).
+        cur = self.cursor()
+        for stmt in sql.split(";"):
+            if stmt.strip():
+                cur.execute(stmt)
+        return cur
+
+    def commit(self):
+        self._cnx.commit()
+
+    def rollback(self):
+        self._cnx.rollback()
+
+    def close(self):
+        self._cnx.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        try:
+            if exc_type is None:
+                self._cnx.commit()
+            else:
+                self._cnx.rollback()
+        finally:
+            self._cnx.close()
+        return False
+
+
+def get_connection():
+    """Open a DB connection: MySQL (pooled) when MYSQL_* is set,
+    else SQLite on DB_PATH exactly as before. Every call site uses
+    `with get_connection() as conn:`; in SQLite mode the returned
+    object is a plain sqlite3 connection, in MySQL mode it is a
+    _MySQLConnection with the same API."""
+    if mysql_enabled():
+        # Connect-time stalls happen on this link (read timeouts
+        # during the handshake); retry once with a fresh pool before
+        # giving up. Retrying a *connect* is always safe — unlike
+        # retrying a query, nothing has executed yet.
+        try:
+            return _MySQLConnection(_get_mysql_pool().get_connection())
+        except Exception:
+            import mysql.connector as _mc
+
+            _reset_mysql_pool()
+            try:
+                return _MySQLConnection(_get_mysql_pool().get_connection())
+            except _mc.errors.Error:
+                raise
+    return sqlite3.connect(str(DB_PATH))
+
+
+def table_columns(conn, table: str) -> set:
+    """Column names of `table`: PRAGMA table_info in SQLite mode,
+    INFORMATION_SCHEMA in MySQL mode. Replaces the 9 inline PRAGMA
+    calls (SQLite-only) so migrations work on both backends."""
+    if mysql_enabled():
+        rows = conn.execute(
+            "SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS "
+            "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ?",
+            (table,),
+        ).fetchall()
+        return {row[0] for row in rows}
+    rows = conn.execute(f"PRAGMA table_info({table})").fetchall()
+    return {row[1] for row in rows}
+
+
+def _ddl_for(table: str, sqlite_ddl: str) -> str:
+    """The CREATE TABLE for `table`: the MySQL DDL in MySQL mode,
+    the original SQLite DDL otherwise."""
+    return _MYSQL_DDL[table] if mysql_enabled() else sqlite_ddl
+
+
+def _ddl_col_def(sqlite_def: str) -> str:
+    """A migration column definition for the active backend:
+    INTEGER -> BIGINT in MySQL (Telegram ids/hashes exceed 32-bit),
+    unchanged in SQLite mode."""
+    if not mysql_enabled():
+        return sqlite_def
+    return re.sub(r"\bINTEGER\b", "BIGINT", sqlite_def)
+
+
+def list_tables() -> set:
+    """All table names in the active database (tests + diagnostics):
+    sqlite_master in SQLite mode, INFORMATION_SCHEMA in MySQL mode."""
+    with get_connection() as conn:
+        if mysql_enabled():
+            rows = conn.execute(
+                "SELECT TABLE_NAME FROM INFORMATION_SCHEMA.TABLES "
+                "WHERE TABLE_SCHEMA = DATABASE()"
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            ).fetchall()
+        return {row[0] for row in rows}
+
+
+def drop_all_tables() -> None:
+    """Drop all 12 app tables (tests only — gives the MySQL-mode
+    suite a fresh DB per test class, the way a temp SQLite file does
+    in SQLite mode)."""
+    with get_connection() as conn:
+        for table in MYSQL_TABLES:
+            conn.execute(f"DROP TABLE IF EXISTS {table}")
+
+
+def _bulk_execute(conn, sql, rows, chunk=100):
+    """Insert many rows with one multi-row statement per chunk.
+    `sql` is a single-row INSERT/REPLACE statement, `rows` a list of
+    param tuples. Rewritten per chunk as
+    "<prefix> VALUES (...), (...), ...". Valid in both SQLite and
+    MySQL (the wrapper translates ? -> %s in MySQL mode).
+    Why: one round trip per row over a ~0.5s link would make the
+    5,331-user restore take over an hour; chunked multi-row does it
+    in ~50 statements. Chunk 100 keeps the param count (<=900) under
+    even old SQLite's 999-variable limit."""
+    if not rows:
+        return
+    s = sql.strip()
+    m = re.search(r"(?i)\bVALUES\b\s*(\([^)]*\))\s*$", s)
+    if not m:
+        for row in rows:
+            conn.execute(sql, row)
+        return
+    prefix, group = s[: m.start(1)], m.group(1)
+    for i in range(0, len(rows), chunk):
+        part = rows[i : i + chunk]
+        stmt = prefix + ", ".join([group] * len(part))
+        params = tuple(v for row in part for v in row)
+        conn.execute(stmt, params)
+
 tracked_users: dict[int, int] = {}
 blocked_users: set[int] = set()
 banned_users: set[int] = set()
@@ -1574,97 +2023,100 @@ async def play_animation(
 
 # ------------------ DATABASE ENGINE ------------------
 def init_db():
-    with sqlite3.connect(str(DB_PATH)) as conn:
-        conn.executescript(
-            """
-            CREATE TABLE IF NOT EXISTS users (
-                user_id INTEGER PRIMARY KEY,
-                access_hash INTEGER NOT NULL,
-                blocked INTEGER DEFAULT 0,
-                joined_date TEXT,
-                referred_by INTEGER DEFAULT 0,
-                referrals INTEGER DEFAULT 0,
-                last_seen TEXT,
-                vip INTEGER DEFAULT 0
-            );
-            CREATE TABLE IF NOT EXISTS messages (
-                step INTEGER PRIMARY KEY,
-                msg_type TEXT,
-                text TEXT,
-                msg_id INTEGER,
-                from_chat INTEGER
-            );
-            CREATE TABLE IF NOT EXISTS settings (
-                key TEXT PRIMARY KEY,
-                value TEXT
-            );
-            CREATE TABLE IF NOT EXISTS auto_replies (
-                keyword TEXT PRIMARY KEY,
-                response TEXT
-            );
-            CREATE TABLE IF NOT EXISTS admins (
-                user_id INTEGER PRIMARY KEY
-            );
-            CREATE TABLE IF NOT EXISTS banned (
-                user_id INTEGER PRIMARY KEY
-            );
-            CREATE TABLE IF NOT EXISTS uid_submissions (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                telegram_id INTEGER NOT NULL,
-                uid TEXT NOT NULL,
-                status TEXT DEFAULT 'pending',
-                created_at TEXT NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS custom_buttons (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                name TEXT UNIQUE NOT NULL,
-                text TEXT NOT NULL,
-                style TEXT NOT NULL DEFAULT 'blue',
-                created_by INTEGER NOT NULL DEFAULT 0,
-                created_at TEXT NOT NULL,
-                icon INTEGER,
-                entities_json TEXT NOT NULL DEFAULT '[]',
-                name_entities_json TEXT NOT NULL DEFAULT '[]',
-                clicks INTEGER NOT NULL DEFAULT 0,
-                live_from TEXT,
-                live_until TEXT
-            );
-            CREATE TABLE IF NOT EXISTS custom_button_messages (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                button_id INTEGER NOT NULL,
-                position INTEGER NOT NULL,
-                text TEXT NOT NULL,
-                entities_json TEXT NOT NULL DEFAULT '[]',
-                media_json TEXT NOT NULL DEFAULT '',
-                UNIQUE(button_id, position)
-            );
-            CREATE TABLE IF NOT EXISTS support_tickets (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                user_id INTEGER NOT NULL,
-                status TEXT NOT NULL DEFAULT 'open',
-                created_at TEXT NOT NULL,
-                closed_at TEXT,
-                last_message_at TEXT
-            );
-            CREATE TABLE IF NOT EXISTS support_ticket_messages (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                ticket_id INTEGER NOT NULL,
-                sender TEXT NOT NULL,
-                text TEXT NOT NULL,
-                created_at TEXT NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS button_click_events (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                button_id INTEGER NOT NULL,
-                user_id INTEGER NOT NULL,
-                user_name TEXT NOT NULL DEFAULT '',
-                clicked_at TEXT NOT NULL
-            );
-            """
-        )
+    with get_connection() as conn:
+        if mysql_enabled():
+            for _stmt in _MYSQL_DDL.values():
+                conn.execute(_stmt)
+        else:
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS users (
+                    user_id INTEGER PRIMARY KEY,
+                    access_hash INTEGER NOT NULL,
+                    blocked INTEGER DEFAULT 0,
+                    joined_date TEXT,
+                    referred_by INTEGER DEFAULT 0,
+                    referrals INTEGER DEFAULT 0,
+                    last_seen TEXT,
+                    vip INTEGER DEFAULT 0
+                );
+                CREATE TABLE IF NOT EXISTS messages (
+                    step INTEGER PRIMARY KEY,
+                    msg_type TEXT,
+                    text TEXT,
+                    msg_id INTEGER,
+                    from_chat INTEGER
+                );
+                CREATE TABLE IF NOT EXISTS settings (
+                    key TEXT PRIMARY KEY,
+                    value TEXT
+                );
+                CREATE TABLE IF NOT EXISTS auto_replies (
+                    keyword TEXT PRIMARY KEY,
+                    response TEXT
+                );
+                CREATE TABLE IF NOT EXISTS admins (
+                    user_id INTEGER PRIMARY KEY
+                );
+                CREATE TABLE IF NOT EXISTS banned (
+                    user_id INTEGER PRIMARY KEY
+                );
+                CREATE TABLE IF NOT EXISTS uid_submissions (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    telegram_id INTEGER NOT NULL,
+                    uid TEXT NOT NULL,
+                    status TEXT DEFAULT 'pending',
+                    created_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS custom_buttons (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    name TEXT UNIQUE NOT NULL,
+                    text TEXT NOT NULL,
+                    style TEXT NOT NULL DEFAULT 'blue',
+                    created_by INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL,
+                    icon INTEGER,
+                    entities_json TEXT NOT NULL DEFAULT '[]',
+                    name_entities_json TEXT NOT NULL DEFAULT '[]',
+                    clicks INTEGER NOT NULL DEFAULT 0,
+                    live_from TEXT,
+                    live_until TEXT
+                );
+                CREATE TABLE IF NOT EXISTS custom_button_messages (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    button_id INTEGER NOT NULL,
+                    position INTEGER NOT NULL,
+                    text TEXT NOT NULL,
+                    entities_json TEXT NOT NULL DEFAULT '[]',
+                    media_json TEXT NOT NULL DEFAULT '',
+                    UNIQUE(button_id, position)
+                );
+                CREATE TABLE IF NOT EXISTS support_tickets (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    user_id INTEGER NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'open',
+                    created_at TEXT NOT NULL,
+                    closed_at TEXT,
+                    last_message_at TEXT
+                );
+                CREATE TABLE IF NOT EXISTS support_ticket_messages (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    ticket_id INTEGER NOT NULL,
+                    sender TEXT NOT NULL,
+                    text TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS button_click_events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    button_id INTEGER NOT NULL,
+                    user_id INTEGER NOT NULL,
+                    user_name TEXT NOT NULL DEFAULT '',
+                    clicked_at TEXT NOT NULL
+                );
+                """
+            )
         cur = conn.cursor()
-        cur.execute("PRAGMA table_info(users)")
-        existing_cols = {row[1] for row in cur.fetchall()}
+        existing_cols = table_columns(conn, "users")
         migrations = [
             ("referred_by", "INTEGER DEFAULT 0"),
             ("referrals", "INTEGER DEFAULT 0"),
@@ -1675,7 +2127,7 @@ def init_db():
         for col_name, col_def in migrations:
             if col_name not in existing_cols:
                 try:
-                    conn.execute(f"ALTER TABLE users ADD COLUMN {col_name} {col_def}")
+                    conn.execute(f"ALTER TABLE users ADD COLUMN {col_name} {_ddl_col_def(col_def)}")
                 except Exception:
                     pass
         # Custom buttons gained icon + entities_json in 2026-11-07
@@ -1683,8 +2135,7 @@ def init_db():
         # Clicks + live window came the same day (buttons advance):
         # clicks counts every user tap; live_from/live_until are UTC
         # ISO timestamps ("...Z") bounding when the button is live.
-        cur.execute("PRAGMA table_info(custom_buttons)")
-        btn_cols = {row[1] for row in cur.fetchall()}
+        btn_cols = table_columns(conn, "custom_buttons")
         for col_name, col_def in [
             ("icon", "INTEGER"),
             ("entities_json", "TEXT NOT NULL DEFAULT '[]'"),
@@ -1696,14 +2147,13 @@ def init_db():
             if col_name not in btn_cols:
                 try:
                     conn.execute(
-                        f"ALTER TABLE custom_buttons ADD COLUMN {col_name} {col_def}"
+                        f"ALTER TABLE custom_buttons ADD COLUMN {col_name} {_ddl_col_def(col_def)}"
                     )
                 except Exception:
                     pass
         # Button messages gained media_json in 2026-11-07 (video in
         # buttons): existing DBs get the column here.
-        cur.execute("PRAGMA table_info(custom_button_messages)")
-        msg_cols = {row[1] for row in cur.fetchall()}
+        msg_cols = table_columns(conn, "custom_button_messages")
         if "media_json" not in msg_cols:
             try:
                 conn.execute(
@@ -1720,7 +2170,7 @@ def load_from_db():
     global force_channels, banner_config, click_stats, anim_style, auto_replies, ADMIN_IDS
     global custom_buttons
 
-    with sqlite3.connect(str(DB_PATH)) as conn:
+    with get_connection() as conn:
         cur = conn.cursor()
 
         cur.execute("SELECT user_id FROM admins")
@@ -1732,8 +2182,7 @@ def load_from_db():
         for (uid,) in cur.fetchall():
             banned_users.add(uid)
 
-        cur.execute("PRAGMA table_info(users)")
-        _user_cols = {row[1] for row in cur.fetchall()}
+        _user_cols = table_columns(conn, "users")
         _has_tier = "tier" in _user_cols
         cur.execute(
             "SELECT user_id, access_hash, blocked, joined_date, referred_by, referrals, last_seen, vip "
@@ -1771,7 +2220,7 @@ def load_from_db():
                 "from_chat": fchat,
             }
 
-        cur.execute("SELECT key, value FROM settings")
+        cur.execute("SELECT `key`, value FROM settings")
         for k, v in cur.fetchall():
             if k == "welcome_enabled":
                 welcome_enabled = v == "1"
@@ -1825,8 +2274,7 @@ def load_from_db():
         for kw, resp in cur.fetchall():
             auto_replies[kw] = resp
 
-        cur.execute("PRAGMA table_info(custom_buttons)")
-        _btn_cols = {row[1] for row in cur.fetchall()}
+        _btn_cols = table_columns(conn, "custom_buttons")
         has_name_ents = "name_entities_json" in _btn_cols
         has_clicks = "clicks" in _btn_cols
         has_live_from = "live_from" in _btn_cols
@@ -1877,8 +2325,7 @@ def load_from_db():
         # fix); DBs pre-dating that column select '' for it.
         grouped_messages: dict[int, list[dict]] = {}
         try:
-            cur.execute("PRAGMA table_info(custom_button_messages)")
-            _msg_cols = {row[1] for row in cur.fetchall()}
+            _msg_cols = table_columns(conn, "custom_button_messages")
             _has_media = "media_json" in _msg_cols
             cur.execute(
                 "SELECT button_id, position, text, entities_json "
@@ -1937,7 +2384,7 @@ def save_user(uid: int, access_hash: int, blocked: bool = False):
     meta["tier"] = tier
     vip_flag = 1 if tier == "diamond" else 0
     meta["vip"] = vip_flag
-    with sqlite3.connect(str(DB_PATH)) as conn:
+    with get_connection() as conn:
         conn.execute(
             """INSERT OR REPLACE INTO users 
                (user_id, access_hash, blocked, joined_date, referred_by, referrals, last_seen, vip, tier)
@@ -1957,7 +2404,7 @@ def save_user(uid: int, access_hash: int, blocked: bool = False):
 
 
 def save_message_step(step: int, data: dict):
-    with sqlite3.connect(str(DB_PATH)) as conn:
+    with get_connection() as conn:
         conn.execute(
             "INSERT OR REPLACE INTO messages (step, msg_type, text, msg_id, from_chat) VALUES (?,?,?,?,?)",
             (
@@ -1971,18 +2418,18 @@ def save_message_step(step: int, data: dict):
 
 
 def set_setting(key: str, value: str):
-    with sqlite3.connect(str(DB_PATH)) as conn:
+    with get_connection() as conn:
         conn.execute(
-            "INSERT OR REPLACE INTO settings (key, value) VALUES (?,?)", (key, value)
+            "INSERT OR REPLACE INTO settings (`key`, value) VALUES (?,?)", (key, value)
         )
 
 
 def get_setting(key: str, default: str = "") -> str:
     """A stored setting value, or `default` when it was never set."""
     try:
-        with sqlite3.connect(str(DB_PATH)) as conn:
+        with get_connection() as conn:
             row = conn.execute(
-                "SELECT value FROM settings WHERE key=?", (key,)
+                "SELECT value FROM settings WHERE `key`=?", (key,)
             ).fetchone()
     except Exception:
         return default
@@ -1997,7 +2444,7 @@ def increment_click(key: str):
 def list_uid_submissions() -> list[dict]:
     """All UID verify submissions, oldest first (for backups)."""
     try:
-        with sqlite3.connect(str(DB_PATH)) as conn:
+        with get_connection() as conn:
             rows = conn.execute(
                 "SELECT telegram_id, uid, status, created_at "
                 "FROM uid_submissions ORDER BY id"
@@ -2018,7 +2465,7 @@ def list_uid_submissions() -> list[dict]:
 def list_uid_submissions() -> list[dict]:
     """All UID verify submissions, oldest first (for backups)."""
     try:
-        with sqlite3.connect(str(DB_PATH)) as conn:
+        with get_connection() as conn:
             rows = conn.execute(
                 "SELECT telegram_id, uid, status, created_at "
                 "FROM uid_submissions ORDER BY id"
@@ -2061,7 +2508,7 @@ def _ticket_row_to_dict(row) -> dict:
 def get_open_ticket(user_id: int) -> dict | None:
     """The user's open ticket, if any — one open ticket per user."""
     try:
-        with sqlite3.connect(str(DB_PATH)) as conn:
+        with get_connection() as conn:
             row = conn.execute(
                 "SELECT id, user_id, status, created_at, closed_at, last_message_at "
                 "FROM support_tickets WHERE user_id=? AND status='open' "
@@ -2075,7 +2522,7 @@ def get_open_ticket(user_id: int) -> dict | None:
 
 def get_ticket(ticket_id: int) -> dict | None:
     try:
-        with sqlite3.connect(str(DB_PATH)) as conn:
+        with get_connection() as conn:
             row = conn.execute(
                 "SELECT id, user_id, status, created_at, closed_at, last_message_at "
                 "FROM support_tickets WHERE id=?",
@@ -2090,7 +2537,7 @@ def list_tickets(status: str | None = None) -> list[dict]:
     """All tickets — open first, then closed, newest first. With a
     status, only that status."""
     try:
-        with sqlite3.connect(str(DB_PATH)) as conn:
+        with get_connection() as conn:
             if status:
                 rows = conn.execute(
                     "SELECT id, user_id, status, created_at, closed_at, last_message_at "
@@ -2111,7 +2558,7 @@ def list_tickets(status: str | None = None) -> list[dict]:
 def get_ticket_messages(ticket_id: int) -> list[dict]:
     """A ticket's messages, oldest first."""
     try:
-        with sqlite3.connect(str(DB_PATH)) as conn:
+        with get_connection() as conn:
             rows = conn.execute(
                 "SELECT id, sender, text, created_at FROM support_ticket_messages "
                 "WHERE ticket_id=? ORDER BY id",
@@ -2137,7 +2584,7 @@ def create_ticket(user_id: int) -> tuple[dict, bool]:
     if existing:
         return existing, False
     now = _ticket_now()
-    with sqlite3.connect(str(DB_PATH)) as conn:
+    with get_connection() as conn:
         cur = conn.execute(
             "INSERT INTO support_tickets "
             "(user_id, status, created_at, last_message_at) "
@@ -2153,7 +2600,7 @@ def add_ticket_message(ticket_id: int, sender: str, text: str) -> None:
     """Store one message on a ticket and bump last_message_at."""
     sender = "admin" if sender == "admin" else "user"
     now = _ticket_now()
-    with sqlite3.connect(str(DB_PATH)) as conn:
+    with get_connection() as conn:
         conn.execute(
             "INSERT INTO support_ticket_messages "
             "(ticket_id, sender, text, created_at) VALUES (?,?,?,?)",
@@ -2172,7 +2619,7 @@ def close_ticket(ticket_id: int) -> dict | None:
     if not ticket:
         return None
     now = _ticket_now()
-    with sqlite3.connect(str(DB_PATH)) as conn:
+    with get_connection() as conn:
         conn.execute(
             "UPDATE support_tickets SET status='closed', closed_at=? WHERE id=?",
             (now, int(ticket_id)),
@@ -2189,7 +2636,7 @@ def reopen_ticket(ticket_id: int) -> dict | None:
     if not ticket:
         return None
     now = _ticket_now()
-    with sqlite3.connect(str(DB_PATH)) as conn:
+    with get_connection() as conn:
         conn.execute(
             "UPDATE support_tickets SET status='open', closed_at=NULL, "
             "last_message_at=? WHERE id=?",
@@ -2204,7 +2651,7 @@ def reopen_ticket(ticket_id: int) -> dict | None:
 def list_support_tickets() -> list[dict]:
     """All tickets with their messages, oldest first (for backups)."""
     try:
-        with sqlite3.connect(str(DB_PATH)) as conn:
+        with get_connection() as conn:
             rows = conn.execute(
                 "SELECT id, user_id, status, created_at, closed_at, last_message_at "
                 "FROM support_tickets ORDER BY id"
@@ -2842,7 +3289,7 @@ def increment_button_clicks(btn_id: int) -> None:
         return
     btn["clicks"] = int(btn.get("clicks") or 0) + 1
     try:
-        with sqlite3.connect(str(DB_PATH)) as conn:
+        with get_connection() as conn:
             conn.execute(
                 "UPDATE custom_buttons SET clicks=? WHERE id=?",
                 (btn["clicks"], btn_id),
@@ -2874,7 +3321,7 @@ def record_button_tap(btn_id: int, user_id: int, user_name: str = "", when=None)
     elif when.tzinfo is None:
         when = when.replace(tzinfo=timezone.utc)
     try:
-        with sqlite3.connect(str(DB_PATH)) as conn:
+        with get_connection() as conn:
             conn.execute(
                 "INSERT INTO button_click_events "
                 "(button_id, user_id, user_name, clicked_at) VALUES (?,?,?,?)",
@@ -2901,7 +3348,7 @@ def _fetch_button_events():
     """All tap events, oldest first: (button_id, user_id, user_name,
     clicked_at). Empty list when the table is missing or unreadable."""
     try:
-        with sqlite3.connect(str(DB_PATH)) as conn:
+        with get_connection() as conn:
             return conn.execute(
                 "SELECT button_id, user_id, user_name, clicked_at "
                 "FROM button_click_events ORDER BY id"
@@ -3135,7 +3582,7 @@ def list_button_click_events(days: int = _BUTTON_ANALYTICS_BACKUP_DAYS) -> list[
     `days` days — the events table grows forever, the backup must not."""
     cutoff = _utc_iso(datetime.now(timezone.utc) - timedelta(days=days))
     try:
-        with sqlite3.connect(str(DB_PATH)) as conn:
+        with get_connection() as conn:
             rows = conn.execute(
                 "SELECT button_id, user_id, user_name, clicked_at "
                 "FROM button_click_events WHERE clicked_at >= ? ORDER BY id",
@@ -3163,7 +3610,7 @@ def set_button_window(btn_id: int, live_from, live_until) -> bool:
     btn["live_from"] = live_from
     btn["live_until"] = live_until
     try:
-        with sqlite3.connect(str(DB_PATH)) as conn:
+        with get_connection() as conn:
             conn.execute(
                 "UPDATE custom_buttons SET live_from=?, live_until=? "
                 "WHERE id=?",
@@ -3248,7 +3695,7 @@ def create_custom_button(name: str, text: str, style: str, created_by: int, enti
     live_from = live_from if isinstance(live_from, str) and live_from else None
     live_until = live_until if isinstance(live_until, str) and live_until else None
     try:
-        with sqlite3.connect(str(DB_PATH)) as conn:
+        with get_connection() as conn:
             cur = conn.execute(
                 "INSERT INTO custom_buttons (name, text, style, created_by, created_at, icon, entities_json, name_entities_json, clicks, live_from, live_until) "
                 "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
@@ -3297,7 +3744,7 @@ def delete_custom_button(btn_id: int) -> bool:
     """Delete a custom button by id, with all its messages. Returns True if one existed."""
     if btn_id not in custom_buttons:
         return False
-    with sqlite3.connect(str(DB_PATH)) as conn:
+    with get_connection() as conn:
         conn.execute("DELETE FROM custom_button_messages WHERE button_id=?", (btn_id,))
         conn.execute("DELETE FROM custom_buttons WHERE id=?", (btn_id,))
     del custom_buttons[btn_id]
@@ -3869,19 +4316,20 @@ async def submit_uid_handler(request):
             {"ok": False, "error": "Telegram validation failed."}, status=401
         )
     tg_id = int(user["id"])
-    with sqlite3.connect(str(DB_PATH)) as conn:
+    with get_connection() as conn:
         cur = conn.cursor()
+        one_hour_ago = _utc_iso(datetime.now(timezone.utc) - timedelta(hours=1))
         cur.execute(
             "SELECT id FROM uid_submissions WHERE telegram_id=? AND uid=? "
-            "AND status='pending' AND created_at > datetime('now', '-1 hour')",
-            (tg_id, uid),
+            "AND status='pending' AND created_at > ?",
+            (tg_id, uid, one_hour_ago),
         )
         if cur.fetchone():
             return web.json_response({"ok": True, "status": "already_submitted"})
         cur.execute(
             "INSERT INTO uid_submissions (telegram_id, uid, status, created_at) "
-            "VALUES (?, ?, 'pending', datetime('now'))",
-            (tg_id, uid),
+            "VALUES (?, ?, 'pending', ?)",
+            (tg_id, uid, _utc_iso(datetime.now(timezone.utc))),
         )
     display = f"@{user['username']}" if user.get("username") else (
         user.get("first_name") or "User"
@@ -4841,7 +5289,7 @@ async def cleanup_btn(event):
     ]
     c_msg = await play_animation(event, clean_frames)
 
-    with sqlite3.connect(str(DB_PATH)) as conn:
+    with get_connection() as conn:
         conn.execute("DELETE FROM users WHERE blocked=1")
     removed = len(blocked_users)
     for uid in list(blocked_users):
@@ -5861,7 +6309,7 @@ async def admin_callback_router(event):
         if target_uid in ADMIN_IDS:
             return await event.answer("❌ Cannot ban an Admin!", alert=True)
         banned_users.add(target_uid)
-        with sqlite3.connect(str(DB_PATH)) as conn:
+        with get_connection() as conn:
             conn.execute(
                 "INSERT OR IGNORE INTO banned (user_id) VALUES (?)", (target_uid,)
             )
@@ -5968,7 +6416,7 @@ async def admin_callback_router(event):
         target = data.split("_")[-1]
         if target == "all":
             saved_messages.clear()
-            with sqlite3.connect(str(DB_PATH)) as conn:
+            with get_connection() as conn:
                 conn.execute("DELETE FROM messages")
             await event.answer("🗑 All sequence steps cleared!", alert=True)
             await edit_premium(event, 
@@ -5978,7 +6426,7 @@ async def admin_callback_router(event):
         else:
             step_num = int(target)
             saved_messages.pop(step_num, None)
-            with sqlite3.connect(str(DB_PATH)) as conn:
+            with get_connection() as conn:
                 conn.execute("DELETE FROM messages WHERE step=?", (step_num,))
             await event.answer(f"🗑 Step {step_num} deleted!", alert=True)
             await edit_premium(event, 
@@ -6103,7 +6551,7 @@ async def admin_callback_router(event):
     if data.startswith("adm_ardelkw_"):
         kw = data.replace("adm_ardelkw_", "", 1)
         auto_replies.pop(kw, None)
-        with sqlite3.connect(str(DB_PATH)) as conn:
+        with get_connection() as conn:
             conn.execute("DELETE FROM auto_replies WHERE keyword=?", (kw,))
         await event.answer(f"🗑 Deleted: {kw}", alert=True)
         text, btns = build_auto_replies_payload()
@@ -6149,7 +6597,7 @@ async def admin_callback_router(event):
             return await event.answer("❌ Cannot remove Root Admin!", alert=True)
         if target_aid in ADMIN_IDS:
             ADMIN_IDS.remove(target_aid)
-        with sqlite3.connect(str(DB_PATH)) as conn:
+        with get_connection() as conn:
             conn.execute("DELETE FROM admins WHERE user_id=?", (target_aid,))
         await event.answer("🗑 Admin Removed!", alert=True)
         await edit_premium(event, 
@@ -6202,7 +6650,7 @@ async def admin_callback_router(event):
         except ValueError:
             return await event.answer("❌ Bad callback data.", alert=True)
         banned_users.discard(target_uid)
-        with sqlite3.connect(str(DB_PATH)) as conn:
+        with get_connection() as conn:
             conn.execute("DELETE FROM banned WHERE user_id=?", (target_uid,))
         admin_chat_state.pop(admin_id, None)
         await event.answer(f"✅ Unbanned {target_uid}!", alert=True)
@@ -6625,7 +7073,7 @@ async def handle_admin_chat_state(event):
         kw = state["keyword"]
         admin_chat_state.pop(admin_id, None)
         auto_replies[kw] = raw_txt
-        with sqlite3.connect(str(DB_PATH)) as conn:
+        with get_connection() as conn:
             conn.execute(
                 "INSERT OR REPLACE INTO auto_replies (keyword, response) VALUES (?, ?)",
                 (kw, raw_txt),
@@ -6645,7 +7093,7 @@ async def handle_admin_chat_state(event):
         admin_chat_state.pop(admin_id, None)
         if new_aid not in ADMIN_IDS:
             ADMIN_IDS.append(new_aid)
-            with sqlite3.connect(str(DB_PATH)) as conn:
+            with get_connection() as conn:
                 conn.execute(
                     "INSERT OR IGNORE INTO admins (user_id) VALUES (?)", (new_aid,)
                 )
@@ -6664,7 +7112,7 @@ async def handle_admin_chat_state(event):
         if b_uid in ADMIN_IDS:
             return await reply_premium(event, "❌ Cannot ban an Admin!")
         banned_users.add(b_uid)
-        with sqlite3.connect(str(DB_PATH)) as conn:
+        with get_connection() as conn:
             conn.execute(
                 "INSERT OR IGNORE INTO banned (user_id) VALUES (?)", (b_uid,)
             )
@@ -6681,7 +7129,7 @@ async def handle_admin_chat_state(event):
         ub_uid = int(raw_txt)
         admin_chat_state.pop(admin_id, None)
         banned_users.discard(ub_uid)
-        with sqlite3.connect(str(DB_PATH)) as conn:
+        with get_connection() as conn:
             conn.execute("DELETE FROM banned WHERE user_id=?", (ub_uid,))
         await reply_premium(event, 
             f"✅ **User `{ub_uid}` has been UNBANNED!**", buttons=[HOME_BACK_ROW]
@@ -6960,7 +7408,7 @@ async def setmsg_slash(event):
     else:
         if step in saved_messages:
             del saved_messages[step]
-            with sqlite3.connect(str(DB_PATH)) as conn:
+            with get_connection() as conn:
                 conn.execute("DELETE FROM messages WHERE step=?", (step,))
             return await reply_premium(event, f"🗑 Sequence step {step} hata diya gaya hai.")
         return await reply_premium(event, 
@@ -6978,7 +7426,7 @@ async def add_admin_slash(event):
     if new_admin_id in ADMIN_IDS:
         return await reply_premium(event, f"⚠️ User `{new_admin_id}` pehle se hi admin hai.")
     ADMIN_IDS.append(new_admin_id)
-    with sqlite3.connect(str(DB_PATH)) as conn:
+    with get_connection() as conn:
         conn.execute(
             "INSERT OR IGNORE INTO admins (user_id) VALUES (?)", (new_admin_id,)
         )
@@ -6993,7 +7441,7 @@ async def del_admin_slash(event):
         return await reply_premium(event, "❌ Root Admin ko remove nahi kiya ja sakta.")
     if target_admin_id in ADMIN_IDS:
         ADMIN_IDS.remove(target_admin_id)
-    with sqlite3.connect(str(DB_PATH)) as conn:
+    with get_connection() as conn:
         conn.execute("DELETE FROM admins WHERE user_id=?", (target_admin_id,))
     await reply_premium(event, f"🗑 Admin privileges hata di gayi hain: `{target_admin_id}`")
 
@@ -7014,7 +7462,7 @@ async def set_auto_reply_slash(event):
     keyword = event.pattern_match.group(1).strip().lower()
     response = event.pattern_match.group(2).strip()
     auto_replies[keyword] = response
-    with sqlite3.connect(str(DB_PATH)) as conn:
+    with get_connection() as conn:
         conn.execute(
             "INSERT OR REPLACE INTO auto_replies (keyword, response) VALUES (?, ?)",
             (keyword, response),
@@ -7028,7 +7476,7 @@ async def del_auto_reply_slash(event):
     keyword = event.pattern_match.group(1).strip().lower()
     if keyword in auto_replies:
         del auto_replies[keyword]
-        with sqlite3.connect(str(DB_PATH)) as conn:
+        with get_connection() as conn:
             conn.execute("DELETE FROM auto_replies WHERE keyword=?", (keyword,))
         await reply_premium(event, f"🗑 Auto-reply deleted: `{keyword}`")
     else:
@@ -7215,19 +7663,21 @@ def restore_from_dict(data: dict):
     # restore fine and must not wipe the live buttons.
     restored_buttons = data.get("custom_buttons")
 
-    with sqlite3.connect(str(DB_PATH)) as conn:
+    with get_connection() as conn:
         conn.execute(
-            "CREATE TABLE IF NOT EXISTS custom_button_messages ("
-            "id INTEGER PRIMARY KEY AUTOINCREMENT, button_id INTEGER NOT NULL, "
-            "position INTEGER NOT NULL, text TEXT NOT NULL, "
-            "entities_json TEXT NOT NULL DEFAULT '[]', "
-            "media_json TEXT NOT NULL DEFAULT '', UNIQUE(button_id, position))"
+            _ddl_for(
+                "custom_button_messages",
+                "CREATE TABLE IF NOT EXISTS custom_button_messages ("
+                "id INTEGER PRIMARY KEY AUTOINCREMENT, button_id INTEGER NOT NULL, "
+                "position INTEGER NOT NULL, text TEXT NOT NULL, "
+                "entities_json TEXT NOT NULL DEFAULT '[]', "
+                "media_json TEXT NOT NULL DEFAULT '', UNIQUE(button_id, position))",
+            )
         )
         # Old DBs pre-date the icon/entities/name_entities columns;
         # make sure they exist before the restore INSERTs use them.
         # Same for clicks + live window (2026-11-07 buttons advance).
-        cur0 = conn.execute("PRAGMA table_info(custom_buttons)")
-        _btn_cols = {row[1] for row in cur0.fetchall()}
+        _btn_cols = table_columns(conn, "custom_buttons")
         for _col, _def in [
             ("icon", "INTEGER"),
             ("entities_json", "TEXT NOT NULL DEFAULT '[]'"),
@@ -7239,14 +7689,13 @@ def restore_from_dict(data: dict):
             if _col not in _btn_cols:
                 try:
                     conn.execute(
-                        f"ALTER TABLE custom_buttons ADD COLUMN {_col} {_def}"
+                        f"ALTER TABLE custom_buttons ADD COLUMN {_col} {_ddl_col_def(_def)}"
                     )
                 except Exception:
                     pass
         # Button messages gained media_json in 2026-11-07 (video in
         # buttons): old DBs get the column before the INSERTs use it.
-        cur0 = conn.execute("PRAGMA table_info(custom_button_messages)")
-        _msg_cols = {row[1] for row in cur0.fetchall()}
+        _msg_cols = table_columns(conn, "custom_button_messages")
         if "media_json" not in _msg_cols:
             try:
                 conn.execute(
@@ -7262,9 +7711,7 @@ def restore_from_dict(data: dict):
         conn.execute("DELETE FROM banned")
         # Users gained a tier column (2026-11-07 VIP tiers); old DBs
         # get it before the INSERTs below use it.
-        _u_cols = {
-            row[1] for row in conn.execute("PRAGMA table_info(users)")
-        }
+        _u_cols = table_columns(conn, "users")
         if "tier" not in _u_cols:
             try:
                 conn.execute(
@@ -7273,16 +7720,14 @@ def restore_from_dict(data: dict):
             except Exception:
                 pass
 
+        _user_rows = []
         for uid, hsh in tracked_users.items():
             jdate = user_join_dates.get(uid, datetime.now().strftime("%Y-%m-%d"))
             meta = user_meta.get(
                 uid, {"referred_by": 0, "referrals": 0, "last_seen": jdate, "vip": 0}
             )
             _rtier = normalise_user_tier(meta)
-            conn.execute(
-                """INSERT OR REPLACE INTO users 
-                   (user_id, access_hash, blocked, joined_date, referred_by, referrals, last_seen, vip, tier)
-                   VALUES (?,?,?,?,?,?,?,?,?)""",
+            _user_rows.append(
                 (
                     uid,
                     hsh,
@@ -7293,8 +7738,15 @@ def restore_from_dict(data: dict):
                     meta.get("last_seen", jdate),
                     1 if _rtier == "diamond" else 0,
                     _rtier,
-                ),
+                )
             )
+        _bulk_execute(
+            conn,
+            """INSERT OR REPLACE INTO users
+               (user_id, access_hash, blocked, joined_date, referred_by, referrals, last_seen, vip, tier)
+               VALUES (?,?,?,?,?,?,?,?,?)""",
+            _user_rows,
+        )
         for uid in banned_users:
             conn.execute("INSERT OR IGNORE INTO banned (user_id) VALUES (?)", (uid,))
         for step, d in saved_messages.items():
@@ -7465,26 +7917,31 @@ def restore_from_dict(data: dict):
         restored_tickets = data.get("support_tickets")
         if restored_tickets is not None:
             conn.execute(
-                "CREATE TABLE IF NOT EXISTS support_tickets ("
-                "id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL, "
-                "status TEXT NOT NULL DEFAULT 'open', created_at TEXT NOT NULL, "
-                "closed_at TEXT, last_message_at TEXT)"
+                _ddl_for(
+                    "support_tickets",
+                    "CREATE TABLE IF NOT EXISTS support_tickets ("
+                    "id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL, "
+                    "status TEXT NOT NULL DEFAULT 'open', created_at TEXT NOT NULL, "
+                    "closed_at TEXT, last_message_at TEXT)",
+                )
             )
             conn.execute(
-                "CREATE TABLE IF NOT EXISTS support_ticket_messages ("
-                "id INTEGER PRIMARY KEY AUTOINCREMENT, ticket_id INTEGER NOT NULL, "
-                "sender TEXT NOT NULL, text TEXT NOT NULL, created_at TEXT NOT NULL)"
+                _ddl_for(
+                    "support_ticket_messages",
+                    "CREATE TABLE IF NOT EXISTS support_ticket_messages ("
+                    "id INTEGER PRIMARY KEY AUTOINCREMENT, ticket_id INTEGER NOT NULL, "
+                    "sender TEXT NOT NULL, text TEXT NOT NULL, created_at TEXT NOT NULL)",
+                )
             )
             conn.execute("DELETE FROM support_ticket_messages")
             conn.execute("DELETE FROM support_tickets")
+            _ticket_rows = []
+            _ticket_msg_rows = []
             for t in restored_tickets:
                 if not isinstance(t, dict):
                     continue
                 try:
-                    conn.execute(
-                        "INSERT INTO support_tickets "
-                        "(id, user_id, status, created_at, closed_at, last_message_at) "
-                        "VALUES (?,?,?,?,?,?)",
+                    _ticket_rows.append(
                         (
                             int(t["id"]),
                             int(t["user_id"]),
@@ -7492,24 +7949,35 @@ def restore_from_dict(data: dict):
                             str(t.get("created_at") or ""),
                             str(t.get("closed_at") or "") or None,
                             str(t.get("last_message_at") or "") or None,
-                        ),
+                        )
                     )
                     for m in t.get("messages") or []:
                         if not isinstance(m, dict) or not m.get("text"):
                             continue
-                        conn.execute(
-                            "INSERT INTO support_ticket_messages "
-                            "(ticket_id, sender, text, created_at) "
-                            "VALUES (?,?,?,?)",
+                        _ticket_msg_rows.append(
                             (
                                 int(t["id"]),
                                 "admin" if m.get("sender") == "admin" else "user",
                                 str(m["text"]),
                                 str(m.get("created_at") or ""),
-                            ),
+                            )
                         )
                 except (KeyError, TypeError, ValueError):
                     continue
+            _bulk_execute(
+                conn,
+                "INSERT INTO support_tickets "
+                "(id, user_id, status, created_at, closed_at, last_message_at) "
+                "VALUES (?,?,?,?,?,?)",
+                _ticket_rows,
+            )
+            _bulk_execute(
+                conn,
+                "INSERT INTO support_ticket_messages "
+                "(ticket_id, sender, text, created_at) "
+                "VALUES (?,?,?,?)",
+                _ticket_msg_rows,
+            )
         # Button click events: only touch them when the backup has
         # them — old backups pre-date analytics and must keep live
         # events. Events restore even when their button is gone from
@@ -7517,29 +7985,37 @@ def restore_from_dict(data: dict):
         restored_events = data.get("button_click_events")
         if restored_events is not None:
             conn.execute(
-                "CREATE TABLE IF NOT EXISTS button_click_events ("
-                "id INTEGER PRIMARY KEY AUTOINCREMENT, button_id INTEGER NOT NULL, "
-                "user_id INTEGER NOT NULL, user_name TEXT NOT NULL DEFAULT '', "
-                "clicked_at TEXT NOT NULL)"
+                _ddl_for(
+                    "button_click_events",
+                    "CREATE TABLE IF NOT EXISTS button_click_events ("
+                    "id INTEGER PRIMARY KEY AUTOINCREMENT, button_id INTEGER NOT NULL, "
+                    "user_id INTEGER NOT NULL, user_name TEXT NOT NULL DEFAULT '', "
+                    "clicked_at TEXT NOT NULL)",
+                )
             )
             conn.execute("DELETE FROM button_click_events")
+            _event_rows = []
             for ev in restored_events:
                 if not isinstance(ev, dict):
                     continue
                 try:
-                    conn.execute(
-                        "INSERT INTO button_click_events "
-                        "(button_id, user_id, user_name, clicked_at) "
-                        "VALUES (?,?,?,?)",
+                    _event_rows.append(
                         (
                             int(ev["button_id"]),
                             int(ev["user_id"]),
                             str(ev.get("user_name") or ""),
                             str(ev.get("clicked_at") or ""),
-                        ),
+                        )
                     )
                 except (KeyError, TypeError, ValueError):
                     continue
+            _bulk_execute(
+                conn,
+                "INSERT INTO button_click_events "
+                "(button_id, user_id, user_name, clicked_at) "
+                "VALUES (?,?,?,?)",
+                _event_rows,
+            )
         for admin_id in db_admins:
             conn.execute(
                 "INSERT OR IGNORE INTO admins (user_id) VALUES (?)", (admin_id,)

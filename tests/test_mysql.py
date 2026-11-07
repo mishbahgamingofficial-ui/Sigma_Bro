@@ -1,0 +1,325 @@
+"""MySQL-mode tests for the Sigma_Bro SQLite -> MySQL migration.
+
+Run against a REAL MySQL/MariaDB (e.g. the Hostinger database):
+
+    SIGMA_TEST_MYSQL=1 MYSQL_HOST=... MYSQL_PORT=3306 MYSQL_DATABASE=... \
+    MYSQL_USER=... MYSQL_PASSWORD=... python -m unittest discover -s tests -p "test_mysql.py"
+
+Skipped entirely unless SIGMA_TEST_MYSQL=1 and the MYSQL_* env vars
+point at a server, so the normal SQLite suite is untouched. Uses a
+scratch database state (drop_all_tables in setUp/tearDown) — never
+point it at a live database.
+
+NOTE: the full 245-test suite in tests/test_bot.py stays SQLite-only:
+~20 of its tests are inherently SQLite-file tests (old-schema
+migrations built by writing legacy SQLite files, direct reads of the
+temp .db file). The behaviours they cover are re-tested here through
+the public helpers against MySQL instead.
+"""
+import os
+import sys
+import tempfile
+import time
+import unittest
+from datetime import datetime, timedelta, timezone
+
+# Dummy env BEFORE importing bot (it reads env at import time).
+os.environ.setdefault("API_ID", "12345")
+os.environ.setdefault("API_HASH", "testhash")
+os.environ.setdefault("BOT_TOKEN", "123456:TESTTOKEN")
+os.environ.setdefault("ADMIN_IDS", "111,222")
+os.environ.setdefault("DASHBOARD_TOKEN", "test-dashboard-token")
+
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, REPO_ROOT)
+
+_TMP = tempfile.mkdtemp(prefix="sigma_bro_mysql_test_")
+os.chdir(_TMP)
+
+import bot  # noqa: E402
+
+MYSQL_MODE = os.environ.get("SIGMA_TEST_MYSQL") == "1" and bot.mysql_enabled()
+
+
+def _reset_db():
+    bot.drop_all_tables()
+    bot.init_db()
+    bot.tracked_users.clear()
+    bot.user_meta.clear()
+    bot.user_join_dates.clear()
+    bot.blocked_users.clear()
+    bot.banned_users.clear()
+    bot.saved_messages.clear()
+    bot.auto_replies.clear()
+    bot.custom_buttons.clear()
+
+
+@unittest.skipUnless(MYSQL_MODE, "MySQL mode not enabled (SIGMA_TEST_MYSQL=1 + MYSQL_*)")
+class TestTranslator(unittest.TestCase):
+    """_translate_sql is pure — tested without touching the server."""
+
+    def test_placeholders(self):
+        self.assertEqual(
+            bot._translate_sql("SELECT * FROM users WHERE user_id=? AND vip=?"),
+            "SELECT * FROM users WHERE user_id=%s AND vip=%s",
+        )
+
+    def test_placeholder_inside_string_literal_untouched(self):
+        self.assertEqual(
+            bot._translate_sql("SELECT 'is this?' FROM settings WHERE `key`=?"),
+            "SELECT 'is this?' FROM settings WHERE `key`=%s",
+        )
+
+    def test_escaped_quote_inside_literal(self):
+        self.assertEqual(
+            bot._translate_sql("SELECT 'it''s ?' FROM t WHERE x=?"),
+            "SELECT 'it''s ?' FROM t WHERE x=%s",
+        )
+
+    def test_insert_or_replace_and_ignore(self):
+        self.assertEqual(
+            bot._translate_sql("INSERT OR REPLACE INTO users (a) VALUES (?)"),
+            "REPLACE INTO users (a) VALUES (%s)",
+        )
+        self.assertEqual(
+            bot._translate_sql("INSERT OR IGNORE INTO banned (user_id) VALUES (?)"),
+            "INSERT IGNORE INTO banned (user_id) VALUES (%s)",
+        )
+
+    def test_no_placeholders_unchanged(self):
+        sql = "SELECT COUNT(*) FROM users"
+        self.assertEqual(bot._translate_sql(sql), sql)
+
+
+@unittest.skipUnless(MYSQL_MODE, "MySQL mode not enabled (SIGMA_TEST_MYSQL=1 + MYSQL_*)")
+class TestMySQLCore(unittest.TestCase):
+    def setUp(self):
+        self._old = bot.DB_PATH
+        _reset_db()
+
+    def tearDown(self):
+        # No drop here: setUp drops before every test, which is the
+        # isolation point. Dropping twice doubles the suite wall time
+        # on a ~0.5s link for no benefit.
+        bot.DB_PATH = self._old
+
+    def test_tables_created(self):
+        self.assertEqual(bot.list_tables(), set(bot.MYSQL_TABLES))
+
+    def test_user_save_load_big_ids(self):
+        # Telegram ids / hashes exceed 32-bit INT — must survive BIGINT.
+        bot.save_user(8973249673, 6234598469746952256)
+        bot.save_user(111, 123)
+        bot.load_from_db()
+        self.assertIn(8973249673, bot.tracked_users)
+        self.assertEqual(bot.tracked_users[8973249673], 6234598469746952256)
+        # Upsert: same user, new hash replaces the row, no duplicate.
+        bot.save_user(8973249673, 999)
+        with bot.get_connection() as conn:
+            n = conn.execute(
+                "SELECT COUNT(*) FROM users WHERE user_id=?", (8973249673,)
+            ).fetchone()[0]
+            h = conn.execute(
+                "SELECT access_hash FROM users WHERE user_id=?", (8973249673,)
+            ).fetchone()[0]
+        self.assertEqual(n, 1)
+        self.assertEqual(h, 999)
+
+    def test_settings_backtick_key(self):
+        # `key` is a reserved word in MySQL; the SQL quotes it.
+        bot.set_setting("welcome_enabled", "0")
+        self.assertEqual(bot.get_setting("welcome_enabled"), "0")
+        self.assertEqual(bot.get_setting("never_set", "dflt"), "dflt")
+        bot.load_from_db()
+        self.assertFalse(bot.welcome_enabled)
+
+    def test_button_create_tap_analytics_emoji(self):
+        bid = bot.create_custom_button("Test 🌸", "hello 🌸 ghost 👻", "blue", 111)
+        self.assertEqual(bot.custom_buttons[bid]["name"], "Test 🌸")
+        # Duplicate name, different case -> ValueError (IntegrityError path).
+        with self.assertRaises(ValueError):
+            bot.create_custom_button("test 🌸", "dup", "blue", 111)
+        self.assertTrue(bot.record_button_tap(bid, 999, "Tester 🫶"))
+        self.assertTrue(bot.record_button_tap(bid, 1000, "Second"))
+        bot.increment_button_clicks(bid)
+        ana = bot.get_button_analytics()
+        self.assertEqual(ana["total_all"], 2)
+        row = next(r for r in ana["buttons"] if r["id"] == bid)
+        self.assertEqual(row["total"], 2)
+        self.assertEqual(row["unique_users"], 2)
+        # utf8mb4 round-trip: emoji text survives exactly.
+        with bot.get_connection() as conn:
+            txt = conn.execute(
+                "SELECT text FROM custom_buttons WHERE id=?", (bid,)
+            ).fetchone()[0]
+        self.assertEqual(txt, "hello 🌸 ghost 👻")
+
+    def test_ticket_flow(self):
+        ticket, created = bot.create_ticket(555)
+        self.assertTrue(created)
+        same, created2 = bot.create_ticket(555)
+        self.assertFalse(created2)
+        self.assertEqual(same["id"], ticket["id"])
+        bot.add_ticket_message(ticket["id"], "user", "help 🙏")
+        bot.add_ticket_message(ticket["id"], "admin", "on it")
+        self.assertEqual(len(bot.get_ticket_messages(ticket["id"])), 2)
+        closed = bot.close_ticket(ticket["id"])
+        self.assertEqual(closed["status"], "closed")
+        reopened = bot.reopen_ticket(ticket["id"])
+        self.assertEqual(reopened["status"], "open")
+        self.assertEqual(len(bot.list_tickets("open")), 1)
+
+    def test_uid_submission_one_hour_window(self):
+        # The datetime('now') SQL was replaced by Python UTC params;
+        # verify the 1-hour dedupe window behaves on MySQL.
+        now = datetime.now(timezone.utc)
+        with bot.get_connection() as conn:
+            conn.execute(
+                "INSERT INTO uid_submissions (telegram_id, uid, status, created_at) "
+                "VALUES (?, ?, 'pending', ?)",
+                (777, "1111111", bot._utc_iso(now)),
+            )
+            conn.execute(
+                "INSERT INTO uid_submissions (telegram_id, uid, status, created_at) "
+                "VALUES (?, ?, 'pending', ?)",
+                (778, "2222222", bot._utc_iso(now - timedelta(hours=2))),
+            )
+        one_hour_ago = bot._utc_iso(now - timedelta(hours=1))
+        with bot.get_connection() as conn:
+            fresh = conn.execute(
+                "SELECT id FROM uid_submissions WHERE telegram_id=? AND uid=? "
+                "AND status='pending' AND created_at > ?",
+                (777, "1111111", one_hour_ago),
+            ).fetchone()
+            stale = conn.execute(
+                "SELECT id FROM uid_submissions WHERE telegram_id=? AND uid=? "
+                "AND status='pending' AND created_at > ?",
+                (778, "2222222", one_hour_ago),
+            ).fetchone()
+        self.assertIsNotNone(fresh)
+        self.assertIsNone(stale)
+
+    def test_column_migrations_from_old_schema(self):
+        # Old MySQL DB without the tier column: init_db must add it.
+        bot.drop_all_tables()
+        with bot.get_connection() as conn:
+            conn.execute(
+                "CREATE TABLE users (user_id BIGINT NOT NULL PRIMARY KEY, "
+                "access_hash BIGINT NOT NULL, blocked BIGINT DEFAULT 0, "
+                "joined_date TEXT, referred_by BIGINT DEFAULT 0, "
+                "referrals BIGINT DEFAULT 0, last_seen TEXT, "
+                "vip BIGINT DEFAULT 0)"
+            )
+        bot.init_db()
+        with bot.get_connection() as conn:
+            self.assertIn("tier", bot.table_columns(conn, "users"))
+
+    def _synthetic_backup(self, n_users=150):
+        tracked = {str(1000 + i): 5000 + i for i in range(n_users)}
+        meta = {
+            str(1000 + i): {
+                "referred_by": 0,
+                "referrals": i % 6,
+                "last_seen": "2026-11-07",
+                "vip": 1 if i % 50 == 0 else 0,
+            }
+            for i in range(n_users)
+        }
+        return {
+            "tracked": tracked,
+            "blocked": [1001, 1002],
+            "banned": [1003],
+            "join_dates": {str(1000 + i): "2026-11-07" for i in range(n_users)},
+            "user_meta": meta,
+            "messages": {"1": {"type": "text", "text": "hi", "msg_id": 7, "from_chat": 111}},
+            "auto_replies": {"hello": "hi there"},
+            "db_admins": [999],
+            "custom_buttons": [
+                {
+                    "name": "Btn 🌸",
+                    "text": "first 🌸",
+                    "style": "green",
+                    "created_by": 111,
+                    "created_at": "2026-11-07 10:00",
+                    "icon": None,
+                    "entities": [],
+                    "messages": [
+                        {"text": "first 🌸", "entities": [], "media": None},
+                        {"text": "second", "entities": [], "media": None},
+                    ],
+                    "clicks": 5,
+                }
+            ],
+            "uid_submissions": [
+                {"telegram_id": 1001, "uid": "2439790", "status": "verified",
+                 "created_at": "2026-11-07T10:00:00Z"}
+            ],
+            "support_tickets": [
+                {"id": 1, "user_id": 1001, "status": "open",
+                 "created_at": "2026-11-07 10:00", "closed_at": "",
+                 "last_message_at": "2026-11-07 10:01",
+                 "messages": [
+                     {"sender": "user", "text": "help", "created_at": "2026-11-07 10:00"},
+                     {"sender": "admin", "text": "ok", "created_at": "2026-11-07 10:01"},
+                 ]},
+            ],
+            "button_click_events": [
+                {"button_id": 1, "user_id": 1001, "user_name": "U 🌸",
+                 "clicked_at": "2026-11-07T10:00:00Z"}
+            ],
+            "click_stats": {},
+            "welcome": True,
+            "animations_enabled": True,
+            "maintenance_mode": False,
+            "anim_style": "royal_gold",
+            "user_menu_text": "hi",
+            "support_username": "@x",
+            "force_channel": [],
+            "banner_config": {"msg_id": 0, "chat_id": 0},
+        }
+
+    def test_backup_restore_round_trip(self):
+        data = self._synthetic_backup(150)
+        bot.restore_from_dict(data)
+        with bot.get_connection() as conn:
+            def cnt(t):
+                return conn.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0]
+            self.assertEqual(cnt("users"), 150)
+            self.assertEqual(cnt("users") and conn.execute(
+                "SELECT COUNT(*) FROM users WHERE blocked=1").fetchone()[0], 2)
+            self.assertEqual(cnt("banned"), 1)
+            self.assertEqual(cnt("custom_buttons"), 1)
+            self.assertEqual(cnt("custom_button_messages"), 2)
+            self.assertEqual(cnt("support_tickets"), 1)
+            self.assertEqual(cnt("support_ticket_messages"), 2)
+            self.assertEqual(cnt("button_click_events"), 1)
+            self.assertEqual(cnt("uid_submissions"), 1)
+            self.assertEqual(cnt("admins"), 1)
+        bot.tracked_users.clear()
+        bot.custom_buttons.clear()
+        bot.load_from_db()
+        self.assertEqual(len(bot.tracked_users), 150)
+        self.assertEqual(len(bot.custom_buttons), 1)
+        self.assertEqual(bot.get_button_analytics()["total_all"], 1)
+        # Round-trip again through the backup builder: nothing lost.
+        rebuilt = bot.build_backup_data()
+        self.assertEqual(len(rebuilt["tracked"]), 150)
+        self.assertEqual(len(rebuilt["support_tickets"]), 1)
+        self.assertEqual(len(rebuilt["button_click_events"]), 1)
+
+    def test_bulk_restore_1000_users_timing(self):
+        data = self._synthetic_backup(1000)
+        t0 = time.perf_counter()
+        bot.restore_from_dict(data)
+        dt = time.perf_counter() - t0
+        print(f"\n[restore 1000 synthetic users: {dt:.1f}s]")
+        with bot.get_connection() as conn:
+            n = conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+        self.assertEqual(n, 1000)
+        # Batched multi-row restore must stay far under the ~1s/row
+        # cost of row-by-row over this link.
+        self.assertLess(dt, 120)
+
+
+if __name__ == "__main__":
+    unittest.main()
