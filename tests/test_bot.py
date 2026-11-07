@@ -258,7 +258,7 @@ class _FakeEvent:
         self.calls.append(("reply", text, kwargs))
         return text
 
-    async def respond(self, text, **kwargs):
+    async def respond(self, text=None, **kwargs):
         self.calls.append(("respond", text, kwargs))
         return text
 
@@ -313,7 +313,7 @@ class TestPremiumEmojis(unittest.TestCase):
         self.assertEqual(bot.premium_entities_for("hello"), [])
 
     def test_new_placeholders_render_premium(self):
-        # The 2026-11-07 expansion (all 24 sets): fire, rocket, lock,
+        # The 2026-11-07 expansion (all 28 sets): fire, rocket, lock,
         # green/red status lights, gift, sparkles and brain all render
         # as animated custom emojis now.
         ents = bot.premium_entities_for("🔥 🚀 🔒 🟢 🔴 🎁 ✨ 🧠")
@@ -334,7 +334,7 @@ class TestPremiumEmojis(unittest.TestCase):
 
     def test_glowing_star_grin_check_mark_render_premium(self):
         # Live bug 2026-11-07 (screenshots 1:44-1:47 PM): 🌟/😁/✔️ had
-        # verified IDs in the 24 resolved sets but were missing from
+        # verified IDs in the 28 resolved sets but were missing from
         # the map, so BUTTON NAME LOCKED showed a normal 🌟 for
         # "Mishri 🌟" and a tap showed a plain ✔️. All three now map
         # to the emoji_H_M pack (same pack as the crown).
@@ -498,11 +498,203 @@ class TestButtonStyleSystem(unittest.TestCase):
         "brain": 5226639745106330551,
         "broom": 5039751080808809534,
         # Added 2026-11-07 (live screenshot bug): verified IDs from the
-        # 24 resolved sets that were never in the map — 🌟/😁/✔️ rendered
+        # 28 resolved sets that were never in the map — 🌟/😁/✔️ rendered
         # plain Unicode until now.
         "glowing_star": 6053312054985498098,
         "grin": 6055522532918828000,
         "check_mark": 6055387696715537977,
+        # Added 2026-11-07: 6 more user-supplied sets (ZEROX_660,
+        # mermaidbluegillet, emj_81438, Decoration_Pack — plus
+        # Udif7rr7 and NewsEmoji, already recorded) resolved via
+        # getStickerSet + getCustomEmojiStickers, 28 sets,
+        # 1625/1625 verified. Every alt char not already in the
+        # map gets a premium version here.
+        "alarm_clock": 6285240160120477644,  # ⏰ ZEROX_660_by_TgEmodziBot
+        "apple": 5219806684066618617,  # 🍎 Decoration_Pack
+        "balloon": 6111622644119902458,  # 🎈 emj_81438_by_TgEmojis_bot
+        "banana": 5215508435415604732,  # 🍌 Decoration_Pack
+        "bat": 6282611957962906439,  # 🦇 ZEROX_660_by_TgEmodziBot
+        "bird": 6109491532887235167,  # 🐦 emj_81438_by_TgEmojis_bot
+        "biting_lip": 6260073653220675991,  # 🫦 emj_81438_by_TgEmojis_bot
+        "black_cat": 5213235710521254448,  # 🐈‍⬛ Decoration_Pack
+        "blue_heart": 6282721857586074804,  # 💙 ZEROX_660_by_TgEmodziBot
+        "blue_square": 5213195496742460729,  # 🟦 Decoration_Pack
+        "blush_smile": 6183512317821457841,  # 😊 emj_81438_by_TgEmojis_bot
+        "butterfly": 6282760761399841824,  # 🦋 ZEROX_660_by_TgEmodziBot
+        "calendar": 6266947228686892459,  # 🗓 ZEROX_660_by_TgEmodziBot
+        "call_me_hand": 6275774417272314506,  # 🤙 ZEROX_660_by_TgEmodziBot
+        "chains": 6267115986541877538,  # ⛓ ZEROX_660_by_TgEmodziBot
+        "christmas_tree": 6264896892904150065,  # 🎄 ZEROX_660_by_TgEmodziBot
+        "cloud": 5224327270289644832,  # ☁ Decoration_Pack
+        "clown": 6109353007307037236,  # 🤡 emj_81438_by_TgEmojis_bot
+        "cocktail_glass": 6337057364293719177,  # 🍸 emj_81438_by_TgEmojis_bot
+        "cold_sweat": 6260478625687018336,  # 😓 emj_81438_by_TgEmojis_bot
+        "comet": 6109464955629606843,  # ☄ emj_81438_by_TgEmojis_bot
+        "computer": 5213323619911868787,  # 💻 Decoration_Pack
+        "cool": 6267234561998984997,  # 🆒 ZEROX_660_by_TgEmodziBot
+        "cool_face": 6264546492292273861,  # 😎 ZEROX_660_by_TgEmodziBot
+        "cross_mark": 5215572533507529497,  # ❎ Decoration_Pack
+        "crying": 6267237615720731788,  # 😭 ZEROX_660_by_TgEmodziBot
+        "cupcake": 6109669018115773789,  # 🧁 emj_81438_by_TgEmojis_bot
+        "diamond_dot": 5213240855892073022,  # 💠 Decoration_Pack
+        "disappointed": 6233136657722251031,  # 😞 emj_81438_by_TgEmojis_bot
+        "divide": 5224276344862417035,  # ➗ Decoration_Pack
+        "diving_mask": 5213096613710406735,  # 🤿 Decoration_Pack
+        "dizzy": 6185739709335998839,  # 💫 emj_81438_by_TgEmojis_bot
+        "dizzy_face": 6266950140674708467,  # 😵‍💫 ZEROX_660_by_TgEmodziBot
+        "down_arrow": 6233317712068613378,  # ⬇ emj_81438_by_TgEmojis_bot
+        "dragon": 6282889047778007721,  # 🐉 ZEROX_660_by_TgEmodziBot
+        "droplet": 5215422445875372537,  # 💧 Decoration_Pack
+        "duck": 6186020952384475802,  # 🦆 emj_81438_by_TgEmojis_bot
+        "envelope": 6264777724741556322,  # ✉ ZEROX_660_by_TgEmodziBot
+        "exclamation": 6267256822814480365,  # ❗ ZEROX_660_by_TgEmodziBot
+        "eye_in_speech_bubble": 5215189680122766701,  # 👁‍🗨 Decoration_Pack
+        "eyes": 6267186570034419608,  # 👀 ZEROX_660_by_TgEmodziBot
+        "face_palm": 6109264367771980661,  # 🤦‍♂ emj_81438_by_TgEmojis_bot
+        "fallen_leaf": 6186176846812418718,  # 🍂 emj_81438_by_TgEmojis_bot
+        "fast_down": 6266818688905648040,  # ⏬ ZEROX_660_by_TgEmodziBot
+        "fearful": 6109587113089439675,  # 😨 emj_81438_by_TgEmojis_bot
+        "feather": 6109275865399432385,  # 🪶 emj_81438_by_TgEmojis_bot
+        "film_frames": 5222297223932419849,  # 🎞 Decoration_Pack
+        "fireworks": 6183456844023862509,  # 🎆 emj_81438_by_TgEmojis_bot
+        "fleur_de_lis": 6266961380604123114,  # ⚜ ZEROX_660_by_TgEmodziBot
+        "folded_hands": 6188221998569624607,  # 🙏 emj_81438_by_TgEmojis_bot
+        "foot": 6284857800656951028,  # 🦶 ZEROX_660_by_TgEmodziBot
+        "full_moon": 6115935547199329919,  # 🌕 emj_81438_by_TgEmojis_bot
+        "goblin": 6282822565979234932,  # 👺 ZEROX_660_by_TgEmodziBot
+        "green_apple": 6267235257783686837,  # 🍏 ZEROX_660_by_TgEmodziBot
+        "green_square": 5215584860063669771,  # 🟩 Decoration_Pack
+        "growing_heart": 5220092801902976501,  # 💗 Decoration_Pack
+        "halo": 6282567341842633593,  # 😇 ZEROX_660_by_TgEmodziBot
+        "hand_over_mouth": 6109215430914610696,  # 🤭 emj_81438_by_TgEmojis_bot
+        "handshake": 6264720734820505831,  # 🤝 ZEROX_660_by_TgEmodziBot
+        "heart": 6266992763930158001,  # ❤ ZEROX_660_by_TgEmodziBot
+        "heart_decoration": 5215327827745839526,  # 💟 Decoration_Pack
+        "heart_exclamation": 5213195758735467306,  # ❣ Decoration_Pack
+        "heart_eyes": 6271272333768398421,  # 😍 ZEROX_660_by_TgEmodziBot
+        "heart_hands": 5213274008744632782,  # 🫶 Decoration_Pack
+        "heart_on_fire": 6267140231632262769,  # ❤️‍🔥 ZEROX_660_by_TgEmodziBot
+        "heart_with_arrow": 6266818250818983044,  # 💘 ZEROX_660_by_TgEmodziBot
+        "horns_smile": 6260265754222924781,  # 😈 emj_81438_by_TgEmojis_bot
+        "horse": 6285301612512549248,  # 🐎 ZEROX_660_by_TgEmodziBot
+        "hourglass_empty": 6267229004311303657,  # ⌛ ZEROX_660_by_TgEmodziBot
+        "hundred_points": 6233437704864929299,  # 💯 emj_81438_by_TgEmojis_bot
+        "imp": 6266786163118314630,  # 👿 ZEROX_660_by_TgEmodziBot
+        "infinity": 5215659875962462292,  # ♾ Decoration_Pack
+        "input_latin_letters": 4983643225781699472,  # 🔡 mermaidbluegillet
+        "joy": 6266775610383668298,  # 😂 ZEROX_660_by_TgEmodziBot
+        "keycap_0": 5217809408309861154,  # 0️⃣ Decoration_Pack
+        "keycap_1": 6109333310587018875,  # 1️⃣ emj_81438_by_TgEmojis_bot
+        "keycap_10": 5217773442253725555,  # 🔟 Decoration_Pack
+        "keycap_2": 6111445103056786552,  # 2️⃣ emj_81438_by_TgEmojis_bot
+        "keycap_3": 6111929373504312169,  # 3️⃣ emj_81438_by_TgEmojis_bot
+        "kiss": 6269374989015717184,  # 😘 ZEROX_660_by_TgEmodziBot
+        "kissing_cat": 6183997331298325247,  # 😽 emj_81438_by_TgEmojis_bot
+        "kitchen_knife": 6188087407179470181,  # 🔪 emj_81438_by_TgEmojis_bot
+        "ladybug": 6185942006590608576,  # 🐞 emj_81438_by_TgEmojis_bot
+        "large_circle": 6282702779341346176,  # ⭕ ZEROX_660_by_TgEmodziBot
+        "laughing": 6266909437269644629,  # 😆 ZEROX_660_by_TgEmodziBot
+        "level_slider": 6264989131621798851,  # 🎚 ZEROX_660_by_TgEmodziBot
+        "lion": 6282641460093260838,  # 🦁 ZEROX_660_by_TgEmodziBot
+        "lollipop": 6269155881259112078,  # 🍭 ZEROX_660_by_TgEmodziBot
+        "loudspeaker": 5217943819311389632,  # 📢 Decoration_Pack
+        "mailbox": 5213184454381543699,  # 📬 Decoration_Pack
+        "man_dancing": 6282730730988508620,  # 🕺 ZEROX_660_by_TgEmodziBot
+        "man_teacher": 6267150926100829360,  # 👨‍🏫 ZEROX_660_by_TgEmodziBot
+        "melting_face": 6271309266192176672,  # 🫠 ZEROX_660_by_TgEmodziBot
+        "microphone": 6109651730872408665,  # 🎤 emj_81438_by_TgEmojis_bot
+        "mirror_ball": 5213068975595854508,  # 🪩 Decoration_Pack
+        "moai": 6282545647962821354,  # 🗿 ZEROX_660_by_TgEmodziBot
+        "mobile": 5220069871072583573,  # 📱 Decoration_Pack
+        "money_bag": 6267068789146260253,  # 💰 ZEROX_660_by_TgEmodziBot
+        "money_face": 6186175669991379791,  # 🤑 emj_81438_by_TgEmojis_bot
+        "money_with_wings": 6185701917918763252,  # 💸 emj_81438_by_TgEmojis_bot
+        "monocle": 5388767467675852523,  # 🧐 Decoration_Pack
+        "mouth": 5213227721882082247,  # 👄 Decoration_Pack
+        "movie_camera": 6264778055454036969,  # 🎥 ZEROX_660_by_TgEmodziBot
+        "muscle": 6282632651115336496,  # 💪 ZEROX_660_by_TgEmodziBot
+        "musical_note": 6283003285318145314,  # 🎵 ZEROX_660_by_TgEmodziBot
+        "musical_score": 6285196192540267991,  # 🎼 ZEROX_660_by_TgEmodziBot
+        "name_badge": 5215414165178425004,  # 📛 Decoration_Pack
+        "new_moon_face": 6109305698242271469,  # 🌚 emj_81438_by_TgEmojis_bot
+        "ninja": 6233527959307688784,  # 🥷 emj_81438_by_TgEmojis_bot
+        "no_good": 6264771385369827162,  # 🙅 ZEROX_660_by_TgEmodziBot
+        "no_mouth": 6109210444457581233,  # 😶 emj_81438_by_TgEmojis_bot
+        "nut_and_bolt": 5215327492738392838,  # 🔩 Decoration_Pack
+        "octopus": 5212999869572062406,  # 🐙 Decoration_Pack
+        "ok_hand": 5217623212887644550,  # 👌 Decoration_Pack
+        "orange_circle": 5215200271512117515,  # 🟠 Decoration_Pack
+        "owl": 6186045884669628967,  # 🦉 emj_81438_by_TgEmojis_bot
+        "panda_face": 6233287728901921071,  # 🐼 emj_81438_by_TgEmojis_bot
+        "partying_face": 6266905902511559661,  # 🥳 ZEROX_660_by_TgEmodziBot
+        "peace": 5213107020416164074,  # ✌ Decoration_Pack
+        "peeking_face": 6264592461327241791,  # 🫣 ZEROX_660_by_TgEmodziBot
+        "pencil": 5213305971891248967,  # ✏ Decoration_Pack
+        "pile_of_poo": 6266770301804091777,  # 💩 ZEROX_660_by_TgEmodziBot
+        "ping_pong": 5220226955206467824,  # 🏓 Decoration_Pack
+        "play_button": 6266829404849050968,  # ▶ ZEROX_660_by_TgEmodziBot
+        "point_at_viewer": 5213223087612371830,  # 🫵 Decoration_Pack
+        "point_up": 6111443144551699001,  # 👆 emj_81438_by_TgEmojis_bot
+        "polar_bear": 5215330271582232147,  # 🐻‍❄ Decoration_Pack
+        "prince": 5215399540814781035,  # 🤴 Decoration_Pack
+        "purple_circle": 5220118339778518173,  # 🟣 Decoration_Pack
+        "purple_heart": 5215715272450645010,  # 💜 Decoration_Pack
+        "question": 6282525354242348869,  # ❓ ZEROX_660_by_TgEmodziBot
+        "railway": 5215273986035817710,  # 🚟 Decoration_Pack
+        "red_square": 5213240288956390744,  # 🟥 Decoration_Pack
+        "repeat_one": 5213203794619277246,  # 🔂 Decoration_Pack
+        "return_arrow": 5215369634957501188,  # ↪ Decoration_Pack
+        "ringed_planet": 6282744801301370070,  # 🪐 ZEROX_660_by_TgEmodziBot
+        "rofl": 6267086316907795595,  # 🤣 ZEROX_660_by_TgEmodziBot
+        "rose": 6116430525000324744,  # 🌹 emj_81438_by_TgEmojis_bot
+        "round_pushpin": 6161188739969194553,  # 📍 emj_81438_by_TgEmojis_bot
+        "salt_shaker": 5215413739976661923,  # 🧂 Decoration_Pack
+        "see_no_evil": 5215541072872086569,  # 🙈 Decoration_Pack
+        "shield": 5215669479509335000,  # 🛡 Decoration_Pack
+        "shinto_shrine": 5215430039377550759,  # ⛩ Decoration_Pack
+        "siren": 6267144651153609853,  # 🚨 ZEROX_660_by_TgEmodziBot
+        "skull": 6282728866972702273,  # 💀 ZEROX_660_by_TgEmodziBot
+        "skull_crossbones": 6109451886044124125,  # ☠ emj_81438_by_TgEmojis_bot
+        "sleeping": 5217882379804221460,  # 💤 Decoration_Pack
+        "sleepy": 6266898047016375762,  # 😴 ZEROX_660_by_TgEmodziBot
+        "slight_smile": 6186170065059058057,  # 🙂 emj_81438_by_TgEmojis_bot
+        "smile_eyes": 6266802140396655915,  # 😄 ZEROX_660_by_TgEmodziBot
+        "smiley_open": 6264538349034281099,  # 😃 ZEROX_660_by_TgEmodziBot
+        "smiling_hearts": 6271319574113687428,  # 🥰 ZEROX_660_by_TgEmodziBot
+        "smoking": 6109170716010091984,  # 🚬 emj_81438_by_TgEmojis_bot
+        "snowflake": 6267296048750795428,  # ❄ ZEROX_660_by_TgEmodziBot
+        "soon": 6266866272848321043,  # 🔜 ZEROX_660_by_TgEmodziBot
+        "sos": 5220108512893344933,  # 🆘 Decoration_Pack
+        "spider": 6282555152725447369,  # 🕷 ZEROX_660_by_TgEmodziBot
+        "spider_web": 6282698011927647202,  # 🕸 ZEROX_660_by_TgEmodziBot
+        "star_eyes": 6267091732861555879,  # 🤩 ZEROX_660_by_TgEmodziBot
+        "stop_square": 6282581974796211552,  # ⏹ ZEROX_660_by_TgEmodziBot
+        "storm_cloud": 5215480204595568043,  # 🌩 Decoration_Pack
+        "studio_microphone": 5217716435152805326,  # 🎙 Decoration_Pack
+        "sun": 5219879737165356051,  # ☀ Decoration_Pack
+        "superhero": 6269279310029265574,  # 🦸 emj_81438_by_TgEmojis_bot
+        "t_rex": 6186233896863011865,  # 🦖 emj_81438_by_TgEmojis_bot
+        "telephone_receiver": 6282996898701775483,  # 📞 ZEROX_660_by_TgEmodziBot
+        "thinking": 5215329773366025981,  # 🤔 Decoration_Pack
+        "thought_balloon": 6266764202950530136,  # 💭 ZEROX_660_by_TgEmodziBot
+        "thumbs_down": 6267000941547885720,  # 👎 ZEROX_660_by_TgEmodziBot
+        "thumbs_up": 6267032805910254913,  # 👍 ZEROX_660_by_TgEmodziBot
+        "top": 6267192196441577181,  # 🔝 ZEROX_660_by_TgEmodziBot
+        "traffic_light": 6269130601081608904,  # 🚦 ZEROX_660_by_TgEmodziBot
+        "truck": 5215493819641895305,  # 🚛 Decoration_Pack
+        "two_hearts": 6116373672518227890,  # 💕 emj_81438_by_TgEmojis_bot
+        "under_18": 5217465999904743610,  # 🔞 Decoration_Pack
+        "video_game": 5213435366370975753,  # 🎮 Decoration_Pack
+        "volleyball": 5217911744495624141,  # 🏐 Decoration_Pack
+        "wave": 5219773947825889028,  # 👋 Decoration_Pack
+        "whale": 6282818902372128272,  # 🐋 ZEROX_660_by_TgEmodziBot
+        "white_heart": 5213148582814687024,  # 🤍 Decoration_Pack
+        "wine_glass": 6267149259653518704,  # 🍷 ZEROX_660_by_TgEmodziBot
+        "woman_technologist": 5215263059639017128,  # 👩‍💻 Decoration_Pack
+        "woman_tipping_hand": 5215685645766237545,  # 💁‍♀ Decoration_Pack
+        "wow": 6267257488534410282,  # 😮 ZEROX_660_by_TgEmodziBot
+        "yellow_heart": 5213459976533581054,  # 💛 Decoration_Pack
+        "yummy": 6267062046047605733,  # 😋 ZEROX_660_by_TgEmodziBot
     }
 
     def test_style_map(self):
@@ -672,13 +864,13 @@ class TestButtonStyleSystem(unittest.TestCase):
             {**self.VERIFIED_PREMIUM_IDS, **self.NEW_PREMIUM_IDS},
         )
         # No invented IDs: every document_id must come from one of the
-        # 24 sets resolved live via getStickerSet (tests/emoji_sets.json).
+        # 28 sets resolved live via getStickerSet (tests/emoji_sets.json).
         with open(
             os.path.join(REPO_ROOT, "tests", "emoji_sets.json"),
             encoding="utf-8",
         ) as f:
             resolved = json.load(f)
-        self.assertEqual(len(resolved["resolved_sets"]), 24)
+        self.assertEqual(len(resolved["resolved_sets"]), 28)
         self.assertEqual(resolved["unresolved_sets"], {})
         all_ids = {
             cid
@@ -856,7 +1048,9 @@ class TestCustomButtons(unittest.TestCase):
                     "created_at": bot.custom_buttons[btn_id]["created_at"],
                     "icon": None,
                     "entities": [],
-                    "messages": [{"text": "Hello there", "entities": []}],
+                    "messages": [
+                        {"text": "Hello there", "entities": [], "media": None}
+                    ],
                     "name_entities": [],
                 }
             ],
@@ -942,12 +1136,11 @@ class TestCustomButtons(unittest.TestCase):
         self.assertEqual(plain, "👑 VIP Hello")
 
     def test_premium_map_unchanged(self):
-        # The verified premium emojis: 72 from before, plus the 3 the
-        # 2026-11-07 screenshot bug proved were missing (🌟 😁 ✔️ —
-        # verified IDs from the 24 resolved sets, same emoji_H_M pack
-        # as the crown). Same size, same content otherwise — nothing
-        # else was added, and no ID was changed.
-        self.assertEqual(len(bot.PREMIUM_EMOJI), 75)
+        # The verified premium emojis: 75 from before, plus the 186
+        # from the 6 new user-supplied sets (2026-11-07, 28 sets,
+        # 1625/1625 verified). Same size, same content otherwise —
+        # nothing else was added, and no ID was changed.
+        self.assertEqual(len(bot.PREMIUM_EMOJI), 261)
         self.assertEqual(
             bot.PREMIUM_EMOJI,
             {
@@ -1136,7 +1329,7 @@ def _custom_entity(offset, length, doc_id):
 
 class TestPremiumEmojiPreservation(unittest.TestCase):
     """The 2026-11-07 live bug: an admin's premium emoji was lost at
-    creation time — a different (72-map) emoji showed on tap, or no
+    creation time — a different (261-map) emoji showed on tap, or no
     premium emoji at all. These tests reproduce both reports."""
 
     def setUp(self):
@@ -1158,7 +1351,7 @@ class TestPremiumEmojiPreservation(unittest.TestCase):
 
     def test_admin_custom_emoji_round_trips_exact_doc_id(self):
         # Admin types a premium 🔥 from THEIR pack (doc 999...), NOT
-        # the 72-map fire. Tap must show 999..., not our fire.
+        # the 261-map fire. Tap must show 999..., not our fire.
         admin_doc = 9999999999999999999
         ev = _fake_admin_event(
             "🔥 Big sale today!", [_custom_entity(0, 2, admin_doc)]
@@ -1182,19 +1375,21 @@ class TestPremiumEmojiPreservation(unittest.TestCase):
         self.assertEqual((custom[0].offset, custom[0].length), (0, 2))
 
     def test_unmapped_plain_emoji_stays_itself(self):
-        # 😂 is in no map: no custom entity is invented for it, and the
-        # text comes back unchanged (it must not turn into another emoji).
-        plain, stored = bot.prepare_button_text("😂 funny", [])
-        self.assertEqual((plain, stored), ("😂 funny", []))
+        # 🎬 is in no map (and in no resolved set): no custom entity
+        # is invented for it, and the text comes back unchanged (it
+        # must not turn into another emoji). (😂 used to be the
+        # example here, but the 2026-11-07 ZEROX pack added it.)
+        plain, stored = bot.prepare_button_text("🎬 funny", [])
+        self.assertEqual((plain, stored), ("🎬 funny", []))
         text, ents = bot.render_button_message(plain, stored)
-        self.assertEqual(text, "😂 funny")
+        self.assertEqual(text, "🎬 funny")
         self.assertEqual(
             [e for e in ents if type(e).__name__ == "MessageEntityCustomEmoji"],
             [],
         )
 
     def test_mapped_unicode_emoji_still_renders_premium(self):
-        # Plain Unicode 👑 (in the 72-map) still renders premium on tap.
+        # Plain Unicode 👑 (in the 261-map) still renders premium on tap.
         plain, stored = bot.prepare_button_text("👑 VIP", [])
         text, ents = bot.render_button_message(plain, stored)
         custom = [e for e in ents if type(e).__name__ == "MessageEntityCustomEmoji"]
@@ -1203,7 +1398,7 @@ class TestPremiumEmojiPreservation(unittest.TestCase):
 
     def test_original_custom_emoji_wins_over_72_map(self):
         # Same character 👑, admin's own pack doc 777: tap shows 777,
-        # never the 72-map crown.
+        # never the 261-map crown.
         ev = _fake_admin_event("👑 Hi", [_custom_entity(0, 2, 777)])
         plain, stored = bot.prepare_button_text(
             "👑 Hi", bot.extract_entities_for_text(ev, "👑 Hi")
@@ -1586,7 +1781,7 @@ class TestExactUserFlow(unittest.IsolatedAsyncioTestCase):
             bot.extract_entities_for_text(name_ev, name)
         )
         # Step 2 — message text with the admin's premium 🎉 (char 🎉
-        # is in the 72-map too, so a wrong implementation would swap
+        # is in the 261-map too, so a wrong implementation would swap
         # it for the map's party id).
         text_ev = _fake_admin_event(
             "🎉 Big sale today!", [_custom_entity(0, 2, text_doc)]
@@ -3004,3 +3199,385 @@ class TestAdminDesignSystem(unittest.TestCase):
         ]
         for text in texts:
             self.assertNoOldBoxes(text, "admin payload sweep")
+
+
+def _fake_video_event(caption=""):
+    """A minimal stand-in for a Telethon NewMessage event carrying a
+    video (MessageMediaDocument with a video/mp4 Document)."""
+    from types import SimpleNamespace
+
+    doc = SimpleNamespace(
+        id=123456789,
+        access_hash=987654321,
+        file_reference=b"ref-bytes-123",
+        mime_type="video/mp4",
+    )
+    ev = _FakeEvent()
+    ev.sender_id = 111
+    ev.raw_text = caption
+    ev.message = SimpleNamespace(message=caption, entities=[])
+    ev.media = SimpleNamespace(document=doc)
+    ev.video = doc
+    ev.photo = None
+    return ev
+
+
+def _fake_photo_event(caption=""):
+    """Same, but a photo (MessageMediaPhoto)."""
+    from types import SimpleNamespace
+
+    photo = SimpleNamespace(
+        id=555666777, access_hash=111222333, file_reference=b"photo-ref"
+    )
+    ev = _FakeEvent()
+    ev.sender_id = 111
+    ev.raw_text = caption
+    ev.message = SimpleNamespace(message=caption, entities=[])
+    ev.media = SimpleNamespace(photo=photo)
+    ev.video = None
+    ev.photo = photo
+    return ev
+
+
+VIDEO_MEDIA = {
+    "kind": "video",
+    "id": 123456789,
+    "access_hash": 987654321,
+    "file_reference": "cmVmLWJ5dGVzLTEyMw==",  # base64 of b"ref-bytes-123"
+    "mime_type": "video/mp4",
+}
+
+
+class TestCustomButtonVideo(unittest.IsolatedAsyncioTestCase):
+    """2026-11-07 live bug: an admin could not even ADD a video to a
+    custom button. A video-only message has no raw_text, so the
+    MESSAGE TEXT step rejected it ("Message text khaali nahi ho
+    sakta") and the flow stalled; a video WITH a caption stored only
+    the caption and silently dropped the video; on tap only text was
+    ever sent. The fix stores the video's Telegram media reference
+    (document id + access hash + file reference) with the message and
+    re-sends it on tap."""
+
+    def setUp(self):
+        self._old_db_path = bot.DB_PATH
+        self._tmp_db = os.path.join(
+            tempfile.mkdtemp(prefix="sigma_bro_btn_"), "bot_data.db"
+        )
+        bot.DB_PATH = type(bot.DB_PATH)(self._tmp_db)
+        bot.init_db()
+        bot.custom_buttons.clear()
+        bot.admin_chat_state.clear()
+
+    def tearDown(self):
+        bot.custom_buttons.clear()
+        bot.admin_chat_state.clear()
+        bot.DB_PATH = self._old_db_path
+        try:
+            os.remove(self._tmp_db)
+        except OSError:
+            pass
+
+    async def _drive_admin_handler(self, ev):
+        """Drive handle_admin_chat_state directly: it raises
+        StopPropagation after handling (normal Telethon flow)."""
+        from telethon import events as _tg_events
+
+        try:
+            await bot.handle_admin_chat_state(ev)
+        except _tg_events.StopPropagation:
+            pass
+
+    # --- Media reference capture ---
+
+    def test_extract_media_reference_from_video_event(self):
+        ref = bot.extract_media_reference(_fake_video_event())
+        self.assertEqual(ref["kind"], "video")
+        self.assertEqual(ref["id"], 123456789)
+        self.assertEqual(ref["access_hash"], 987654321)
+        self.assertEqual(ref["mime_type"], "video/mp4")
+        import base64
+
+        self.assertEqual(
+            base64.b64decode(ref["file_reference"]), b"ref-bytes-123"
+        )
+
+    def test_extract_media_reference_from_photo_event(self):
+        ref = bot.extract_media_reference(_fake_photo_event())
+        self.assertEqual(ref["kind"], "photo")
+        self.assertEqual(ref["id"], 555666777)
+
+    def test_extract_media_reference_none_for_text_only(self):
+        ev = _fake_admin_event("hello", [])
+        ref = bot.extract_media_reference(ev)
+        self.assertIsNone(ref)
+
+    def test_media_to_input_file_round_trips(self):
+        from telethon.tl.types import InputDocument, InputPhoto
+
+        f = bot.media_to_input_file(VIDEO_MEDIA)
+        self.assertIsInstance(f, InputDocument)
+        self.assertEqual((f.id, f.access_hash), (123456789, 987654321))
+        self.assertEqual(bytes(f.file_reference), b"ref-bytes-123")
+        photo_media = {
+            "kind": "photo",
+            "id": 555666777,
+            "access_hash": 111222333,
+            "file_reference": "cGhvdG8tcmVm",
+        }
+        pf = bot.media_to_input_file(photo_media)
+        self.assertIsInstance(pf, InputPhoto)
+        self.assertIsNone(bot.media_to_input_file(None))
+        self.assertIsNone(bot.media_to_input_file({"kind": "video"}))
+
+    # --- Creation step accepts a video (the user's actual complaint) ---
+
+    async def test_creation_step_accepts_video_only_message(self):
+        bot.admin_chat_state[111] = {"step": "cb_step_text", "name": "Vid"}
+        ev = _fake_video_event()
+        await self._drive_admin_handler(ev)
+        state = bot.admin_chat_state.get(111)
+        self.assertIsNotNone(state)
+        self.assertEqual(state.get("step"), "cb_step_more")
+        self.assertEqual(len(state.get("messages") or []), 1)
+        self.assertEqual(state["messages"][0].get("media", {}).get("kind"), "video")
+        # No "khaali" rejection was sent.
+        self.assertFalse(
+            any("khaali" in str(c[1]) for c in ev.calls if c[0] == "reply")
+        )
+
+    async def test_creation_step_accepts_video_with_caption(self):
+        bot.admin_chat_state[111] = {"step": "cb_step_text", "name": "Vid"}
+        ev = _fake_video_event("Dekho ye video!")
+        await self._drive_admin_handler(ev)
+        state = bot.admin_chat_state.get(111)
+        self.assertEqual(state.get("step"), "cb_step_more")
+        self.assertEqual(state["messages"][0]["text"], "Dekho ye video!")
+        self.assertEqual(state["messages"][0].get("media", {}).get("kind"), "video")
+
+    async def test_creation_step_still_rejects_empty_text_without_media(self):
+        bot.admin_chat_state[111] = {"step": "cb_step_text", "name": "Vid"}
+        ev = _FakeEvent()
+        ev.sender_id = 111
+        ev.raw_text = ""
+        ev.message = SimpleNamespace(message="", entities=[])
+        ev.media = None
+        ev.video = None
+        ev.photo = None
+        await self._drive_admin_handler(ev)
+        self.assertEqual(bot.admin_chat_state[111].get("step"), "cb_step_text")
+
+    # --- Storage ---
+
+    def test_video_only_message_creates_button(self):
+        btn_id = bot.create_custom_button(
+            "Vid", "", "blue", 111,
+            messages=[{"text": "", "entities": [], "media": VIDEO_MEDIA}],
+        )
+        msgs = bot.get_button_messages(bot.custom_buttons[btn_id])
+        self.assertEqual(len(msgs), 1)
+        self.assertEqual(msgs[0].get("media"), VIDEO_MEDIA)
+
+    def test_video_with_caption_stores_both(self):
+        btn_id = bot.create_custom_button(
+            "Vid", "Dekho!", "blue", 111,
+            messages=[{"text": "Dekho!", "entities": [], "media": VIDEO_MEDIA}],
+        )
+        msgs = bot.get_button_messages(bot.custom_buttons[btn_id])
+        self.assertEqual(msgs[0]["text"], "Dekho!")
+        self.assertEqual(msgs[0].get("media"), VIDEO_MEDIA)
+
+    def test_media_round_trips_through_db(self):
+        btn_id = bot.create_custom_button(
+            "Vid", "", "blue", 111,
+            messages=[{"text": "", "entities": [], "media": VIDEO_MEDIA}],
+        )
+        bot.custom_buttons.clear()
+        bot.load_from_db()
+        msgs = bot.get_button_messages(bot.custom_buttons[btn_id])
+        self.assertEqual(len(msgs), 1)
+        self.assertEqual(msgs[0].get("media"), VIDEO_MEDIA)
+
+    def test_mixed_text_and_video_messages_keep_order(self):
+        btn_id = bot.create_custom_button(
+            "Mix", "Pehla text", "green", 111,
+            messages=[
+                {"text": "Pehla text", "entities": []},
+                {"text": "", "entities": [], "media": VIDEO_MEDIA},
+                {"text": "Aakhri text", "entities": []},
+            ],
+        )
+        msgs = bot.get_button_messages(bot.custom_buttons[btn_id])
+        self.assertEqual(len(msgs), 3)
+        self.assertIsNone(msgs[0].get("media"))
+        self.assertEqual(msgs[1].get("media"), VIDEO_MEDIA)
+        self.assertIsNone(msgs[2].get("media"))
+
+    # --- Tap sends the video ---
+
+    async def test_tap_sends_video_file(self):
+        import re
+
+        btn_id = bot.create_custom_button(
+            "Vid", "", "blue", 111,
+            messages=[{"text": "", "entities": [], "media": VIDEO_MEDIA}],
+        )
+        event = _FakeEvent()
+        event.sender_id = 999
+        event.pattern_match = re.match(
+            rb"^usr_btn_(\d+)$", f"usr_btn_{btn_id}".encode()
+        )
+        event.calls = []
+
+        async def _answer(text=None, **kwargs):
+            event.calls.append(("answer", text, kwargs))
+
+        event.answer = _answer
+        await bot.custom_button_tap(event)
+        responds = [c for c in event.calls if c[0] == "respond"]
+        self.assertEqual(len(responds), 1)
+        from telethon.tl.types import InputDocument
+
+        sent_file = responds[0][2].get("file")
+        self.assertIsInstance(sent_file, InputDocument)
+        self.assertEqual(sent_file.id, 123456789)
+
+    async def test_tap_sends_video_with_caption(self):
+        import re
+
+        btn_id = bot.create_custom_button(
+            "Vid", "Dekho!", "blue", 111,
+            messages=[{"text": "Dekho!", "entities": [], "media": VIDEO_MEDIA}],
+        )
+        event = _FakeEvent()
+        event.sender_id = 999
+        event.pattern_match = re.match(
+            rb"^usr_btn_(\d+)$", f"usr_btn_{btn_id}".encode()
+        )
+        event.calls = []
+
+        async def _answer(text=None, **kwargs):
+            event.calls.append(("answer", text, kwargs))
+
+        event.answer = _answer
+        await bot.custom_button_tap(event)
+        responds = [c for c in event.calls if c[0] == "respond"]
+        self.assertEqual(len(responds), 1)
+        self.assertEqual(responds[0][1], "Dekho!")
+        self.assertIn("file", responds[0][2])
+
+    async def test_tap_text_only_button_sends_no_file(self):
+        import re
+
+        btn_id = bot.create_custom_button(
+            "Txt", "Sirf text", "blue", 111
+        )
+        event = _FakeEvent()
+        event.sender_id = 999
+        event.pattern_match = re.match(
+            rb"^usr_btn_(\d+)$", f"usr_btn_{btn_id}".encode()
+        )
+        event.calls = []
+
+        async def _answer(text=None, **kwargs):
+            event.calls.append(("answer", text, kwargs))
+
+        event.answer = _answer
+        await bot.custom_button_tap(event)
+        responds = [c for c in event.calls if c[0] == "respond"]
+        self.assertEqual(len(responds), 1)
+        self.assertEqual(responds[0][1], "Sirf text")
+        self.assertNotIn("file", responds[0][2])
+
+    # --- Preview + backup ---
+
+    def test_preview_shows_video_marker(self):
+        text, _ = bot.preview_custom_button_multi(
+            "Vid", "blue", [("", [], VIDEO_MEDIA)]
+        )
+        self.assertIn("🎬 Video", text)
+
+    def test_backup_restore_round_trips_media(self):
+        bot.create_custom_button(
+            "Vid", "", "blue", 111,
+            messages=[{"text": "Dekho!", "entities": [], "media": VIDEO_MEDIA}],
+        )
+        data = bot.build_backup_data()
+        bot.custom_buttons.clear()
+        bot.restore_from_dict(data)
+        self.assertEqual(len(bot.custom_buttons), 1)
+        msgs = bot.get_button_messages(
+            next(iter(bot.custom_buttons.values()))
+        )
+        self.assertEqual(msgs[0].get("media"), VIDEO_MEDIA)
+
+    def test_old_backup_without_media_restores_fine(self):
+        bot.create_custom_button("Txt", "Hello", "green", 111)
+        data = bot.build_backup_data()
+        # Strip media keys, like a backup from before this feature.
+        for b in data["custom_buttons"]:
+            for m in b.get("messages", []):
+                m.pop("media", None)
+        bot.custom_buttons.clear()
+        bot.restore_from_dict(data)
+        self.assertEqual(len(bot.custom_buttons), 1)
+        msgs = bot.get_button_messages(
+            next(iter(bot.custom_buttons.values()))
+        )
+        self.assertEqual(msgs[0]["text"], "Hello")
+        self.assertIsNone(msgs[0].get("media"))
+
+    def test_old_schema_db_gains_media_column_and_keeps_buttons(self):
+        # A DB file from before the video fix has no media_json column
+        # on custom_button_messages. init_db must add it, and the old
+        # text button must still load (media None).
+        import sqlite3
+
+        old_db = os.path.join(
+            tempfile.mkdtemp(prefix="sigma_bro_btn_"), "bot_data.db"
+        )
+        with sqlite3.connect(old_db) as conn:
+            conn.execute(
+                "CREATE TABLE custom_buttons (id INTEGER PRIMARY KEY "
+                "AUTOINCREMENT, name TEXT UNIQUE NOT NULL, text TEXT NOT "
+                "NULL, style TEXT NOT NULL DEFAULT 'blue', created_by "
+                "INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, "
+                "icon INTEGER, entities_json TEXT NOT NULL DEFAULT '[]', "
+                "name_entities_json TEXT NOT NULL DEFAULT '[]')"
+            )
+            conn.execute(
+                "CREATE TABLE custom_button_messages (id INTEGER PRIMARY "
+                "KEY AUTOINCREMENT, button_id INTEGER NOT NULL, position "
+                "INTEGER NOT NULL, text TEXT NOT NULL, entities_json TEXT "
+                "NOT NULL DEFAULT '[]', UNIQUE(button_id, position))"
+            )
+            conn.execute(
+                "INSERT INTO custom_buttons (name, text, style, "
+                "created_by, created_at) VALUES ('Old', 'Hello', 'blue', "
+                "111, '2026-11-07 10:00')"
+            )
+            conn.execute(
+                "INSERT INTO custom_button_messages (button_id, position, "
+                "text, entities_json) VALUES (1, 0, 'Hello', '[]')"
+            )
+        bot.DB_PATH = type(bot.DB_PATH)(old_db)
+        bot.init_db()
+        with sqlite3.connect(old_db) as conn:
+            cols = {
+                row[1]
+                for row in conn.execute(
+                    "PRAGMA table_info(custom_button_messages)"
+                )
+            }
+        self.assertIn("media_json", cols)
+        bot.custom_buttons.clear()
+        bot.load_from_db()
+        self.assertEqual(len(bot.custom_buttons), 1)
+        msgs = bot.get_button_messages(
+            next(iter(bot.custom_buttons.values()))
+        )
+        self.assertEqual(msgs[0]["text"], "Hello")
+        self.assertIsNone(msgs[0].get("media"))
+        try:
+            os.remove(old_db)
+        except OSError:
+            pass

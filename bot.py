@@ -1,6 +1,7 @@
 import os
 import re
 import time
+import base64
 import json
 import asyncio
 import functools
@@ -19,7 +20,9 @@ from telethon.extensions import markdown as tg_markdown
 from telethon.sessions import StringSession
 from telethon.tl.functions.channels import GetParticipantRequest
 from telethon.tl.types import (
+    InputDocument,
     InputPeerUser,
+    InputPhoto,
     MessageEntityBold,
     MessageEntityCode,
     MessageEntityCustomEmoji,
@@ -89,7 +92,7 @@ START_TIME = time.time()
 # - Every user-facing message send goes through reply_premium /
 #   respond_premium / edit_premium / send_premium below, so the premium
 #   (animated) custom emojis render everywhere in message text too.
-#   Emojis with no premium version in ANY of the 24 resolved sets
+#   Emojis with no premium version in ANY of the 28 resolved sets
 #   (⚙ 🎬 🆔 💾 📁 📅 📋 📡 📨 📭 🔁 🔹 🕒 🕵 🪪 ✖️ ↩️ ⌨️ and
 #   friends) stay Unicode in message text. The 🟢/🔴 status lights
 #   now DO have animated premium versions (NewsEmoji), so they render
@@ -172,17 +175,208 @@ PREMIUM_EMOJI: dict[str, int] = {
     "brain": 5226639745106330551,      # 🧠 GameEmoji (animated)
     "broom": 5039751080808809534,      # 🧹 Udif7rr7_by_fStikBot (animated)
     # --- Added 2026-11-07 (live screenshot bug): these three had verified
-    # IDs in the 24 resolved sets (tests/emoji_sets.json) but were never
+    # IDs in the 28 resolved sets (tests/emoji_sets.json) but were never
     # added to the map, so 🌟/😁/✔️ rendered as plain Unicode everywhere
     # (BUTTON NAME LOCKED showed a normal 🌟 for "Mishri 🌟").
     "glowing_star": 6053312054985498098,  # 🌟 emoji_H_M_by_TgEmodziBot
     "grin": 6055522532918828000,          # 😁 emoji_H_M_by_TgEmodziBot
     "check_mark": 6055387696715537977,    # ✔️ emoji_H_M_by_TgEmodziBot
+    # --- Added 2026-11-07: 6 more user-supplied sets resolved via
+    # getStickerSet + getCustomEmojiStickers (tests/emoji_sets.json,
+    # 28 sets, 1625/1625 verified). Every alt character not already
+    # in the map gets a premium version here, so bot text using
+    # these emojis renders premium instead of plain Unicode.
+    "alarm_clock": 6285240160120477644,  # ⏰ ZEROX_660_by_TgEmodziBot
+    "apple": 5219806684066618617,  # 🍎 Decoration_Pack
+    "balloon": 6111622644119902458,  # 🎈 emj_81438_by_TgEmojis_bot
+    "banana": 5215508435415604732,  # 🍌 Decoration_Pack
+    "bat": 6282611957962906439,  # 🦇 ZEROX_660_by_TgEmodziBot
+    "bird": 6109491532887235167,  # 🐦 emj_81438_by_TgEmojis_bot
+    "biting_lip": 6260073653220675991,  # 🫦 emj_81438_by_TgEmojis_bot
+    "black_cat": 5213235710521254448,  # 🐈‍⬛ Decoration_Pack
+    "blue_heart": 6282721857586074804,  # 💙 ZEROX_660_by_TgEmodziBot
+    "blue_square": 5213195496742460729,  # 🟦 Decoration_Pack
+    "blush_smile": 6183512317821457841,  # 😊 emj_81438_by_TgEmojis_bot
+    "butterfly": 6282760761399841824,  # 🦋 ZEROX_660_by_TgEmodziBot
+    "calendar": 6266947228686892459,  # 🗓 ZEROX_660_by_TgEmodziBot
+    "call_me_hand": 6275774417272314506,  # 🤙 ZEROX_660_by_TgEmodziBot
+    "chains": 6267115986541877538,  # ⛓ ZEROX_660_by_TgEmodziBot
+    "christmas_tree": 6264896892904150065,  # 🎄 ZEROX_660_by_TgEmodziBot
+    "cloud": 5224327270289644832,  # ☁ Decoration_Pack
+    "clown": 6109353007307037236,  # 🤡 emj_81438_by_TgEmojis_bot
+    "cocktail_glass": 6337057364293719177,  # 🍸 emj_81438_by_TgEmojis_bot
+    "cold_sweat": 6260478625687018336,  # 😓 emj_81438_by_TgEmojis_bot
+    "comet": 6109464955629606843,  # ☄ emj_81438_by_TgEmojis_bot
+    "computer": 5213323619911868787,  # 💻 Decoration_Pack
+    "cool": 6267234561998984997,  # 🆒 ZEROX_660_by_TgEmodziBot
+    "cool_face": 6264546492292273861,  # 😎 ZEROX_660_by_TgEmodziBot
+    "cross_mark": 5215572533507529497,  # ❎ Decoration_Pack
+    "crying": 6267237615720731788,  # 😭 ZEROX_660_by_TgEmodziBot
+    "cupcake": 6109669018115773789,  # 🧁 emj_81438_by_TgEmojis_bot
+    "diamond_dot": 5213240855892073022,  # 💠 Decoration_Pack
+    "disappointed": 6233136657722251031,  # 😞 emj_81438_by_TgEmojis_bot
+    "divide": 5224276344862417035,  # ➗ Decoration_Pack
+    "diving_mask": 5213096613710406735,  # 🤿 Decoration_Pack
+    "dizzy": 6185739709335998839,  # 💫 emj_81438_by_TgEmojis_bot
+    "dizzy_face": 6266950140674708467,  # 😵‍💫 ZEROX_660_by_TgEmodziBot
+    "down_arrow": 6233317712068613378,  # ⬇ emj_81438_by_TgEmojis_bot
+    "dragon": 6282889047778007721,  # 🐉 ZEROX_660_by_TgEmodziBot
+    "droplet": 5215422445875372537,  # 💧 Decoration_Pack
+    "duck": 6186020952384475802,  # 🦆 emj_81438_by_TgEmojis_bot
+    "envelope": 6264777724741556322,  # ✉ ZEROX_660_by_TgEmodziBot
+    "exclamation": 6267256822814480365,  # ❗ ZEROX_660_by_TgEmodziBot
+    "eye_in_speech_bubble": 5215189680122766701,  # 👁‍🗨 Decoration_Pack
+    "eyes": 6267186570034419608,  # 👀 ZEROX_660_by_TgEmodziBot
+    "face_palm": 6109264367771980661,  # 🤦‍♂ emj_81438_by_TgEmojis_bot
+    "fallen_leaf": 6186176846812418718,  # 🍂 emj_81438_by_TgEmojis_bot
+    "fast_down": 6266818688905648040,  # ⏬ ZEROX_660_by_TgEmodziBot
+    "fearful": 6109587113089439675,  # 😨 emj_81438_by_TgEmojis_bot
+    "feather": 6109275865399432385,  # 🪶 emj_81438_by_TgEmojis_bot
+    "film_frames": 5222297223932419849,  # 🎞 Decoration_Pack
+    "fireworks": 6183456844023862509,  # 🎆 emj_81438_by_TgEmojis_bot
+    "fleur_de_lis": 6266961380604123114,  # ⚜ ZEROX_660_by_TgEmodziBot
+    "folded_hands": 6188221998569624607,  # 🙏 emj_81438_by_TgEmojis_bot
+    "foot": 6284857800656951028,  # 🦶 ZEROX_660_by_TgEmodziBot
+    "full_moon": 6115935547199329919,  # 🌕 emj_81438_by_TgEmojis_bot
+    "goblin": 6282822565979234932,  # 👺 ZEROX_660_by_TgEmodziBot
+    "green_apple": 6267235257783686837,  # 🍏 ZEROX_660_by_TgEmodziBot
+    "green_square": 5215584860063669771,  # 🟩 Decoration_Pack
+    "growing_heart": 5220092801902976501,  # 💗 Decoration_Pack
+    "halo": 6282567341842633593,  # 😇 ZEROX_660_by_TgEmodziBot
+    "hand_over_mouth": 6109215430914610696,  # 🤭 emj_81438_by_TgEmojis_bot
+    "handshake": 6264720734820505831,  # 🤝 ZEROX_660_by_TgEmodziBot
+    "heart": 6266992763930158001,  # ❤ ZEROX_660_by_TgEmodziBot
+    "heart_decoration": 5215327827745839526,  # 💟 Decoration_Pack
+    "heart_exclamation": 5213195758735467306,  # ❣ Decoration_Pack
+    "heart_eyes": 6271272333768398421,  # 😍 ZEROX_660_by_TgEmodziBot
+    "heart_hands": 5213274008744632782,  # 🫶 Decoration_Pack
+    "heart_on_fire": 6267140231632262769,  # ❤️‍🔥 ZEROX_660_by_TgEmodziBot
+    "heart_with_arrow": 6266818250818983044,  # 💘 ZEROX_660_by_TgEmodziBot
+    "horns_smile": 6260265754222924781,  # 😈 emj_81438_by_TgEmojis_bot
+    "horse": 6285301612512549248,  # 🐎 ZEROX_660_by_TgEmodziBot
+    "hourglass_empty": 6267229004311303657,  # ⌛ ZEROX_660_by_TgEmodziBot
+    "hundred_points": 6233437704864929299,  # 💯 emj_81438_by_TgEmojis_bot
+    "imp": 6266786163118314630,  # 👿 ZEROX_660_by_TgEmodziBot
+    "infinity": 5215659875962462292,  # ♾ Decoration_Pack
+    "input_latin_letters": 4983643225781699472,  # 🔡 mermaidbluegillet
+    "joy": 6266775610383668298,  # 😂 ZEROX_660_by_TgEmodziBot
+    "keycap_0": 5217809408309861154,  # 0️⃣ Decoration_Pack
+    "keycap_1": 6109333310587018875,  # 1️⃣ emj_81438_by_TgEmojis_bot
+    "keycap_10": 5217773442253725555,  # 🔟 Decoration_Pack
+    "keycap_2": 6111445103056786552,  # 2️⃣ emj_81438_by_TgEmojis_bot
+    "keycap_3": 6111929373504312169,  # 3️⃣ emj_81438_by_TgEmojis_bot
+    "kiss": 6269374989015717184,  # 😘 ZEROX_660_by_TgEmodziBot
+    "kissing_cat": 6183997331298325247,  # 😽 emj_81438_by_TgEmojis_bot
+    "kitchen_knife": 6188087407179470181,  # 🔪 emj_81438_by_TgEmojis_bot
+    "ladybug": 6185942006590608576,  # 🐞 emj_81438_by_TgEmojis_bot
+    "large_circle": 6282702779341346176,  # ⭕ ZEROX_660_by_TgEmodziBot
+    "laughing": 6266909437269644629,  # 😆 ZEROX_660_by_TgEmodziBot
+    "level_slider": 6264989131621798851,  # 🎚 ZEROX_660_by_TgEmodziBot
+    "lion": 6282641460093260838,  # 🦁 ZEROX_660_by_TgEmodziBot
+    "lollipop": 6269155881259112078,  # 🍭 ZEROX_660_by_TgEmodziBot
+    "loudspeaker": 5217943819311389632,  # 📢 Decoration_Pack
+    "mailbox": 5213184454381543699,  # 📬 Decoration_Pack
+    "man_dancing": 6282730730988508620,  # 🕺 ZEROX_660_by_TgEmodziBot
+    "man_teacher": 6267150926100829360,  # 👨‍🏫 ZEROX_660_by_TgEmodziBot
+    "melting_face": 6271309266192176672,  # 🫠 ZEROX_660_by_TgEmodziBot
+    "microphone": 6109651730872408665,  # 🎤 emj_81438_by_TgEmojis_bot
+    "mirror_ball": 5213068975595854508,  # 🪩 Decoration_Pack
+    "moai": 6282545647962821354,  # 🗿 ZEROX_660_by_TgEmodziBot
+    "mobile": 5220069871072583573,  # 📱 Decoration_Pack
+    "money_bag": 6267068789146260253,  # 💰 ZEROX_660_by_TgEmodziBot
+    "money_face": 6186175669991379791,  # 🤑 emj_81438_by_TgEmojis_bot
+    "money_with_wings": 6185701917918763252,  # 💸 emj_81438_by_TgEmojis_bot
+    "monocle": 5388767467675852523,  # 🧐 Decoration_Pack
+    "mouth": 5213227721882082247,  # 👄 Decoration_Pack
+    "movie_camera": 6264778055454036969,  # 🎥 ZEROX_660_by_TgEmodziBot
+    "muscle": 6282632651115336496,  # 💪 ZEROX_660_by_TgEmodziBot
+    "musical_note": 6283003285318145314,  # 🎵 ZEROX_660_by_TgEmodziBot
+    "musical_score": 6285196192540267991,  # 🎼 ZEROX_660_by_TgEmodziBot
+    "name_badge": 5215414165178425004,  # 📛 Decoration_Pack
+    "new_moon_face": 6109305698242271469,  # 🌚 emj_81438_by_TgEmojis_bot
+    "ninja": 6233527959307688784,  # 🥷 emj_81438_by_TgEmojis_bot
+    "no_good": 6264771385369827162,  # 🙅 ZEROX_660_by_TgEmodziBot
+    "no_mouth": 6109210444457581233,  # 😶 emj_81438_by_TgEmojis_bot
+    "nut_and_bolt": 5215327492738392838,  # 🔩 Decoration_Pack
+    "octopus": 5212999869572062406,  # 🐙 Decoration_Pack
+    "ok_hand": 5217623212887644550,  # 👌 Decoration_Pack
+    "orange_circle": 5215200271512117515,  # 🟠 Decoration_Pack
+    "owl": 6186045884669628967,  # 🦉 emj_81438_by_TgEmojis_bot
+    "panda_face": 6233287728901921071,  # 🐼 emj_81438_by_TgEmojis_bot
+    "partying_face": 6266905902511559661,  # 🥳 ZEROX_660_by_TgEmodziBot
+    "peace": 5213107020416164074,  # ✌ Decoration_Pack
+    "peeking_face": 6264592461327241791,  # 🫣 ZEROX_660_by_TgEmodziBot
+    "pencil": 5213305971891248967,  # ✏ Decoration_Pack
+    "pile_of_poo": 6266770301804091777,  # 💩 ZEROX_660_by_TgEmodziBot
+    "ping_pong": 5220226955206467824,  # 🏓 Decoration_Pack
+    "play_button": 6266829404849050968,  # ▶ ZEROX_660_by_TgEmodziBot
+    "point_at_viewer": 5213223087612371830,  # 🫵 Decoration_Pack
+    "point_up": 6111443144551699001,  # 👆 emj_81438_by_TgEmojis_bot
+    "polar_bear": 5215330271582232147,  # 🐻‍❄ Decoration_Pack
+    "prince": 5215399540814781035,  # 🤴 Decoration_Pack
+    "purple_circle": 5220118339778518173,  # 🟣 Decoration_Pack
+    "purple_heart": 5215715272450645010,  # 💜 Decoration_Pack
+    "question": 6282525354242348869,  # ❓ ZEROX_660_by_TgEmodziBot
+    "railway": 5215273986035817710,  # 🚟 Decoration_Pack
+    "red_square": 5213240288956390744,  # 🟥 Decoration_Pack
+    "repeat_one": 5213203794619277246,  # 🔂 Decoration_Pack
+    "return_arrow": 5215369634957501188,  # ↪ Decoration_Pack
+    "ringed_planet": 6282744801301370070,  # 🪐 ZEROX_660_by_TgEmodziBot
+    "rofl": 6267086316907795595,  # 🤣 ZEROX_660_by_TgEmodziBot
+    "rose": 6116430525000324744,  # 🌹 emj_81438_by_TgEmojis_bot
+    "round_pushpin": 6161188739969194553,  # 📍 emj_81438_by_TgEmojis_bot
+    "salt_shaker": 5215413739976661923,  # 🧂 Decoration_Pack
+    "see_no_evil": 5215541072872086569,  # 🙈 Decoration_Pack
+    "shield": 5215669479509335000,  # 🛡 Decoration_Pack
+    "shinto_shrine": 5215430039377550759,  # ⛩ Decoration_Pack
+    "siren": 6267144651153609853,  # 🚨 ZEROX_660_by_TgEmodziBot
+    "skull": 6282728866972702273,  # 💀 ZEROX_660_by_TgEmodziBot
+    "skull_crossbones": 6109451886044124125,  # ☠ emj_81438_by_TgEmojis_bot
+    "sleeping": 5217882379804221460,  # 💤 Decoration_Pack
+    "sleepy": 6266898047016375762,  # 😴 ZEROX_660_by_TgEmodziBot
+    "slight_smile": 6186170065059058057,  # 🙂 emj_81438_by_TgEmojis_bot
+    "smile_eyes": 6266802140396655915,  # 😄 ZEROX_660_by_TgEmodziBot
+    "smiley_open": 6264538349034281099,  # 😃 ZEROX_660_by_TgEmodziBot
+    "smiling_hearts": 6271319574113687428,  # 🥰 ZEROX_660_by_TgEmodziBot
+    "smoking": 6109170716010091984,  # 🚬 emj_81438_by_TgEmojis_bot
+    "snowflake": 6267296048750795428,  # ❄ ZEROX_660_by_TgEmodziBot
+    "soon": 6266866272848321043,  # 🔜 ZEROX_660_by_TgEmodziBot
+    "sos": 5220108512893344933,  # 🆘 Decoration_Pack
+    "spider": 6282555152725447369,  # 🕷 ZEROX_660_by_TgEmodziBot
+    "spider_web": 6282698011927647202,  # 🕸 ZEROX_660_by_TgEmodziBot
+    "star_eyes": 6267091732861555879,  # 🤩 ZEROX_660_by_TgEmodziBot
+    "stop_square": 6282581974796211552,  # ⏹ ZEROX_660_by_TgEmodziBot
+    "storm_cloud": 5215480204595568043,  # 🌩 Decoration_Pack
+    "studio_microphone": 5217716435152805326,  # 🎙 Decoration_Pack
+    "sun": 5219879737165356051,  # ☀ Decoration_Pack
+    "superhero": 6269279310029265574,  # 🦸 emj_81438_by_TgEmojis_bot
+    "t_rex": 6186233896863011865,  # 🦖 emj_81438_by_TgEmojis_bot
+    "telephone_receiver": 6282996898701775483,  # 📞 ZEROX_660_by_TgEmodziBot
+    "thinking": 5215329773366025981,  # 🤔 Decoration_Pack
+    "thought_balloon": 6266764202950530136,  # 💭 ZEROX_660_by_TgEmodziBot
+    "thumbs_down": 6267000941547885720,  # 👎 ZEROX_660_by_TgEmodziBot
+    "thumbs_up": 6267032805910254913,  # 👍 ZEROX_660_by_TgEmodziBot
+    "top": 6267192196441577181,  # 🔝 ZEROX_660_by_TgEmodziBot
+    "traffic_light": 6269130601081608904,  # 🚦 ZEROX_660_by_TgEmodziBot
+    "truck": 5215493819641895305,  # 🚛 Decoration_Pack
+    "two_hearts": 6116373672518227890,  # 💕 emj_81438_by_TgEmojis_bot
+    "under_18": 5217465999904743610,  # 🔞 Decoration_Pack
+    "video_game": 5213435366370975753,  # 🎮 Decoration_Pack
+    "volleyball": 5217911744495624141,  # 🏐 Decoration_Pack
+    "wave": 5219773947825889028,  # 👋 Decoration_Pack
+    "whale": 6282818902372128272,  # 🐋 ZEROX_660_by_TgEmodziBot
+    "white_heart": 5213148582814687024,  # 🤍 Decoration_Pack
+    "wine_glass": 6267149259653518704,  # 🍷 ZEROX_660_by_TgEmodziBot
+    "woman_technologist": 5215263059639017128,  # 👩‍💻 Decoration_Pack
+    "woman_tipping_hand": 5215685645766237545,  # 💁‍♀ Decoration_Pack
+    "wow": 6267257488534410282,  # 😮 ZEROX_660_by_TgEmodziBot
+    "yellow_heart": 5213459976533581054,  # 💛 Decoration_Pack
+    "yummy": 6267062046047605733,  # 😋 ZEROX_660_by_TgEmodziBot
 }
 
 # Unicode placeholder (base character, without any variation selector)
 # -> premium emoji name. Emojis with no premium version in any of the
-# 24 resolved sets (✖️ ↩️ 📋 🔁 📅 🎬 🆔 💾 📁 📡 📨 📭 🔹 🕒 🕵 🪪 ⚙️
+# 28 resolved sets (✖️ ↩️ 📋 🔁 📅 🎬 🆔 💾 📁 📡 📨 📭 🔹 🕒 🕵 🪪 ⚙️
 # and friends) are simply absent here and stay Unicode.
 PREMIUM_PLACEHOLDERS: dict[str, str] = {
     "👑": "crown",
@@ -260,6 +454,192 @@ PREMIUM_PLACEHOLDERS: dict[str, str] = {
     "🧠": "brain",
     "🧹": "broom",
     "😁": "grin",
+    "⏰": "alarm_clock",
+    "🍎": "apple",
+    "🎈": "balloon",
+    "🍌": "banana",
+    "🦇": "bat",
+    "🐦": "bird",
+    "🫦": "biting_lip",
+    "🐈‍⬛": "black_cat",
+    "💙": "blue_heart",
+    "🟦": "blue_square",
+    "😊": "blush_smile",
+    "🦋": "butterfly",
+    "🗓": "calendar",
+    "🤙": "call_me_hand",
+    "⛓": "chains",
+    "🎄": "christmas_tree",
+    "☁": "cloud",
+    "🤡": "clown",
+    "🍸": "cocktail_glass",
+    "😓": "cold_sweat",
+    "☄": "comet",
+    "💻": "computer",
+    "🆒": "cool",
+    "😎": "cool_face",
+    "❎": "cross_mark",
+    "😭": "crying",
+    "🧁": "cupcake",
+    "💠": "diamond_dot",
+    "😞": "disappointed",
+    "➗": "divide",
+    "🤿": "diving_mask",
+    "💫": "dizzy",
+    "😵‍💫": "dizzy_face",
+    "⬇": "down_arrow",
+    "🐉": "dragon",
+    "💧": "droplet",
+    "🦆": "duck",
+    "✉": "envelope",
+    "❗": "exclamation",
+    "👁‍🗨": "eye_in_speech_bubble",
+    "👀": "eyes",
+    "🤦‍♂": "face_palm",
+    "🍂": "fallen_leaf",
+    "⏬": "fast_down",
+    "😨": "fearful",
+    "🪶": "feather",
+    "🎞": "film_frames",
+    "🎆": "fireworks",
+    "⚜": "fleur_de_lis",
+    "🙏": "folded_hands",
+    "🦶": "foot",
+    "🌕": "full_moon",
+    "👺": "goblin",
+    "🍏": "green_apple",
+    "🟩": "green_square",
+    "💗": "growing_heart",
+    "😇": "halo",
+    "🤭": "hand_over_mouth",
+    "🤝": "handshake",
+    "❤": "heart",
+    "💟": "heart_decoration",
+    "❣": "heart_exclamation",
+    "😍": "heart_eyes",
+    "🫶": "heart_hands",
+    "❤️‍🔥": "heart_on_fire",
+    "💘": "heart_with_arrow",
+    "😈": "horns_smile",
+    "🐎": "horse",
+    "⌛": "hourglass_empty",
+    "💯": "hundred_points",
+    "👿": "imp",
+    "♾": "infinity",
+    "🔡": "input_latin_letters",
+    "😂": "joy",
+    "0️⃣": "keycap_0",
+    "1️⃣": "keycap_1",
+    "🔟": "keycap_10",
+    "2️⃣": "keycap_2",
+    "3️⃣": "keycap_3",
+    "😘": "kiss",
+    "😽": "kissing_cat",
+    "🔪": "kitchen_knife",
+    "🐞": "ladybug",
+    "⭕": "large_circle",
+    "😆": "laughing",
+    "🎚": "level_slider",
+    "🦁": "lion",
+    "🍭": "lollipop",
+    "📢": "loudspeaker",
+    "📬": "mailbox",
+    "🕺": "man_dancing",
+    "👨‍🏫": "man_teacher",
+    "🫠": "melting_face",
+    "🎤": "microphone",
+    "🪩": "mirror_ball",
+    "🗿": "moai",
+    "📱": "mobile",
+    "💰": "money_bag",
+    "🤑": "money_face",
+    "💸": "money_with_wings",
+    "🧐": "monocle",
+    "👄": "mouth",
+    "🎥": "movie_camera",
+    "💪": "muscle",
+    "🎵": "musical_note",
+    "🎼": "musical_score",
+    "📛": "name_badge",
+    "🌚": "new_moon_face",
+    "🥷": "ninja",
+    "🙅": "no_good",
+    "😶": "no_mouth",
+    "🔩": "nut_and_bolt",
+    "🐙": "octopus",
+    "👌": "ok_hand",
+    "🟠": "orange_circle",
+    "🦉": "owl",
+    "🐼": "panda_face",
+    "🥳": "partying_face",
+    "✌": "peace",
+    "🫣": "peeking_face",
+    "✏": "pencil",
+    "💩": "pile_of_poo",
+    "🏓": "ping_pong",
+    "▶": "play_button",
+    "🫵": "point_at_viewer",
+    "👆": "point_up",
+    "🐻‍❄": "polar_bear",
+    "🤴": "prince",
+    "🟣": "purple_circle",
+    "💜": "purple_heart",
+    "❓": "question",
+    "🚟": "railway",
+    "🟥": "red_square",
+    "🔂": "repeat_one",
+    "↪": "return_arrow",
+    "🪐": "ringed_planet",
+    "🤣": "rofl",
+    "🌹": "rose",
+    "📍": "round_pushpin",
+    "🧂": "salt_shaker",
+    "🙈": "see_no_evil",
+    "🛡": "shield",
+    "⛩": "shinto_shrine",
+    "🚨": "siren",
+    "💀": "skull",
+    "☠": "skull_crossbones",
+    "💤": "sleeping",
+    "😴": "sleepy",
+    "🙂": "slight_smile",
+    "😄": "smile_eyes",
+    "😃": "smiley_open",
+    "🥰": "smiling_hearts",
+    "🚬": "smoking",
+    "❄": "snowflake",
+    "🔜": "soon",
+    "🆘": "sos",
+    "🕷": "spider",
+    "🕸": "spider_web",
+    "🤩": "star_eyes",
+    "⏹": "stop_square",
+    "🌩": "storm_cloud",
+    "🎙": "studio_microphone",
+    "☀": "sun",
+    "🦸": "superhero",
+    "🦖": "t_rex",
+    "📞": "telephone_receiver",
+    "🤔": "thinking",
+    "💭": "thought_balloon",
+    "👎": "thumbs_down",
+    "👍": "thumbs_up",
+    "🔝": "top",
+    "🚦": "traffic_light",
+    "🚛": "truck",
+    "💕": "two_hearts",
+    "🔞": "under_18",
+    "🎮": "video_game",
+    "🏐": "volleyball",
+    "👋": "wave",
+    "🐋": "whale",
+    "🤍": "white_heart",
+    "🍷": "wine_glass",
+    "👩‍💻": "woman_technologist",
+    "💁‍♀": "woman_tipping_hand",
+    "😮": "wow",
+    "💛": "yellow_heart",
+    "😋": "yummy",
 }
 
 
@@ -398,7 +778,7 @@ async def send_premium(entity, text: str, **kwargs):
 # over the emoji's plain Unicode character in the message text. The
 # bot stored only `event.raw_text` (the character) and threw the entity
 # — i.e. the original document_id — away. On tap, render_premium then
-# re-mapped the character through the 72-entry PREMIUM_EMOJI map, so
+# re-mapped the character through the 261-entry PREMIUM_EMOJI map, so
 # an emoji from any other pack came back as OUR pack's version of that
 # character (wrong emoji), and an emoji whose character is not in the
 # map at all came back with no entity (plain Unicode, no premium).
@@ -407,7 +787,7 @@ async def send_premium(entity, text: str, **kwargs):
 # Fix: capture the incoming entities at creation time, store them per
 # button (entities_json + icon columns), and re-apply them on tap and
 # in the preview — the admin's original document_id wins over the
-# 72-map on any overlap. Plain Unicode emojis in the 72-map still
+# 261-map on any overlap. Plain Unicode emojis in the 261-map still
 # render premium via premium_entities_for, as before.
 _RESENDABLE_ENTITY_TYPES = {
     "MessageEntityCustomEmoji": MessageEntityCustomEmoji,
@@ -837,10 +1217,31 @@ def preview_custom_button_multi(name: str, colour: str, messages) -> tuple[str, 
     place. Preview and tap can no longer diverge. With exactly one
     message the text is identical to preview_custom_button's old
     layout (header + message, no label), so the single-message
-    preview is unchanged."""
-    msgs = [(t, e) for (t, e) in (messages or []) if t]
+    preview is unchanged. `messages` are (text, entities) pairs or
+    (text, entities, media) triples or {"text","entities","media"}
+    dicts; a media message shows its 🎬 Video / 🖼 Photo tag after
+    its caption (or alone when there is no caption)."""
+    norm = []
+    for m in (messages or []):
+        if isinstance(m, dict):
+            norm.append(
+                (
+                    m.get("text") or "",
+                    m.get("entities") or [],
+                    _clean_button_media(m.get("media")),
+                )
+            )
+        elif isinstance(m, (list, tuple)):
+            norm.append(
+                (
+                    m[0] or "",
+                    m[1] if len(m) > 1 else [],
+                    _clean_button_media(m[2]) if len(m) > 2 else None,
+                )
+            )
+    msgs = [(t, e, md) for (t, e, md) in norm if t or md]
     if not msgs:
-        msgs = [("", [])]
+        msgs = [("", [], None)]
     header = (
         f"{admin_header('🔘 PREVIEW MESSAGE BUTTON', 'STEP 4/4: CONFIRM')}\n\n"
         f"**Button** — `{name}`\n"
@@ -855,8 +1256,13 @@ def preview_custom_button_multi(name: str, colour: str, messages) -> tuple[str, 
     header_plain, header_ents = render_premium(header)
     plain = header_plain
     all_dicts = [d for d in (entity_to_dict(e) for e in header_ents) if d is not None]
-    for i, (text, entities) in enumerate(msgs):
+    for i, (text, entities, media) in enumerate(msgs):
         btn_plain, btn_ents = render_button_message(text, entities)
+        if media is not None:
+            # Tag goes AFTER the caption, so the caption's entity
+            # offsets stay valid.
+            tag = "🎬 Video" if media.get("kind") == "video" else "🖼 Photo"
+            btn_plain = (btn_plain + "\n" + tag) if btn_plain else tag
         if len(msgs) > 1:
             plain += f"\n\n💬 Message {i + 1}:\n"
         shift = _utf16_len(plain)
@@ -1162,6 +1568,7 @@ def init_db():
                 position INTEGER NOT NULL,
                 text TEXT NOT NULL,
                 entities_json TEXT NOT NULL DEFAULT '[]',
+                media_json TEXT NOT NULL DEFAULT '',
                 UNIQUE(button_id, position)
             );
             CREATE TABLE IF NOT EXISTS support_tickets (
@@ -1212,6 +1619,18 @@ def init_db():
                     )
                 except Exception:
                     pass
+        # Button messages gained media_json in 2026-11-07 (video in
+        # buttons): existing DBs get the column here.
+        cur.execute("PRAGMA table_info(custom_button_messages)")
+        msg_cols = {row[1] for row in cur.fetchall()}
+        if "media_json" not in msg_cols:
+            try:
+                conn.execute(
+                    "ALTER TABLE custom_button_messages "
+                    "ADD COLUMN media_json TEXT NOT NULL DEFAULT ''"
+                )
+            except Exception:
+                pass
 
 
 def load_from_db():
@@ -1351,13 +1770,19 @@ def load_from_db():
         # lives in custom_button_messages, position 0 first. A button
         # with no rows (created before this, or a DB whose table was
         # never created) falls back to its single stored text.
+        # media_json holds a video/photo reference (2026-11-07 video
+        # fix); DBs pre-dating that column select '' for it.
         grouped_messages: dict[int, list[dict]] = {}
         try:
+            cur.execute("PRAGMA table_info(custom_button_messages)")
+            _msg_cols = {row[1] for row in cur.fetchall()}
+            _has_media = "media_json" in _msg_cols
             cur.execute(
                 "SELECT button_id, position, text, entities_json "
-                "FROM custom_button_messages ORDER BY button_id, position"
+                + (", media_json " if _has_media else ", '' ")
+                + "FROM custom_button_messages ORDER BY button_id, position"
             )
-            for mbid, _pos, mtext, ments_json in cur.fetchall():
+            for mbid, _pos, mtext, ments_json, media_json in cur.fetchall():
                 if mbid not in custom_buttons:
                     continue
                 try:
@@ -1366,14 +1791,28 @@ def load_from_db():
                         ments = []
                 except Exception:
                     ments = []
+                try:
+                    media = (
+                        json.loads(media_json) if media_json else None
+                    )
+                except Exception:
+                    media = None
                 grouped_messages.setdefault(mbid, []).append(
-                    {"text": mtext, "entities": ments}
+                    {
+                        "text": mtext,
+                        "entities": ments,
+                        "media": _clean_button_media(media),
+                    }
                 )
         except Exception:
             grouped_messages = {}
         for bid, btn in custom_buttons.items():
             btn["messages"] = grouped_messages.get(bid) or [
-                {"text": btn["text"], "entities": btn.get("entities") or []}
+                {
+                    "text": btn["text"],
+                    "entities": btn.get("entities") or [],
+                    "media": None,
+                }
             ]
 
     logger.info(
@@ -1882,37 +2321,183 @@ def parse_createbutton_args(arg_text: str) -> tuple[str, list, str]:
     return name, texts, style
 
 
+# ------------------ VIDEO / PHOTO IN CUSTOM BUTTONS ------------------
+# BUG (2026-11-07, live): an admin could not even ADD a video to a
+# custom button. The creation handler only read event.raw_text, and a
+# video-only message HAS no text — so the MESSAGE TEXT step rejected
+# it ("Message text khaali nahi ho sakta") and the flow stalled; a
+# video WITH a caption stored only the caption and silently dropped
+# the video; on tap only text was ever sent. Fix: capture the media
+# reference (Telegram document/photo id + access_hash + file_reference)
+# at creation, store it per message (media_json), and re-send it on
+# tap. A file_id only replays while Telegram still hosts that file —
+# it is a reference, not an uploaded backup (see README).
+_BUTTON_MEDIA_KINDS = ("video", "photo")
+
+
+def _clean_button_media(media) -> dict | None:
+    """A stored button-media dict, or None when it is missing or
+    corrupt. Never raises — a bad media ref must not break a button."""
+    if not isinstance(media, dict):
+        return None
+    if media.get("kind") not in _BUTTON_MEDIA_KINDS:
+        return None
+    try:
+        mid = int(media["id"])
+        ahash = int(media["access_hash"])
+        ref = base64.b64decode(str(media.get("file_reference") or ""))
+    except (KeyError, TypeError, ValueError):
+        return None
+    if mid <= 0:
+        return None
+    out = {
+        "kind": media["kind"],
+        "id": mid,
+        "access_hash": ahash,
+        "file_reference": base64.b64encode(ref).decode(),
+    }
+    if media.get("mime_type"):
+        out["mime_type"] = str(media["mime_type"])
+    return out
+
+
+def extract_media_reference(event) -> dict | None:
+    """The video/photo reference of an incoming event, or None for a
+    text-only message. Reads Telethon's .video/.photo first, then
+    falls back to .media (MessageMediaDocument/Photo) — a video sent
+    as a plain document (video mime, no video attribute) counts too."""
+    video = getattr(event, "video", None)
+    if video is not None:
+        try:
+            return _clean_button_media(
+                {
+                    "kind": "video",
+                    "id": int(video.id),
+                    "access_hash": int(video.access_hash),
+                    "file_reference": base64.b64encode(
+                        bytes(getattr(video, "file_reference", b"") or b"")
+                    ).decode(),
+                    "mime_type": str(getattr(video, "mime_type", "") or ""),
+                }
+            )
+        except (AttributeError, TypeError, ValueError):
+            pass
+    photo = getattr(event, "photo", None)
+    if photo is not None:
+        try:
+            return _clean_button_media(
+                {
+                    "kind": "photo",
+                    "id": int(photo.id),
+                    "access_hash": int(photo.access_hash),
+                    "file_reference": base64.b64encode(
+                        bytes(getattr(photo, "file_reference", b"") or b"")
+                    ).decode(),
+                }
+            )
+        except (AttributeError, TypeError, ValueError):
+            pass
+    media = getattr(event, "media", None)
+    if media is not None:
+        doc = getattr(media, "document", None)
+        if doc is not None and str(
+            getattr(doc, "mime_type", "") or ""
+        ).startswith("video/"):
+            try:
+                return _clean_button_media(
+                    {
+                        "kind": "video",
+                        "id": int(doc.id),
+                        "access_hash": int(doc.access_hash),
+                        "file_reference": base64.b64encode(
+                            bytes(getattr(doc, "file_reference", b"") or b"")
+                        ).decode(),
+                        "mime_type": str(doc.mime_type),
+                    }
+                )
+            except (AttributeError, TypeError, ValueError):
+                pass
+        ph = getattr(media, "photo", None)
+        if ph is not None:
+            try:
+                return _clean_button_media(
+                    {
+                        "kind": "photo",
+                        "id": int(ph.id),
+                        "access_hash": int(ph.access_hash),
+                        "file_reference": base64.b64encode(
+                            bytes(getattr(ph, "file_reference", b"") or b"")
+                        ).decode(),
+                    }
+                )
+            except (AttributeError, TypeError, ValueError):
+                pass
+    return None
+
+
+def media_to_input_file(media: dict | None):
+    """A stored button-media dict as a Telethon InputDocument /
+    InputPhoto for sending, or None when there is no usable media."""
+    clean = _clean_button_media(media)
+    if clean is None:
+        return None
+    ref = base64.b64decode(clean["file_reference"])
+    if clean["kind"] == "photo":
+        return InputPhoto(clean["id"], clean["access_hash"], ref)
+    return InputDocument(clean["id"], clean["access_hash"], ref)
+
+
 def _normalise_button_messages(messages, text: str, entities) -> list[dict]:
-    """Normalise a button's messages to [{"text", "entities"}] in
-    order. Accepts (text, entities) tuples or {"text","entities"}
-    dicts; without `messages`, the single stored text is the only
-    message."""
+    """Normalise a button's messages to [{"text", "entities",
+    "media"}] in order. Accepts (text, entities) or (text, entities,
+    media) tuples or {"text","entities","media"} dicts; without
+    `messages`, the single stored text is the only message."""
     if not messages:
-        return [{"text": text, "entities": list(entities or [])}]
+        return [{"text": text, "entities": list(entities or []), "media": None}]
     out = []
     for m in messages:
         if isinstance(m, dict):
             out.append(
-                {"text": m.get("text") or "", "entities": list(m.get("entities") or [])}
+                {
+                    "text": m.get("text") or "",
+                    "entities": list(m.get("entities") or []),
+                    "media": _clean_button_media(m.get("media")),
+                }
             )
         else:
-            mtext, ments = m
-            out.append({"text": mtext or "", "entities": list(ments or [])})
+            mtext = m[0] if len(m) > 0 else ""
+            ments = m[1] if len(m) > 1 else []
+            mmedia = m[2] if len(m) > 2 else None
+            out.append(
+                {
+                    "text": mtext or "",
+                    "entities": list(ments or []),
+                    "media": _clean_button_media(mmedia),
+                }
+            )
     return out
 
 
 def get_button_messages(btn: dict) -> list[dict]:
     """A button's messages in tap order. Buttons stored before
     multi-messages (no "messages" key, or no rows in the table)
-    fall back to their single stored text."""
+    fall back to their single stored text. A message counts when it
+    has text OR media — a video-only message has no text and must
+    not be dropped."""
     msgs = btn.get("messages")
     if isinstance(msgs, list) and msgs:
         return [
-            {"text": m.get("text") or "", "entities": m.get("entities") or []}
+            {
+                "text": m.get("text") or "",
+                "entities": m.get("entities") or [],
+                "media": _clean_button_media(m.get("media")),
+            }
             for m in msgs
-            if isinstance(m, dict) and m.get("text")
+            if isinstance(m, dict) and (m.get("text") or m.get("media"))
         ]
-    return [{"text": btn["text"], "entities": btn.get("entities") or []}]
+    return [
+        {"text": btn["text"], "entities": btn.get("entities") or [], "media": None}
+    ]
 
 
 def create_custom_button(name: str, text: str, style: str, created_by: int, entities=None, icon=None, messages=None, name_entities=None) -> int:
@@ -1923,8 +2508,12 @@ def create_custom_button(name: str, text: str, style: str, created_by: int, enti
     text's UTF-16 coordinates; `icon` is the button's premium icon
     document_id (from the admin's emoji in the name), or None for the
     default label icon. `messages` is the full ordered message list
-    (each a (text, entities) tuple or {"text","entities"} dict) —
-    when omitted, the single `text` is the only message. The FIRST
+    (each a (text, entities) or (text, entities, media) tuple or
+    {"text","entities","media"} dict) — when omitted, the single
+    `text` is the only message. A message may carry a video/photo
+    instead of (or with) text: its media reference (document id +
+    access_hash + file reference) is stored per message and re-sent
+    on tap. The FIRST
     message is also kept in custom_buttons.text/entities_json, so
     old code and old backups keep working; every message (first
     included) is stored in custom_button_messages in order.
@@ -1945,8 +2534,14 @@ def create_custom_button(name: str, text: str, style: str, created_by: int, enti
     style = validate_button_colour(style)
     norm_messages = _normalise_button_messages(messages, text, entities)
     for m in norm_messages:
-        if not m["text"] or len(m["text"]) > 4000:
-            raise ValueError("❌ Message text khaali nahi ho sakta (max 4000 chars).")
+        # A message is valid with text OR media: a video-only message
+        # has no text at all (2026-11-07 video bug).
+        if len(m["text"]) > 4000:
+            raise ValueError("❌ Message text 4000 characters se zyada nahi ho sakta.")
+        if not m["text"] and not m.get("media"):
+            raise ValueError(
+                "❌ Message khaali nahi ho sakta — text bhejo ya video."
+            )
     # The first message is the canonical one on the button row.
     text = norm_messages[0]["text"]
     entities = norm_messages[0]["entities"]
@@ -1989,9 +2584,15 @@ def create_custom_button(name: str, text: str, style: str, created_by: int, enti
                     and isinstance(d.get("length"), int)
                 ]
                 conn.execute(
-                    "INSERT INTO custom_button_messages (button_id, position, text, entities_json) "
-                    "VALUES (?,?,?,?)",
-                    (btn_id, pos, m["text"], json.dumps(msg_ents)),
+                    "INSERT INTO custom_button_messages (button_id, position, text, entities_json, media_json) "
+                    "VALUES (?,?,?,?,?)",
+                    (
+                        btn_id,
+                        pos,
+                        m["text"],
+                        json.dumps(msg_ents),
+                        json.dumps(m.get("media")) if m.get("media") else "",
+                    ),
                 )
     except sqlite3.IntegrityError:
         raise ValueError(f"❌ Button `{name}` pehle se hai — koi aur naam do.")
@@ -2129,7 +2730,14 @@ def build_custom_buttons_payload() -> tuple[str, list, list]:
         lines.append(admin_empty("Abhi koi custom button nahi hai."))
     else:
         for btn in list_custom_buttons():
-            preview = btn["text"].replace("\n", " ")[:40]
+            first = get_button_messages(btn)[0]
+            preview = first["text"].replace("\n", " ")[:40]
+            if not preview and first.get("media") is not None:
+                preview = (
+                    "🎬 Video"
+                    if first["media"].get("kind") == "video"
+                    else "🖼 Photo"
+                )
             n = len(get_button_messages(btn))
             lines.append(
                 f"• `#{btn['id']}` **{btn['name']}** — `{btn['style']}` · {n} message{'s' if n != 1 else ''}\n"
@@ -2139,7 +2747,7 @@ def build_custom_buttons_payload() -> tuple[str, list, list]:
         f"{admin_header('🔘 CUSTOM MESSAGE BUTTONS', 'ADMIN-CREATED MENU BUTTONS')}\n\n"
         f"**Total Buttons** — `{len(custom_buttons)}`\n\n"
         + "\n".join(lines)
-        + "\n\n👇 *Create par tap karo — naam, ek ya zyada message texts aur colour do — "
+        + "\n\n👇 *Create par tap karo — naam, ek ya zyada messages (text ya video) aur colour do — "
         "ya kisi button ko delete karne ke liye uske 🗑 button par tap karo.*"
     )
     btns.append(HOME_BACK_ROW)
@@ -3188,15 +3796,24 @@ async def custom_button_tap(event):
     await event.answer()
     # Same rendering path as the creation preview, per message: the
     # button's stored entities (the admin's original premium emojis)
-    # + the 72-map for plain Unicode emojis, originals winning on
+    # + the 261-map for plain Unicode emojis, originals winning on
     # overlap. Every message goes out in the order it was set; if one
-    # fails mid-sequence, log it and keep going with the rest.
+    # fails mid-sequence, log it and keep going with the rest. A
+    # message with stored media goes out as that video/photo, with
+    # its text as the caption.
     for idx, msg in enumerate(get_button_messages(btn)):
         try:
             plain, entities = render_button_message(
                 msg["text"], msg.get("entities") or []
             )
-            await event.respond(plain, formatting_entities=entities)
+            media_file = media_to_input_file(msg.get("media"))
+            if media_file is not None:
+                if plain:
+                    await event.respond(plain, formatting_entities=entities, file=media_file)
+                else:
+                    await event.respond(file=media_file, formatting_entities=[])
+            else:
+                await event.respond(plain, formatting_entities=entities)
         except Exception as exc:
             logger.error(
                 f"Custom button tap: button {btn_id} message "
@@ -3804,17 +4421,23 @@ async def render_user_dossier(event, target_uid: int, is_edit: bool = True):
 
 
 def _cb_state_messages(state: dict) -> list:
-    """(text, entities) pairs of the messages collected so far in a
-    create-button flow — the "messages" list when present, else the
-    legacy single text."""
+    """(text, entities, media) triples of the messages collected so
+    far in a create-button flow — the "messages" list when present,
+    else the legacy single text. A message counts with text OR media."""
     msgs = state.get("messages")
     if isinstance(msgs, list) and msgs:
         return [
-            (m["text"], m.get("entities") or [])
+            (
+                m.get("text") or "",
+                m.get("entities") or [],
+                _clean_button_media(m.get("media")),
+            )
             for m in msgs
-            if isinstance(m, dict) and m.get("text")
+            if isinstance(m, dict) and (m.get("text") or m.get("media"))
         ]
-    return [(state["text"], state.get("text_entities") or [])]
+    return [
+        (state.get("text") or "", state.get("text_entities") or [], None)
+    ]
 
 
 def _cb_more_prompt(state: dict) -> tuple[str, list]:
@@ -3945,7 +4568,7 @@ async def admin_callback_router(event):
         await event.answer()
         await edit_premium(event,
             f"{admin_header('💬 ADD MESSAGE', f'STEP 3/4: MESSAGE {n + 1}')}\n\n"
-            f"👉 **Message {n + 1} bhejo — ye tap karne par {n + 1} number par dikhega:**",
+            f"👉 **Message {n + 1} bhejo (text ya video) — ye tap karne par {n + 1} number par dikhega:**",
             buttons=CANCEL_BTN,
         )
         return
@@ -4049,12 +4672,21 @@ async def admin_callback_router(event):
         ]
         # The name + message preview render with the button's OWN
         # stored premium emojis, not their plain alt characters.
+        # A video-only first message has no text — show its media tag.
+        _first = get_button_messages(btn)[0]
+        _del_preview = _first["text"][:120]
+        if not _del_preview and _first.get("media") is not None:
+            _del_preview = (
+                "🎬 Video"
+                if _first["media"].get("kind") == "video"
+                else "🖼 Photo"
+            )
         del_plain, del_ents = render_text_with_button_entities(
             f"{admin_header('🗑 DELETE BUTTON?', 'CONFIRM')}\n\n"
             f"**Button** — `{btn['name']}`\n"
-            f"💬 _{btn['text'][:120]}_",
+            f"💬 _{_del_preview}_",
             btn,
-            preview=btn["text"][:120],
+            preview=_del_preview,
         )
         await event.edit(del_plain, formatting_entities=del_ents, buttons=confirm_btns)
         return
@@ -5041,7 +5673,7 @@ async def handle_admin_chat_state(event):
         state["step"] = "cb_step_text"
         locked_plain, locked_ents = render_premium_with_name(
             f"{admin_header('🔘 BUTTON NAME LOCKED', f'NAME: {raw_txt}')}\n\n"
-            "👉 **Step 2/4: Ab wo MESSAGE TEXT bhejo jo user ko button tap karne par dikhega:**",
+            "👉 **Step 2/4: Ab wo MESSAGE bhejo jo user ko button tap karne par dikhega — text ya video (video ke saath caption bhi chalega):**",
             raw_txt,
             state["name_entities"],
         )
@@ -5049,18 +5681,34 @@ async def handle_admin_chat_state(event):
 
     # CB-2. Custom Button: Message text (shown when tapped)
     elif step == "cb_step_text":
-        if not raw_txt or len(raw_txt) > 4000:
+        # A video-only message has NO raw_text — it is still a valid
+        # button message (2026-11-07 video bug: the old code rejected
+        # it here and the flow stalled). Text, video, or video + caption.
+        media = extract_media_reference(event)
+        if len(raw_txt) > 4000:
             return await reply_premium(event,
-                "❌ Message text khaali nahi ho sakta (max 4000 chars). Dobara bhejo:",
+                "❌ Message text 4000 characters se zyada nahi ho sakta. Dobara bhejo:",
+                buttons=CANCEL_BTN,
+            )
+        if not raw_txt and media is None:
+            return await reply_premium(event,
+                "❌ Message khaali nahi ho sakta — text bhejo ya video. Dobara bhejo:",
                 buttons=CANCEL_BTN,
             )
         # Capture the admin's ORIGINAL premium emojis (entities) NOW —
         # storing only the text would lose their document IDs forever.
-        state["text"], state["text_entities"] = prepare_button_text(
-            raw_txt, extract_entities_for_text(event, raw_txt)
-        )
+        if raw_txt:
+            state["text"], state["text_entities"] = prepare_button_text(
+                raw_txt, extract_entities_for_text(event, raw_txt)
+            )
+        else:
+            state["text"], state["text_entities"] = "", []
         state["messages"] = [
-            {"text": state["text"], "entities": state["text_entities"]}
+            {
+                "text": state["text"],
+                "entities": state["text_entities"],
+                "media": media,
+            }
         ]
         state["step"] = "cb_step_more"
         more_text, more_btns = _cb_more_prompt(state)
@@ -5068,15 +5716,26 @@ async def handle_admin_chat_state(event):
 
     # CB-2b. Custom Button: an extra message for the same button.
     elif step == "cb_step_text_more":
-        if not raw_txt or len(raw_txt) > 4000:
+        media = extract_media_reference(event)
+        if len(raw_txt) > 4000:
             return await reply_premium(event,
-                "❌ Message text khaali nahi ho sakta (max 4000 chars). Dobara bhejo:",
+                "❌ Message text 4000 characters se zyada nahi ho sakta. Dobara bhejo:",
                 buttons=CANCEL_BTN,
             )
-        ptext, pents = prepare_button_text(
-            raw_txt, extract_entities_for_text(event, raw_txt)
+        if not raw_txt and media is None:
+            return await reply_premium(event,
+                "❌ Message khaali nahi ho sakta — text bhejo ya video. Dobara bhejo:",
+                buttons=CANCEL_BTN,
+            )
+        if raw_txt:
+            ptext, pents = prepare_button_text(
+                raw_txt, extract_entities_for_text(event, raw_txt)
+            )
+        else:
+            ptext, pents = "", []
+        state.setdefault("messages", []).append(
+            {"text": ptext, "entities": pents, "media": media}
         )
-        state.setdefault("messages", []).append({"text": ptext, "entities": pents})
         state["step"] = "cb_step_more"
         more_text, more_btns = _cb_more_prompt(state)
         await reply_premium(event, more_text, buttons=more_btns)
@@ -5492,7 +6151,8 @@ def restore_from_dict(data: dict):
             "CREATE TABLE IF NOT EXISTS custom_button_messages ("
             "id INTEGER PRIMARY KEY AUTOINCREMENT, button_id INTEGER NOT NULL, "
             "position INTEGER NOT NULL, text TEXT NOT NULL, "
-            "entities_json TEXT NOT NULL DEFAULT '[]', UNIQUE(button_id, position))"
+            "entities_json TEXT NOT NULL DEFAULT '[]', "
+            "media_json TEXT NOT NULL DEFAULT '', UNIQUE(button_id, position))"
         )
         # Old DBs pre-date the icon/entities/name_entities columns;
         # make sure they exist before the restore INSERTs use them.
@@ -5510,6 +6170,18 @@ def restore_from_dict(data: dict):
                     )
                 except Exception:
                     pass
+        # Button messages gained media_json in 2026-11-07 (video in
+        # buttons): old DBs get the column before the INSERTs use it.
+        cur0 = conn.execute("PRAGMA table_info(custom_button_messages)")
+        _msg_cols = {row[1] for row in cur0.fetchall()}
+        if "media_json" not in _msg_cols:
+            try:
+                conn.execute(
+                    "ALTER TABLE custom_button_messages "
+                    "ADD COLUMN media_json TEXT NOT NULL DEFAULT ''"
+                )
+            except Exception:
+                pass
         conn.execute("DELETE FROM users")
         conn.execute("DELETE FROM messages")
         conn.execute("DELETE FROM auto_replies")
@@ -5585,21 +6257,36 @@ def restore_from_dict(data: dict):
                     ]
                     # Multi-messages: the backup's "messages" list if
                     # present, else the button's single text (old
-                    # backups pre-date multi-messages).
+                    # backups pre-date multi-messages). A message
+                    # counts with text OR media — a video-only message
+                    # has no text (2026-11-07 video fix); backups
+                    # pre-dating media just have no "media" key.
                     raw_msgs = b.get("messages")
                     norm_msgs = []
                     if isinstance(raw_msgs, list):
                         for m in raw_msgs:
-                            if isinstance(m, dict) and m.get("text"):
+                            if isinstance(m, dict) and (
+                                m.get("text") or m.get("media")
+                            ):
                                 ments = m.get("entities")
                                 if not isinstance(ments, list):
                                     ments = []
                                 norm_msgs.append(
-                                    {"text": m["text"], "entities": ments}
+                                    {
+                                        "text": m.get("text") or "",
+                                        "entities": ments,
+                                        "media": _clean_button_media(
+                                            m.get("media")
+                                        ),
+                                    }
                                 )
                     if not norm_msgs:
                         norm_msgs = [
-                            {"text": b["text"], "entities": restored_entities}
+                            {
+                                "text": b["text"],
+                                "entities": restored_entities,
+                                "media": None,
+                            }
                         ]
                     cur = conn.execute(
                         "INSERT INTO custom_buttons (name, text, style, created_by, created_at, icon, entities_json, name_entities_json) "
@@ -5617,13 +6304,16 @@ def restore_from_dict(data: dict):
                     )
                     for pos, m in enumerate(norm_msgs):
                         conn.execute(
-                            "INSERT INTO custom_button_messages (button_id, position, text, entities_json) "
-                            "VALUES (?,?,?,?)",
+                            "INSERT INTO custom_button_messages (button_id, position, text, entities_json, media_json) "
+                            "VALUES (?,?,?,?,?)",
                             (
                                 cur.lastrowid,
                                 pos,
                                 m["text"],
                                 json.dumps(m["entities"]),
+                                json.dumps(m.get("media"))
+                                if m.get("media")
+                                else "",
                             ),
                         )
                     custom_buttons[cur.lastrowid] = {

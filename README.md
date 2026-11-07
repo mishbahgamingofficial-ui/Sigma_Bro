@@ -65,10 +65,14 @@ Telethon: inline buttons carry a premium icon via
 `Button.inline(..., icon=<document_id>)`, and message text carries premium
 emojis via `MessageEntityCustomEmoji` in `formatting_entities=`. Every
 document ID lives in one map, `PREMIUM_EMOJI` at the top of `bot.py`
-(72 entries: the original 34 from VerifyHub, each verified there with
+(261 entries: the original 34 from VerifyHub, each verified there with
 `getCustomEmojiStickers`, plus 38 more resolved 2026-11-07 from all 24
-user-supplied emoji sets via Bot API `getStickerSet`, every ID then
-re-verified with `getCustomEmojiStickers` — 1332/1332; the full
+user-supplied emoji sets via Bot API `getStickerSet`, plus 3 more
+(🌟 😁 ✔️) from the same sets, plus 186 more from 6 further sets
+added 2026-11-07 — ZEROX_660_by_TgEmodziBot, mermaidbluegillet,
+emj_81438_by_TgEmojis_bot, Decoration_Pack (Udif7rr7_by_fStikBot
+and NewsEmoji were already recorded) — every ID re-verified with
+`getCustomEmojiStickers`, 1625/1625 across 28 sets; the full
 resolution is saved in `tests/emoji_sets.json`, set name →
 {unicode emoji: custom_emoji_id}); they are ints because Telethon wants
 a 64-bit document ID. The Unicode character stays in the text as the
@@ -118,7 +122,7 @@ through `reply_premium` / `respond_premium` / `edit_premium` /
 message text (headers, /start, VIP card, admin console, Manage
 Admins, Find User, support, broadcast, stats) — including the 🟢/🔴
 status lights, which now have animated versions (NewsEmoji). Emojis
-with no premium version in any of the 24 resolved sets (⚙️ 🎬 🆔 💾
+with no premium version in any of the 28 resolved sets (⚙️ 🎬 🆔 💾
 📁 📅 📋 📡 📨 📭 🔁 🔹 🕒 🕵 🪪 ✖️) stay Unicode in message text —
 no ID is ever invented.
 
@@ -134,7 +138,8 @@ for it, rendered with the premium emojis (see above).
 **How an admin creates one — conversational flow:** Admin Panel →
 **Manage Buttons** → **Create Button**, then send (1) the button NAME
 (1–30 characters, unique — this is the label users see), (2) the
-MESSAGE TEXT shown when tapped, (3) **"Aur message add karna hai?"** —
+MESSAGE shown when tapped — text, a video, or a video with a caption
+(see "Video in buttons" below), (3) **"Aur message add karna hai?"** —
 tap **➕ Add another** to add more messages (each one captured the
 same way, premium emojis included) or **✅ Bas, ho gaya** to finish,
 (4) the COLOUR — tap 🔵 Blue, 🟢 Green, 🔴 Red or ⚪ Grey (real
@@ -165,20 +170,38 @@ captures that entity at creation time and stores the original
 document ID per button (`icon` + `entities_json` columns, migrated
 automatically on old databases). Tapping the button then shows the
 admin's exact emoji, and the button itself uses that emoji as its
-`icon=`; a plain Unicode emoji in the 72-map still renders premium
+`icon=`; a plain Unicode emoji in the 261-map still renders premium
 via the map. Before this fix the document ID was thrown away at
-creation, so the tap re-mapped the character through the 72-map (a
+creation, so the tap re-mapped the character through the 261-map (a
 different pack's version of the emoji) or showed plain Unicode when
 the character was not in the map at all. The creation preview renders
 on the same path as the tap, so preview and tap can no longer diverge.
 
+**Video in buttons (2026-11-07 fix).** An admin could not even
+ADD a video: a video-only message has no text, so the MESSAGE step
+rejected it ("Message text khaali nahi ho sakta") and the flow
+stalled, and a video WITH a caption stored only the caption — the
+video was silently dropped, and the tap only ever sent text. The
+creation step now accepts a video (or a photo, same path) as a
+button message, with or without a caption, and stores its Telegram
+media reference (document/photo id + access_hash + file_reference,
+`media_json` on `custom_button_messages`, migrated automatically on
+old databases) alongside the caption text and premium entities.
+On tap the video/photo is re-sent with its caption, in order with
+the button's other messages; the preview shows a 🎬 Video / 🖼 Photo
+tag. A file reference only replays while Telegram still hosts that
+file — it is a reference, not an uploaded file backup, so a video
+deleted from Telegram will fail to send (logged, other messages
+still go out). Backup/Restore round-trips the media references;
+old backups without them restore fine.
+
 **Premium-emoji fixes, live screenshots 2026-11-07 1:44–1:47 PM.**
 Two artifacts survived the fix above and are fixed here. (a) BUTTON
 NAME LOCKED echoed the name through the map only, so a 🌟 (missing
-from the map despite a verified ID in the 24 resolved sets) showed as
+from the map despite a verified ID in the then-24 resolved sets) showed as
 a normal emoji, and a 👑 showed the map's pack instead of the
-admin's. The map now also covers 🌟 😁 ✔️ (verified emoji_H_M IDs,
-75 entries total), and the LOCKED message — plus the "Button ban
+admin's. The map then also covered 🌟 😁 ✔️ (verified emoji_H_M IDs,
+75 entries at the time — 261 now, after the 6 new sets), and the LOCKED message — plus the "Button ban
 gaya!" echoes — re-apply the admin's original name entities, so the
 echo shows exactly the emoji the admin sent. (b) A tap showed
 "So hello 😁+✔️": Telegram delivers some custom emojis (the
