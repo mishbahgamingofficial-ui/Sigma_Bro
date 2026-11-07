@@ -369,63 +369,173 @@ class TestPremiumSendHelpers(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(kwargs["formatting_entities"])
 
 
-class TestButtonColourSystem(unittest.TestCase):
-    PALETTE = {"🟢", "🔴", "🟡", "🔵", "🟣", "⚫", "⚪"}
+class TestButtonStyleSystem(unittest.TestCase):
+    """Real coloured buttons (Telethon style=, like VerifyHub) — no dots."""
 
-    def test_palette(self):
+    DOTS = {"🟢", "🔴", "🟡", "🔵", "🟣", "⚫", "⚪"}
+
+    # The verified premium custom-emoji set, copied from VerifyHub's
+    # bot.py (each ID verified with getCustomEmojiStickers 2026-11-06).
+    # Sigma_Bro must never invent an ID outside this set.
+    VERIFIED_PREMIUM_IDS = {
+        "crown": 6052853159204757225,
+        "chart": 5190806721286657692,
+        "diamond": 6053338597883386982,
+        "check": 6055128392360010233,
+        "target": 5310278924616356636,
+        "chart_up": 5197503331215361533,
+        "lightning": 6068835900744277567,
+        "chat": 5303138782004924588,
+        "inbox": 5443127283898405358,
+        "globe": 6055235126592282879,
+        "point_down": 6055178175325936442,
+        "star": 6055620720166182154,
+        "write": 5197269100878907942,
+        "cross": 5210952531676504517,
+        "info": 5334544901428229844,
+        "hourglass": 5319190934510904031,
+        "search": 5206473031110631274,
+        "magnifier": 5319230516929502602,
+        "plus": 5319293665833656034,
+        "bell": 5458603043203327669,
+        "warning": 5314346928660554905,
+        "megaphone": 5424818078833715060,
+        "page": 5384280979198195486,
+        "pin": 5397782960512444700,
+        "people": 5453957997418004470,
+        "refresh": 5375338737028841420,
+        "trophy": 5316979941181496594,
+        "gold": 5440539497383087970,
+        "silver": 5447203607294265305,
+        "left": 5316820778283442341,
+        "right": 5314651154079032181,
+        "mail": 5316899676832670505,
+        "white_circle": 5418106131576789858,
+        "new": 5317044902561849319,
+    }
+
+    def test_style_map(self):
         self.assertEqual(
-            set(bot.BUTTON_COLOURS),
-            {"go", "danger", "vip", "info", "settings", "admin", "neutral"},
+            bot.BUTTON_STYLES,
+            {
+                "primary": "primary",
+                "success": "success",
+                "danger": "danger",
+                "neutral": None,
+            },
         )
-        self.assertEqual(set(bot.BUTTON_COLOURS.values()), self.PALETTE)
+        self.assertEqual(bot.button_style("primary"), "primary")
+        self.assertEqual(bot.button_style("success"), "success")
+        self.assertEqual(bot.button_style("danger"), "danger")
+        self.assertIsNone(bot.button_style("neutral"))
+        self.assertIsNone(bot.button_style("nope"))
 
-    def test_admin_keyboard_labels_are_colour_coded(self):
-        for row in bot.get_admin_keyboard():
-            for btn in row:
-                self.assertIn(btn.button.text[0], self.PALETTE, btn.button.text)
+    def test_ibtn_builds_real_telethon_style(self):
+        primary = bot.ibtn("Panel", data=b"x", style="primary")
+        self.assertTrue(primary.style.bg_primary)
+        self.assertIsNone(primary.style.bg_success)
+        success = bot.ibtn("Go", data=b"x", style="success")
+        self.assertTrue(success.style.bg_success)
+        danger = bot.ibtn("Ban", data=b"x", style="danger")
+        self.assertTrue(danger.style.bg_danger)
+        neutral = bot.ibtn("Back", data=b"x")
+        self.assertIsNone(neutral.style.bg_primary)
+        self.assertIsNone(neutral.style.bg_success)
+        self.assertIsNone(neutral.style.bg_danger)
 
-    def test_admin_kb_labels_set(self):
-        bare = {"panel", "menu", "admin"}
-        for label in bot.ADMIN_KB_LABELS:
-            self.assertTrue(
-                label[0] in self.PALETTE or label in bare, label
-            )
+    def test_ibtn_icon_is_premium_id(self):
+        btn = bot.ibtn(
+            "Quick DM", data=b"x", style="primary", icon=bot.PREMIUM_EMOJI["mail"]
+        )
+        self.assertEqual(btn.style.icon, 5316899676832670505)
+        self.assertTrue(btn.style.bg_primary)
 
-    def test_inline_hub_labels_are_colour_coded(self):
-        for row in bot.get_admin_inline_hub():
-            for btn in row:
-                self.assertIn(btn.text[0], self.PALETTE, btn.text)
+    def test_ubtn_builds_real_style(self):
+        btn = bot.ubtn("Join", "https://t.me/x", style="success")
+        self.assertTrue(btn.style.bg_success)
 
-    def test_inline_hub_icons_are_real_ids(self):
-        for row in bot.get_admin_inline_hub():
-            for btn in row:
-                icon = btn.style.icon if btn.style else None
-                if icon is not None:
-                    self.assertIn(icon, bot.PREMIUM_EMOJI.values())
-
-    def test_source_button_labels(self):
+    def test_no_dot_emojis_in_any_button_label(self):
         import re
 
         with open(os.path.join(REPO_ROOT, "bot.py"), encoding="utf-8") as f:
             src = f.read()
         found = 0
         for m in re.finditer(
-            r'Button\.(?:inline|text|url)\(\s*(?:f)?"([^"]*)"', src
+            r'''(?:Button\.(?:inline|text|url)|ibtn|ubtn)\(\s*(?:f)?"([^"]*)"''',
+            src,
         ):
             label = m.group(1)
-            core = re.sub(r"^\{[^}]*\}\s*", "", label)
-            self.assertTrue(core, label)
-            self.assertIn(core[0], self.PALETTE, label)
+            for dot in self.DOTS:
+                self.assertNotIn(dot, label, f"dot emoji in button label: {label!r}")
             found += 1
         self.assertGreater(found, 50, "expected most buttons scanned")
-        for old in [
-            '"📊 Stats"',
-            '"🎧 Contact Support"',
-            '"🏆 Top VIP Leaderboard"',
-            '"🗑 Delete Rule"',
-            '"🔓 Verify & Unlock VIP Access"',
-        ]:
-            self.assertNotIn(old, src)
+        # No dot-colour helper or palette left anywhere in the source.
+        self.assertNotIn("BUTTON_COLOURS", src)
+        # Dynamic f-string labels must not smuggle a dot in either.
+        for m in re.finditer(r'''ibtn\(\s*f"([^"]*)"''', src):
+            for dot in self.DOTS:
+                self.assertNotIn(dot, m.group(1), m.group(0))
+
+    def test_no_dot_emojis_in_reply_keyboard_patterns(self):
+        import re
+
+        with open(os.path.join(REPO_ROOT, "bot.py"), encoding="utf-8") as f:
+            src = f.read()
+        for m in re.finditer(r'''pattern=r"([^"]*)"''', src):
+            for dot in self.DOTS:
+                self.assertNotIn(dot, m.group(1), m.group(0))
+
+    def test_admin_keyboard_labels_are_plain(self):
+        labels = [
+            btn.button.text for row in bot.get_admin_keyboard() for btn in row
+        ]
+        self.assertEqual(
+            labels,
+            [
+                "Stats", "Status",
+                "Broadcast", "Send Message",
+                "Set Sequence", "Menu & Banner",
+                "Force Join", "Auto-Replies",
+                "Manage Admins", "Find User",
+                "Anim Theme", "Maintenance",
+                "Backup", "Restore",
+                "Toggle Welcome", "Cleanup",
+            ],
+        )
+        for label in labels:
+            self.assertFalse(
+                any(dot in label for dot in self.DOTS), label
+            )
+
+    def test_admin_kb_labels_set(self):
+        for label in bot.ADMIN_KB_LABELS:
+            self.assertFalse(
+                any(dot in label for dot in self.DOTS), label
+            )
+        self.assertIn("manage admins", bot.ADMIN_KB_LABELS)
+        self.assertIn("stats", bot.ADMIN_KB_LABELS)
+
+    def test_inline_hub_buttons_have_valid_styles_and_real_icons(self):
+        for row in bot.get_admin_inline_hub():
+            for btn in row:
+                self.assertIn(
+                    (btn.style.bg_primary, btn.style.bg_success, btn.style.bg_danger),
+                    [
+                        (True, None, None),   # primary (blue)
+                        (None, True, None),   # success (green)
+                        (None, None, True),   # danger (red)
+                        (None, None, None),   # neutral (grey)
+                    ],
+                    btn.text,
+                )
+                icon = btn.style.icon if btn.style else None
+                if icon is not None:
+                    self.assertIn(icon, bot.PREMIUM_EMOJI.values())
+                for dot in self.DOTS:
+                    self.assertNotIn(dot, btn.text, btn.text)
+
+    def test_premium_map_is_exactly_the_verified_set(self):
+        self.assertEqual(bot.PREMIUM_EMOJI, self.VERIFIED_PREMIUM_IDS)
 
     def test_no_reply_keyboard_icons(self):
         import re
@@ -433,6 +543,51 @@ class TestButtonColourSystem(unittest.TestCase):
         with open(os.path.join(REPO_ROOT, "bot.py"), encoding="utf-8") as f:
             src = f.read()
         self.assertIsNone(re.search(r"Button\.text\([^)]*icon=", src))
+
+    def test_home_back_row_styles(self):
+        home, dismiss = bot.HOME_BACK_ROW
+        self.assertEqual(home.text, "Console Home")
+        self.assertIsNone(home.style.bg_primary)
+        self.assertEqual(dismiss.text, "Dismiss")
+        self.assertIsNone(dismiss.style.bg_danger)
+
+
+class TestPremiumEverywhere(unittest.TestCase):
+    def test_representative_texts_render_premium(self):
+        # Admin home + VIP card + dossier texts must render without
+        # crashing and must attach custom-emoji entities to placeholders.
+        for text in [
+            bot.build_admin_home_text(),
+            bot.build_vip_lounge_card(999)[0],
+            bot.build_theme_studio_payload()[0],
+        ]:
+            plain, ents = bot.render_premium(text)
+            self.assertNotIn("**", plain)
+            kinds = [type(e).__name__ for e in ents]
+            self.assertIn("MessageEntityCustomEmoji", kinds)
+
+    def test_all_plain_sends_go_through_premium_helpers(self):
+        import re
+
+        with open(os.path.join(REPO_ROOT, "bot.py"), encoding="utf-8") as f:
+            src = f.read()
+        # Outside the helper definitions themselves, no raw event/client
+        # send may remain (except the one send_user_menu call that
+        # already passes formatting_entities= explicitly).
+        helper = src.index("async def reply_premium")
+        helper_end = src.index("def parse_admin_ids")
+        body = src[:helper] + src[helper_end:]
+        raw = []
+        for m in re.finditer(
+            r"await (?:event\.(?:reply|respond|edit)|client\.send_message)\(",
+            body,
+        ):
+            line = body[: m.start()].count("\n")
+            line_text = body.split("\n")[line]
+            if "formatting_entities=" in line_text:
+                continue  # send_user_menu already passes premium entities
+            raw.append(m.group(0))
+        self.assertEqual(raw, [], f"raw sends left: {raw}")
 
 
 class TestWebButtonPalette(unittest.IsolatedAsyncioTestCase):

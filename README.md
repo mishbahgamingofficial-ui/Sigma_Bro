@@ -29,7 +29,7 @@ Env vars: `API_ID`, `API_HASH`, `BOT_TOKEN`, `ADMIN_IDS`
   only forwarded admin-configured files, so they are gone: no
   `send_button_forward`, no `button_msgs` table, no `/setbutton`,
   `/addbutton`, `/clearbutton`, no Set/Clear Button admin menu. The user
-  menu is now just 🟢 Contact Support (+ `/vip` for the VIP card).
+  menu is now just Contact Support (+ `/vip` for the VIP card).
 - **Dashboard is now private.** `GET /` needs `DASHBOARD_TOKEN`
   (`?token=...` or `X-Dashboard-Token` header): 401 without it, 503 if the
   token isn't set at all. `GET /health` returns only
@@ -56,7 +56,7 @@ Env vars: `API_ID`, `API_HASH`, `BOT_TOKEN`, `ADMIN_IDS`
   `InputPeerUser` with a zero access hash; restore file-name checks handle
   missing names; the welcome-cooldown set can't leak on early returns;
   `main()` fails fast with a clear message when env config is missing.
-- **Tests:** `python3 -m unittest discover -s tests` — 39 tests, all passing.
+- **Tests:** `python3 -m unittest discover -s tests` — 46 tests, all passing.
 
 ## Premium emojis + button colour system (2026-11-07)
 
@@ -77,25 +77,39 @@ To change or add one: find the custom emoji's document ID (e.g. via
 `getCustomEmojiStickers` on its sticker set), add it to `PREMIUM_EMOJI`
 with its Unicode fallback in `PREMIUM_PLACEHOLDERS`, and it works
 everywhere that emoji appears. Never invent an ID — a fake one renders
-blank, which is worse than Unicode. Reply-keyboard buttons keep Unicode
-only: the Bot API offers custom-emoji icons for inline buttons only, and
+blank, which is worse than Unicode. Reply-keyboard buttons stay plain
+text: the Bot API offers custom-emoji icons for inline buttons only, and
 VerifyHub likewise kept reply keyboards plain.
 
-**Button colour system.** Telegram buttons have **no colour API** — a
-button's background colour cannot be set. Colour here comes from the
-leading emoji, and it means the same thing on every screen (`BUTTON_COLOURS`
-in `bot.py`): 🟢 go / confirm / live / send, 🔴 danger / delete / stop /
-ban, 🟡 VIP / premium / gold, 🔵 info / stats / view, 🟣 settings / theme /
-config, ⚫ admin / security, ⚪ back / home / neutral. Every Telegram
-button in the bot (user menu, admin keyboard, inline hub, VIP card, help,
-support, broadcast menus) starts with one of these dots; inline buttons
-additionally carry the premium icon where one exists. The web pages the
-bot serves (`/` dashboard and `/verify`) use real CSS colours with the
-same meaning: `.btn-primary` emerald, `.btn-gold` gold, `.btn-danger`
-red, `.btn-neutral` slate — all with hover/focus states. Button labels'
-wording, callback data and handlers are unchanged; only the leading emoji
-changed (reply-keyboard labels and their matching patterns were updated
-together so dispatch still works).
+**Button colour system (real colours, no dots).** The old pass faked
+colour with leading dot emojis (🟢 🔴 …) — the user hated the dots, so
+they are gone. Inline buttons now use the real Bot API 9.4 `style=`
+field, exactly like VerifyHub: `ibtn(text, data, style=..., icon=...)`
+in `bot.py` maps to Telethon's `Button.inline(..., style=..., icon=...)`
+(`primary` = blue, `success` = green, `danger` = red, no style = default
+grey; verified against Telethon 1.45.0's `_get_style`). The meaning is
+the same on every screen: primary = the main/open action, success =
+go / confirm / verify / join / send / promote / unban, danger = ban /
+revoke / delete / wipe / abort, neutral = back / home / dismiss / view /
+settings / info. Inline buttons additionally carry the premium icon
+where one exists. Reply-keyboard buttons have no style/icon support in
+Telegram, so they stay plain text with no dots (VerifyHub does the same);
+their labels and matching patterns were updated together so dispatch
+still works. Older Telegram clients ignore `style` and show the default
+grey button (same caveat as VerifyHub). The web pages the bot serves
+(`/` dashboard and `/verify`) use real CSS colours with the same
+meaning: `.btn-primary` emerald, `.btn-gold` gold, `.btn-danger` red,
+`.btn-neutral` slate — all with hover/focus states. Button labels'
+wording (minus the dots), callback data and handlers are unchanged.
+
+**Premium emojis everywhere.** Every user-facing message send goes
+through `reply_premium` / `respond_premium` / `edit_premium` /
+`send_premium`, so the animated premium custom emojis render in all
+message text (headers, /start, /help, VIP card, admin console, Manage
+Admins, Find User, support, broadcast, stats). Emojis with no premium
+version in VerifyHub's verified sets (🟢 🔴 status lights, 🔒 🚫 ✨)
+stay Unicode in message text — no animated version of them exists, and
+no ID is ever invented.
 
 ## Deploy on Render
 
