@@ -42,7 +42,7 @@ Env vars: `API_ID`, `API_HASH`, `BOT_TOKEN`, `ADMIN_IDS`
   `POST /api/submit-uid` validates Telegram WebApp `initData` (HMAC-SHA256
   against `BOT_TOKEN`), stores the submission in `uid_submissions`, and
   alerts all admins. Same UID from the same user within an hour is deduped.
-- **`/help` command** listing user + admin commands, mentioned in `/start`.
+- **`/help` removed (2026-11-07):** no /help command anymore, and /start no longer mentions it — typing /help does nothing.
 - **Force-join still works** — it used to be enforced only behind the removed
   buttons, so `/start` now checks it for non-admins instead.
 - **Bug fixes:** `init_db()` no longer returns a closed connection;
@@ -115,7 +115,7 @@ data and handlers are unchanged.
 **Premium emojis everywhere.** Every user-facing message send goes
 through `reply_premium` / `respond_premium` / `edit_premium` /
 `send_premium`, so the animated premium custom emojis render in all
-message text (headers, /start, /help, VIP card, admin console, Manage
+message text (headers, /start, VIP card, admin console, Manage
 Admins, Find User, support, broadcast, stats) — including the 🟢/🔴
 status lights, which now have animated versions (NewsEmoji). Emojis
 with no premium version in any of the 24 resolved sets (⚙️ 🎬 🆔 💾
@@ -216,6 +216,13 @@ plain Unicode, only `icon=` renders premium (the small ghost icon
 on the left of "Bak" in the screenshot IS the premium emoji
 working); the label will always show the alt character (🌸). That
 part is a Telegram limit, not a bug.
+
+**Contact Support is a message button now (2026-11-07).** The user menu
+(/start) always ends with a blue **Contact Support** inline button
+(headphone premium icon). Tapping it opens a support session and tells
+the user to type their message — the seamless relay forwards it to the
+admins and admin replies come back in the same chat, with an End Support
+button to close the session. It is NOT a reply-keyboard button anymore.
 
 **Button label strips the emoji (2026-11-07, user report).** The
 label showed premium icon first, then the text, then the emoji's alt

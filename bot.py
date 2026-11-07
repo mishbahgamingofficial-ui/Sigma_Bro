@@ -2353,17 +2353,40 @@ async def remove_welcome_cooldown(uid):
     recently_welcomed.discard(uid)
 
 
+def build_user_menu_rows() -> list:
+    """User-menu inline rows: admin-created custom message buttons
+    first (creation order), then the permanent Contact Support
+    message button. Contact Support is an inline MESSAGE button, not
+    a reply-keyboard button — tapping it opens a support session."""
+    rows = build_custom_button_rows()
+    rows.append(
+        [
+            ibtn(
+                "Contact Support",
+                data=b"usr_support",
+                style="primary",
+                icon=PREMIUM_EMOJI["headphone"],
+            )
+        ]
+    )
+    return rows
+
+
 async def send_user_menu(entity):
     # The old support button is REMOVED (2026-11-07) — the reply
     # keyboard is gone entirely. The menu is now INLINE message
     # buttons: one per admin-created custom button (callback
     # usr_btn_<id>), each showing its own stored message text when
-    # tapped. If no custom button exists yet, the menu is just the
-    # prompt text. VIP lives under /vip. Direct DM support still
+    # tapped, PLUS a permanent Contact Support message button
+    # (callback usr_support) that opens a support session. If no
+    # custom button exists yet, the menu is just the prompt text +
+    # Contact Support. VIP lives under /vip. Direct DM support still
     # works — users just message the bot and the seamless relay
     # forwards it to the admins.
-    inline = build_custom_button_rows()
-    btns = inline if inline else None
+    # Contact Support lives here now as a MESSAGE button (2026-11-07):
+    # the old reply-keyboard button is gone; tapping it opens a
+    # support session (usr_support) instead of sending a DM blindly.
+    btns = build_user_menu_rows()
     try:
         safe_text = user_menu_text or "👇"
         if banner_config.get("msg_id") and banner_config.get("chat_id"):
@@ -2571,37 +2594,6 @@ async def start(event):
                 await send_force_join_prompt(event)
             else:
                 await send_user_menu(user)
-            await reply_premium(event, "ℹ️ Type /help anytime to see all commands.")
-
-
-@client.on(events.NewMessage(pattern=r"(?i)^/help$"))
-async def help_cmd(event):
-    if event.sender_id in banned_users:
-        return
-    if event.sender_id in ADMIN_IDS:
-        text = (
-            f"{ui_header('HELP — ADMIN', 'COMMANDS')}\n\n"
-            "👑 **Admin:** /stats, /status, /broadcast, /send <uid> <text>, "
-            "/setmsg<n> <text>, /addadmin <uid>, /deladmin <uid>, /listadmins, "
-            "/setreply <keyword> | <reply>, /delreply <keyword>, /listreplies, "
-            "/createbutton <name> | <text>, /listbuttons, /delbutton <id/name>, "
-            "/restore, /cancel, /del, /togglewelcome, /cleanup, /backup\n"
-            "👤 **User:** /start, /help, /vip, /profile, /myid, /invite\n\n"
-            "💡 *Use the bottom keyboard or the Admin Panel buttons for most actions.*"
-        )
-    else:
-        text = (
-            f"{ui_header('HELP', 'COMMANDS')}\n\n"
-            "👤 **Commands:**\n"
-            "• /start — open the menu\n"
-            "• /vip — your VIP card & referral link\n"
-            "• /profile — same as /vip\n"
-            "• /myid — your VIP card (includes your Telegram ID)\n"
-            "• /invite — your referral link\n"
-            "• /help — this list\n\n"
-            "🎧 *Need help? Just send a message here — it goes straight to the admin.*"
-        )
-    await reply_premium(event, text)
 
 
 def build_vip_lounge_card(uid: int) -> tuple[str, list]:
@@ -2693,6 +2685,36 @@ async def usr_vip_back_cb(event):
 
 
 # ------------------ USER KEYBOARD BUTTON HANDLERS & ANIMATIONS ------------------
+@client.on(events.CallbackQuery(pattern=b"^usr_support$"))
+async def user_support_cb(event):
+    """Contact Support message button: open a support session and tell
+    the user to type their message — the seamless relay forwards it
+    to the admins, and admin replies come back here."""
+    if event.sender_id in banned_users:
+        return await event.answer("🚫 Access Revoked.", alert=True)
+    await event.answer()
+    if not user_chat_state.get(event.sender_id):
+        user_chat_state[event.sender_id] = True
+        increment_click("support")
+    await respond_premium(
+        event,
+        f"{ui_header('SUPPORT', 'CONTACT ADMIN')}\n\n"
+        "🎧 **Support khul gaya!**\n\n"
+        "👉 *Apna message yahin bhejo — admin ko forward ho jayega, "
+        "aur admin ka jawab yahin wapas aayega.*",
+        buttons=[
+            [
+                ibtn(
+                    "End Support",
+                    data=b"usr_end_support",
+                    style="danger",
+                    icon=PREMIUM_EMOJI["lock"],
+                )
+            ]
+        ],
+    )
+
+
 @client.on(events.CallbackQuery(pattern=b"^usr_end_support$"))
 async def user_end_support_cb(event):
     user_chat_state[event.sender_id] = False

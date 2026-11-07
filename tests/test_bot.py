@@ -1039,18 +1039,18 @@ class TestContactSupportRemoved(unittest.TestCase):
         except OSError:
             pass
 
-    def test_no_contact_support_button_anywhere(self):
+    def test_contact_support_is_message_button_not_keyboard(self):
         with open(os.path.join(REPO_ROOT, "bot.py"), encoding="utf-8") as f:
             src = f.read()
-        self.assertNotIn('"Contact Support"', src)
-        self.assertNotIn("Button.text(\"🎧 Contact Support\"", src)
+        # Inline message button with the usr_support callback exists.
+        self.assertIn('data=b"usr_support"', src)
+        self.assertIn('"Contact Support"', src)
+        # No reply-keyboard Contact Support button anywhere (Button.text
+        # itself still exists for the ADMIN reply keyboard, which is
+        # intended — only the Contact Support keyboard button is gone).
+        self.assertNotIn('Button.text("Contact Support"', src)
+        self.assertNotIn("Button.text('Contact Support'", src)
         self.assertNotIn("contact_admin_handler", src)
-        # The phrase may only survive in comments explaining the removal.
-        for line in src.split("\n"):
-            if "contact support" in line.lower():
-                self.assertTrue(
-                    line.strip().startswith("#"), f"non-comment ref: {line!r}"
-                )
 
     def test_send_user_menu_has_no_reply_keyboard(self):
         with open(os.path.join(REPO_ROOT, "bot.py"), encoding="utf-8") as f:
@@ -1059,8 +1059,7 @@ class TestContactSupportRemoved(unittest.TestCase):
         end = src.index("async def send_welcome_sequence")
         body = src[start:end]
         self.assertNotIn("Button.text", body)
-        self.assertNotIn("Contact Support", body)
-        self.assertIn("build_custom_button_rows", body)
+        self.assertIn("build_user_menu_rows", body)
 
     def test_backup_restore_round_trip_with_buttons(self):
         bot.init_db()
@@ -2423,3 +2422,84 @@ class TestBackupRecovery(unittest.TestCase):
         with sqlite3.connect(self._tmp_db) as conn:
             n = conn.execute("SELECT COUNT(*) FROM uid_submissions").fetchone()[0]
         self.assertEqual(n, 2)
+
+
+class TestContactSupportMessageButton(unittest.IsolatedAsyncioTestCase):
+    """Contact Support as an inline MESSAGE button in the user menu
+    (2026-11-07): tapping it opens a support session; the user types
+    their request and the seamless relay forwards it to the admins."""
+
+    def setUp(self):
+        self._old_db_path = bot.DB_PATH
+        self._tmp_db = os.path.join(
+            tempfile.mkdtemp(prefix="sigma_bro_support_"), "bot_data.db"
+        )
+        bot.DB_PATH = type(bot.DB_PATH)(self._tmp_db)
+        bot.init_db()
+        bot.custom_buttons.clear()
+        bot.user_chat_state.clear()
+
+    def tearDown(self):
+        bot.custom_buttons.clear()
+        bot.user_chat_state.clear()
+        bot.DB_PATH = self._old_db_path
+        try:
+            os.remove(self._tmp_db)
+        except OSError:
+            pass
+
+    def test_menu_rows_end_with_contact_support(self):
+        bot.create_custom_button("Bak", "Nuvvu", "grey", 111)
+        rows = bot.build_user_menu_rows()
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(rows[0][0].text, "Bak")
+        support = rows[-1][0]
+        self.assertEqual(support.text, "Contact Support")
+        self.assertEqual(support.style.icon, bot.PREMIUM_EMOJI["headphone"])
+
+    def test_menu_rows_without_custom_buttons_is_only_support(self):
+        rows = bot.build_user_menu_rows()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0][0].text, "Contact Support")
+
+    async def test_support_tap_opens_session_and_replies(self):
+        event = _FakeEvent()
+        event.sender_id = 999
+
+        async def _answer(text=None, **kwargs):
+            event.calls.append(("answer", text, kwargs))
+
+        event.answer = _answer
+        await bot.user_support_cb(event)
+        self.assertTrue(bot.user_chat_state.get(999))
+        responds = [c for c in event.calls if c[0] == "respond"]
+        self.assertEqual(len(responds), 1)
+        self.assertIn("Support khul gaya", responds[0][1])
+
+    async def test_support_tap_banned_user_blocked(self):
+        bot.banned_users.add(999)
+        try:
+            event = _FakeEvent()
+            event.sender_id = 999
+
+            async def _answer(text=None, **kwargs):
+                event.calls.append(("answer", text, kwargs))
+
+            event.answer = _answer
+            await bot.user_support_cb(event)
+            self.assertFalse(bot.user_chat_state.get(999))
+            self.assertTrue(any(c[0] == "answer" and c[1] for c in event.calls))
+            self.assertEqual([c for c in event.calls if c[0] == "respond"], [])
+        finally:
+            bot.banned_users.discard(999)
+
+
+class TestHelpRemoved(unittest.TestCase):
+    """ /help is gone (2026-11-07): no command, no mention in /start."""
+
+    def test_no_help_handler_or_mention_in_bot(self):
+        self.assertFalse(hasattr(bot, "help_cmd"))
+        with open(os.path.join(REPO_ROOT, "bot.py"), encoding="utf-8") as f:
+            src = f.read()
+        self.assertNotIn("/help", src)
+        self.assertNotIn("help_cmd", src)
