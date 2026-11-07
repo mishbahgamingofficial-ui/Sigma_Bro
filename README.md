@@ -138,8 +138,10 @@ for it, rendered with the premium emojis (see above).
 **How an admin creates one — conversational flow:** Admin Panel →
 **Manage Buttons** → **Create Button**, then send (1) the button NAME
 (1–30 characters, unique — this is the label users see), (2) the
-MESSAGE shown when tapped — text, a video, or a video with a caption
-(see "Video in buttons" below), (3) **"Aur message add karna hai?"** —
+MESSAGE shown when tapped — text, or any media with or without a
+caption: photo, video, file (APK/PDF/ZIP…), audio, voice note, sticker
+or GIF (see "All media in buttons" below), (3) **"Aur message add
+karna hai?"** —
 tap **➕ Add another** to add more messages (each one captured the
 same way, premium emojis included) or **✅ Bas, ho gaya** to finish,
 (4) the COLOUR — tap 🔵 Blue, 🟢 Green, 🔴 Red or ⚪ Grey (real
@@ -150,15 +152,16 @@ if one message fails to send, the rest still go out. **Slash
 commands:** `/createbutton <name> | <msg1> | <msg2> | ...` (colour
 defaults to blue, add `| green|red|grey` at the end — every pipe part
 after the name is a message except a trailing colour word),
-`/listbuttons`, `/delbutton <id or name>`. Delete from the Manage
-Buttons list too (🗑 per row, with confirm — deletes the button and
-all its messages). There is no edit — delete the button and create it
-again. Buttons are stored in the `custom_buttons` table plus
+`/listbuttons`, `/delbutton <id or name>`. Delete from the button's detail screen too (Manage list → tap a
+button → 🗑 Delete, with confirm — deletes the button and all its
+messages). There is no edit — delete the button and create it again.
+Buttons are stored in the `custom_buttons` table plus
 `custom_button_messages` (one row per message, in order) in SQLite
 and included in Backup/Restore (old backups without them still
 restore fine, and a button made before multi-messages keeps working
-as a single-message button). The Manage list shows the message count
-per button. Users without any custom button just see the menu prompt
+as a single-message button). The Manage list shows the message count,
+tap count and live window per button (see "Click counts & active
+window" below). Users without any custom button just see the menu prompt
 text; **support still works without any button** — a user just sends
 a message to the bot and it is relayed straight to the admins.
 
@@ -177,23 +180,38 @@ different pack's version of the emoji) or showed plain Unicode when
 the character was not in the map at all. The creation preview renders
 on the same path as the tap, so preview and tap can no longer diverge.
 
-**Video in buttons (2026-11-07 fix).** An admin could not even
-ADD a video: a video-only message has no text, so the MESSAGE step
-rejected it ("Message text khaali nahi ho sakta") and the flow
-stalled, and a video WITH a caption stored only the caption — the
-video was silently dropped, and the tap only ever sent text. The
-creation step now accepts a video (or a photo, same path) as a
-button message, with or without a caption, and stores its Telegram
-media reference (document/photo id + access_hash + file_reference,
-`media_json` on `custom_button_messages`, migrated automatically on
-old databases) alongside the caption text and premium entities.
-On tap the video/photo is re-sent with its caption, in order with
-the button's other messages; the preview shows a 🎬 Video / 🖼 Photo
-tag. A file reference only replays while Telegram still hosts that
-file — it is a reference, not an uploaded file backup, so a video
+**All media in buttons (2026-11-07 fix, then extended).** First
+the video bug: an admin could not even ADD a video — a video-only
+message has no text, so the MESSAGE step rejected it ("Message text
+khaali nahi ho sakta") and the flow stalled, and a video WITH a
+caption stored only the caption — the video was silently dropped, and
+the tap only ever sent text. Then the same bug for FILES: a generic
+document (APK/PDF/ZIP…) uploaded as a button message stored only its
+caption and the tap sent text only — `extract_media_reference()` knew
+video/photo and its `.media` fallback only accepted video-mime
+documents, so a plain document returned no media at all. Both are
+fixed, and the fix covers every media kind Telegram sends as a
+button message: 📁 File, 🎵 Audio, 🎙 Voice, ✨ Sticker, 🎞 GIF,
+plus 🎬 Video and 🖼 Photo. The creation step accepts any of them,
+with or without a caption, at both message steps, and stores the
+Telegram media reference (document/photo id + access_hash +
+file_reference, `media_json` on `custom_button_messages`, migrated
+automatically on old databases) alongside the caption text and premium
+entities. A GIF is classified before video (Telegram marks a GIF with
+a video attribute too); a video sent as a plain document stays
+"video". On tap the stored `InputDocument` re-sends the exact media
+type, in order with the button's other messages. Caption rules:
+photo / video / GIF / audio / file send WITH the caption in one
+message; voice notes and stickers do NOT support captions in
+Telegram, so the tap sends the voice/sticker first and the caption as
+a separate following text message — neither is ever dropped. The
+preview, Manage list and delete-confirm show a tag per kind
+(📁 File / 🎵 Audio / 🎙 Voice / ✨ Sticker / 🎞 GIF / 🎬 Video /
+🖼 Photo). A file reference only replays while Telegram still hosts
+that file — it is a reference, not an uploaded file backup, so media
 deleted from Telegram will fail to send (logged, other messages
-still go out). Backup/Restore round-trips the media references;
-old backups without them restore fine.
+still go out). Backup/Restore round-trips every kind; old backups
+without media restore fine.
 
 **Premium-emoji fixes, live screenshots 2026-11-07 1:44–1:47 PM.**
 Two artifacts survived the fix above and are fixed here. (a) BUTTON
@@ -279,6 +297,52 @@ changed: every callback data string, command, flow and the plain
 reply keyboard are exactly as before, and user-facing screens
 (force-join gate, VIP card, welcome, support) still use the old
 `ui_header()` look.
+
+**Click counts & active window (2026-11-07 advance).** Every tap
+on a custom button is counted per button (`clicks` column on
+`custom_buttons`, migrated automatically on old DBs) and shown in the
+Manage list rows and in the button detail/preview ("👆 N tap(s)").
+Admins can also set a live window per button: Manage list → tap a
+button → **📅 Schedule**, then type the live-from and live-until as
+`FROM | UNTIL` (either side may be empty; a date alone means 00:00 /
+23:59 that day; type `clear` to remove the window). Date-times are
+typed in **IST** and stored as UTC ISO-8601 with "Z", so the window
+means the same thing whatever the server's timezone is. Buttons
+outside their window are hidden from the user menu; tapping one via
+an old message answers in Hinglish that it expired ("⏰ Ye button
+expire ho gaya — … tak live tha.") or is not live yet ("⏰ Ye button
+abhi live nahi hua — … se live hoga.") — and that tap is NOT counted.
+No window set = always live, exactly as before. Counts and windows
+round-trip in Backup/Restore (a restore keeps the backed-up count,
+never resets it); old backups without them restore as 0 clicks and
+no window.
+
+**VIP tiers (2026-11-07 advance).** The single vip 0/1 flag is now
+four tiers — none / silver / gold / diamond — with the labels
+🔹 Standard, 🥈 SILVER VIP, 🥇 GOLD VIP and 👑 DIAMOND VIP (the top
+tier keeps the existing "👑 DIAMOND VIP" label). Admins set a user's
+tier from the dossier (**🎖 Set Tier**; the old Grant/Revoke VIP toggle
+still works for keyboards already in flight — it flips diamond on/off).
+The tier shows in the dossier, on the intercept card (where the VIP tag
+already appeared) and on the user's VIP card/menu (where the VIP tag
+already appeared). Migration is idempotent and lossless: existing
+vip=1 users become diamond, vip=0 stay none (the `vip` column is kept
+in sync — 1 for diamond — so old backups and code keep working, and
+the `tier` column is added automatically on old DBs). The referral
+rule is unchanged: 5 invites unlocks diamond.
+
+**Targeted broadcast (2026-11-07 advance).** The Broadcast Hub now
+shows the audience counts (VIPs / Non-VIP / Silver / Gold / Diamond)
+and, after a mode is tapped (Standard / Auto-Pin / Scheduled), an
+audience picker appears BEFORE the message is asked for: 👥 All Users
+(the default, as before) / 👑 VIPs Only (any tier) / 🔹 Non-VIP /
+🥈 Silver / 🥇 Gold / 👑 Diamond. Only the matched, reachable users
+are ever sent to (blocked users never are); the summary reports the
+audience, how many matched and how many were delivered ("Audience —
+🥇 Gold", "Matched — 2", "Delivered — 2"). The scheduled flow keeps
+the audience through the timer step. Everything else is unchanged:
+broadcast-to-all stays the default and `/broadcast` still sends to
+everyone.
 
 **Button label strips the emoji (2026-11-07, user report).** The
 label showed premium icon first, then the text, then the emoji's alt

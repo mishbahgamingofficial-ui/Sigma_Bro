@@ -9,7 +9,7 @@ import hashlib
 import hmac
 import logging
 import sqlite3
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import quote
 
@@ -20,6 +20,10 @@ from telethon.extensions import markdown as tg_markdown
 from telethon.sessions import StringSession
 from telethon.tl.functions.channels import GetParticipantRequest
 from telethon.tl.types import (
+    DocumentAttributeAnimated,
+    DocumentAttributeAudio,
+    DocumentAttributeSticker,
+    DocumentAttributeVideo,
     InputDocument,
     InputPeerUser,
     InputPhoto,
@@ -1219,8 +1223,9 @@ def preview_custom_button_multi(name: str, colour: str, messages) -> tuple[str, 
     layout (header + message, no label), so the single-message
     preview is unchanged. `messages` are (text, entities) pairs or
     (text, entities, media) triples or {"text","entities","media"}
-    dicts; a media message shows its 🎬 Video / 🖼 Photo tag after
-    its caption (or alone when there is no caption)."""
+    dicts; a media message shows its tag (🎬 Video / 🖼 Photo / 📁 File
+    / 🎵 Audio / 🎙 Voice / ✨ Sticker / 🎞 GIF) after its caption
+    (or alone when there is no caption)."""
     norm = []
     for m in (messages or []):
         if isinstance(m, dict):
@@ -1261,7 +1266,7 @@ def preview_custom_button_multi(name: str, colour: str, messages) -> tuple[str, 
         if media is not None:
             # Tag goes AFTER the caption, so the caption's entity
             # offsets stay valid.
-            tag = "🎬 Video" if media.get("kind") == "video" else "🖼 Photo"
+            tag = _media_tag(media)
             btn_plain = (btn_plain + "\n" + tag) if btn_plain else tag
         if len(msgs) > 1:
             plain += f"\n\n💬 Message {i + 1}:\n"
@@ -1318,8 +1323,67 @@ tracked_users: dict[int, int] = {}
 blocked_users: set[int] = set()
 banned_users: set[int] = set()
 user_join_dates: dict[int, str] = {}
-user_meta: dict[int, dict] = {}  # {uid: {"referred_by": int, "referrals": int, "last_seen": str, "vip": int}}
+user_meta: dict[int, dict] = {}  # {uid: {"referred_by": int, "referrals": int, "last_seen": str, "vip": int, "tier": str}}
 saved_messages: dict[int, dict] = {}
+
+# ------------------ VIP TIERS ------------------
+# Advance (2026-11-07): the single vip 0/1 flag became tiers none /
+# silver / gold / diamond. Top tier keeps the existing "👑 DIAMOND
+# VIP" label. The DB keeps a `vip` INTEGER column (1 = diamond) for
+# backward compatibility, plus a `tier` TEXT column; the tier is the
+# source of truth. Migration: vip=1 users load as diamond.
+VIP_TIERS = ("none", "silver", "gold", "diamond")
+VIP_TIER_LABELS = {
+    "none": "🔹 Standard",
+    "silver": "🥈 SILVER VIP",
+    "gold": "🥇 GOLD VIP",
+    "diamond": "👑 DIAMOND VIP",
+}
+
+
+def normalise_user_tier(meta) -> str:
+    """A user's effective tier. An explicit valid "tier" wins; else
+    the legacy vip flag (vip=1 = diamond); else 5+ referrals unlock
+    diamond (the original invite rule); else none. Never raises."""
+    meta = meta or {}
+    tier = meta.get("tier")
+    if isinstance(tier, str) and tier in VIP_TIERS:
+        return tier
+    if meta.get("vip"):
+        return "diamond"
+    try:
+        if int(meta.get("referrals") or 0) >= 5:
+            return "diamond"
+    except (TypeError, ValueError):
+        pass
+    return "none"
+
+
+def user_tier_label(meta) -> str:
+    """The display label for a user's effective tier."""
+    return VIP_TIER_LABELS[normalise_user_tier(meta)]
+
+
+def set_user_tier(uid: int, tier: str) -> dict:
+    """Set a user's tier (admin action): updates the in-memory meta
+    and persists it via save_user (vip column stays 1 for diamond).
+    Raises ValueError on an unknown tier. Returns the meta dict."""
+    if tier not in VIP_TIERS:
+        raise ValueError(
+            "❌ Tier sirf ye ho sakta hai: none, silver, gold, diamond."
+        )
+    meta = user_meta.setdefault(
+        uid,
+        {"referred_by": 0, "referrals": 0, "last_seen": "Unknown", "vip": 0},
+    )
+    meta["tier"] = tier
+    meta["vip"] = 1 if tier == "diamond" else 0
+    save_user(
+        uid,
+        tracked_users.get(uid, 0),
+        blocked=(uid in blocked_users),
+    )
+    return meta
 
 welcome_enabled = True
 animations_enabled = True
@@ -1560,7 +1624,10 @@ def init_db():
                 created_at TEXT NOT NULL,
                 icon INTEGER,
                 entities_json TEXT NOT NULL DEFAULT '[]',
-                name_entities_json TEXT NOT NULL DEFAULT '[]'
+                name_entities_json TEXT NOT NULL DEFAULT '[]',
+                clicks INTEGER NOT NULL DEFAULT 0,
+                live_from TEXT,
+                live_until TEXT
             );
             CREATE TABLE IF NOT EXISTS custom_button_messages (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1596,6 +1663,7 @@ def init_db():
             ("referrals", "INTEGER DEFAULT 0"),
             ("last_seen", "TEXT"),
             ("vip", "INTEGER DEFAULT 0"),
+            ("tier", "TEXT DEFAULT 'none'"),
         ]
         for col_name, col_def in migrations:
             if col_name not in existing_cols:
@@ -1605,12 +1673,18 @@ def init_db():
                     pass
         # Custom buttons gained icon + entities_json in 2026-11-07
         # (premium-emoji preservation fix): existing DBs get them here.
+        # Clicks + live window came the same day (buttons advance):
+        # clicks counts every user tap; live_from/live_until are UTC
+        # ISO timestamps ("...Z") bounding when the button is live.
         cur.execute("PRAGMA table_info(custom_buttons)")
         btn_cols = {row[1] for row in cur.fetchall()}
         for col_name, col_def in [
             ("icon", "INTEGER"),
             ("entities_json", "TEXT NOT NULL DEFAULT '[]'"),
             ("name_entities_json", "TEXT NOT NULL DEFAULT '[]'"),
+            ("clicks", "INTEGER NOT NULL DEFAULT 0"),
+            ("live_from", "TEXT"),
+            ("live_until", "TEXT"),
         ]:
             if col_name not in btn_cols:
                 try:
@@ -1651,20 +1725,34 @@ def load_from_db():
         for (uid,) in cur.fetchall():
             banned_users.add(uid)
 
+        cur.execute("PRAGMA table_info(users)")
+        _user_cols = {row[1] for row in cur.fetchall()}
+        _has_tier = "tier" in _user_cols
         cur.execute(
-            "SELECT user_id, access_hash, blocked, joined_date, referred_by, referrals, last_seen, vip FROM users"
+            "SELECT user_id, access_hash, blocked, joined_date, referred_by, referrals, last_seen, vip "
+            + (", tier " if _has_tier else ", 'none' ")
+            + "FROM users"
         )
-        for uid, hsh, blk, jdate, ref_by, refs, lseen, vip_flag in cur.fetchall():
+        for uid, hsh, blk, jdate, ref_by, refs, lseen, vip_flag, tier_val in cur.fetchall():
             tracked_users[uid] = hsh
             if jdate:
                 user_join_dates[uid] = jdate[:10]
             if blk:
                 blocked_users.add(uid)
+            _tier = tier_val if isinstance(tier_val, str) and tier_val in VIP_TIERS else None
+            # Migration: the tier column defaults to 'none' on old
+            # rows, so vip=1 must win over a mere default 'none'
+            # (an explicit tier is always kept in sync with vip by
+            # set_user_tier, so vip=1 + tier='none' can only be an
+            # old row that has never been tiered).
+            if _tier is None or (_tier == "none" and vip_flag):
+                _tier = "diamond" if vip_flag else "none"
             user_meta[uid] = {
                 "referred_by": ref_by or 0,
                 "referrals": refs or 0,
                 "last_seen": lseen or (jdate[:10] if jdate else "Unknown"),
                 "vip": int(vip_flag or 0),
+                "tier": _tier if _tier is not None else ("diamond" if vip_flag else "none"),
             }
 
         cur.execute("SELECT step, msg_type, text, msg_id, from_chat FROM messages")
@@ -1731,16 +1819,21 @@ def load_from_db():
             auto_replies[kw] = resp
 
         cur.execute("PRAGMA table_info(custom_buttons)")
-        has_name_ents = "name_entities_json" in {
-            row[1] for row in cur.fetchall()
-        }
+        _btn_cols = {row[1] for row in cur.fetchall()}
+        has_name_ents = "name_entities_json" in _btn_cols
+        has_clicks = "clicks" in _btn_cols
+        has_live_from = "live_from" in _btn_cols
+        has_live_until = "live_until" in _btn_cols
         cur.execute(
             "SELECT id, name, text, style, created_by, created_at, icon, entities_json "
             + (", name_entities_json " if has_name_ents else ", '[]' ")
+            + (", clicks " if has_clicks else ", 0 ")
+            + (", live_from " if has_live_from else ", NULL ")
+            + (", live_until " if has_live_until else ", NULL ")
             + "FROM custom_buttons ORDER BY id"
         )
         custom_buttons.clear()
-        for bid, name, text, style, created_by, created_at, icon, entities_json, name_entities_json in cur.fetchall():
+        for bid, name, text, style, created_by, created_at, icon, entities_json, name_entities_json, clicks, live_from, live_until in cur.fetchall():
             try:
                 entities = json.loads(entities_json) if entities_json else []
                 if not isinstance(entities, list):
@@ -1764,13 +1857,16 @@ def load_from_db():
                 "icon": icon if isinstance(icon, int) and icon > 0 else None,
                 "entities": entities,
                 "name_entities": name_entities,
+                "clicks": int(clicks or 0),
+                "live_from": live_from if isinstance(live_from, str) and live_from else None,
+                "live_until": live_until if isinstance(live_until, str) and live_until else None,
             }
 
         # Multi-message buttons (2026-11-07): every message of a button
         # lives in custom_button_messages, position 0 first. A button
         # with no rows (created before this, or a DB whose table was
         # never created) falls back to its single stored text.
-        # media_json holds a video/photo reference (2026-11-07 video
+        # media_json holds a media reference (2026-11-07 video
         # fix); DBs pre-dating that column select '' for it.
         grouped_messages: dict[int, list[dict]] = {}
         try:
@@ -1828,11 +1924,17 @@ def save_user(uid: int, access_hash: int, blocked: bool = False):
         uid, {"referred_by": 0, "referrals": 0, "last_seen": now_str, "vip": 0}
     )
     meta["last_seen"] = now_str
+    # The tier is the source of truth; the legacy vip column stays
+    # 1 for diamond so old backups/code keep working.
+    tier = normalise_user_tier(meta)
+    meta["tier"] = tier
+    vip_flag = 1 if tier == "diamond" else 0
+    meta["vip"] = vip_flag
     with sqlite3.connect(str(DB_PATH)) as conn:
         conn.execute(
             """INSERT OR REPLACE INTO users 
-               (user_id, access_hash, blocked, joined_date, referred_by, referrals, last_seen, vip) 
-               VALUES (?,?,?,?,?,?,?,?)""",
+               (user_id, access_hash, blocked, joined_date, referred_by, referrals, last_seen, vip, tier)
+               VALUES (?,?,?,?,?,?,?,?,?)""",
             (
                 uid,
                 access_hash,
@@ -1841,7 +1943,8 @@ def save_user(uid: int, access_hash: int, blocked: bool = False):
                 meta["referred_by"],
                 meta["referrals"],
                 meta["last_seen"],
-                meta["vip"],
+                vip_flag,
+                tier,
             ),
         )
 
@@ -2206,13 +2309,19 @@ def build_ticket_detail_payload(ticket_id: int) -> tuple[str, list]:
 def build_intercept_caption(
     name: str,
     user_id: int,
-    is_vip: bool,
+    tier,
     auto_replied: bool,
     raw_text: str,
     ticket: dict | None,
 ) -> str:
     """The admin intercept card for a user message — with the ticket
-    number in the header so admins always know which ticket it is."""
+    number in the header so admins always know which ticket it is.
+    `tier` is a tier name ("none"/"silver"/"gold"/"diamond"); a
+    legacy True/False reads as diamond/none."""
+    if tier is True:
+        tier = "diamond"
+    elif tier is False or tier is None:
+        tier = "none"
     ticket_line = ""
     if ticket:
         ticket_line = (
@@ -2226,8 +2335,8 @@ def build_intercept_caption(
         f"From — [{name}](tg://user?id={user_id})",
         f"🆔 `{user_id}`",
     ]
-    if is_vip:
-        sender_rows.append("Tier — `👑 DIAMOND VIP`")
+    if tier != "none":
+        sender_rows.append(f"Tier — `{VIP_TIER_LABELS.get(tier, tier)}`")
     if auto_replied:
         sender_rows.append("AI Status — `Auto-Replied`")
     caption = (
@@ -2321,7 +2430,7 @@ def parse_createbutton_args(arg_text: str) -> tuple[str, list, str]:
     return name, texts, style
 
 
-# ------------------ VIDEO / PHOTO IN CUSTOM BUTTONS ------------------
+# ------------------ VIDEO / PHOTO / FULL MEDIA IN CUSTOM BUTTONS ------------------
 # BUG (2026-11-07, live): an admin could not even ADD a video to a
 # custom button. The creation handler only read event.raw_text, and a
 # video-only message HAS no text — so the MESSAGE TEXT step rejected
@@ -2332,7 +2441,78 @@ def parse_createbutton_args(arg_text: str) -> tuple[str, list, str]:
 # at creation, store it per message (media_json), and re-send it on
 # tap. A file_id only replays while Telegram still hosts that file —
 # it is a reference, not an uploaded backup (see README).
-_BUTTON_MEDIA_KINDS = ("video", "photo")
+# FOLLOW-UP (2026-11-07, live): the same bug for generic FILES — a
+# document (APK/PDF/ZIP) returned None from extract_media_reference
+# and only its caption arrived. Extended the same capture to EVERY
+# media kind: document, audio, voice, sticker, GIF. Replay is the
+# stored InputDocument, so Telegram replays the exact document type.
+# Captions: GIF + audio + document + video + photo send WITH their
+# caption in one send; voice notes and stickers do NOT support
+# captions, so on tap the media goes first and the caption follows
+# as its own text message — neither is ever dropped.
+_BUTTON_MEDIA_KINDS = ("video", "photo", "document", "audio", "voice", "sticker", "gif")
+
+# Caption rules per kind (Telegram Bot API / MTProto): voice notes
+# and stickers take no caption; everything else does.
+_MEDIA_KINDS_WITHOUT_CAPTION = ("voice", "sticker")
+
+_MEDIA_TAGS = {
+    "video": "🎬 Video",
+    "photo": "🖼 Photo",
+    "document": "📁 File",
+    "audio": "🎵 Audio",
+    "voice": "🎙 Voice",
+    "sticker": "✨ Sticker",
+    "gif": "🎞 GIF",
+}
+
+
+def _media_tag(media) -> str:
+    """The preview/list tag for a stored button media dict ("" when
+    there is no media)."""
+    if not isinstance(media, dict):
+        return ""
+    return _MEDIA_TAGS.get(media.get("kind"), "")
+
+
+def _classify_document(doc) -> str:
+    """'video' | 'audio' | 'voice' | 'sticker' | 'gif' | 'document'
+    for a Telethon Document, from its attributes first (a GIF is a
+    document with DocumentAttributeAnimated AND a Video attribute,
+    so attributes decide before the mime type does) and its mime
+    type second. A video sent as a plain document (video mime, no
+    Video attribute) stays kind "video" — never reclassified."""
+    for attr in getattr(doc, "attributes", None) or []:
+        if isinstance(attr, DocumentAttributeSticker):
+            return "sticker"
+        if isinstance(attr, DocumentAttributeAudio):
+            return "voice" if getattr(attr, "voice", False) else "audio"
+        if isinstance(attr, DocumentAttributeAnimated):
+            return "gif"
+        if isinstance(attr, DocumentAttributeVideo):
+            return "video"
+    if str(getattr(doc, "mime_type", "") or "").startswith("video/"):
+        return "video"
+    return "document"
+
+
+def _doc_media_dict(kind: str, doc) -> dict | None:
+    """A Telethon Document as a clean stored media dict, or None."""
+    try:
+        return _clean_button_media(
+            {
+                "kind": kind,
+                "id": int(doc.id),
+                "access_hash": int(doc.access_hash),
+                "file_reference": base64.b64encode(
+                    bytes(getattr(doc, "file_reference", b"") or b"")
+                ).decode(),
+                "mime_type": str(getattr(doc, "mime_type", "") or ""),
+            }
+        )
+    except (AttributeError, TypeError, ValueError):
+        return None
+
 
 
 def _clean_button_media(media) -> dict | None:
@@ -2362,26 +2542,26 @@ def _clean_button_media(media) -> dict | None:
 
 
 def extract_media_reference(event) -> dict | None:
-    """The video/photo reference of an incoming event, or None for a
-    text-only message. Reads Telethon's .video/.photo first, then
-    falls back to .media (MessageMediaDocument/Photo) — a video sent
-    as a plain document (video mime, no video attribute) counts too."""
+    """The media reference of an incoming event, or None for a
+    text-only message. Reads Telethon's typed attributes first —
+    .gif BEFORE .video (a GIF carries a Video attribute too), then
+    .photo, .sticker, .voice, .audio, .document — then falls back
+    to .media (MessageMediaDocument/Photo) and classifies the raw
+    document from its attributes/mime, so a file that arrives with
+    no typed attribute still captures (as "document", or "video"
+    for a video-mime plain document). A text message with only a
+    link web-preview is NOT captured: the fallback reads
+    media.document, which only exists on a real media document."""
+    gif = getattr(event, "gif", None)
+    if gif is not None:
+        ref = _doc_media_dict("gif", gif)
+        if ref is not None:
+            return ref
     video = getattr(event, "video", None)
     if video is not None:
-        try:
-            return _clean_button_media(
-                {
-                    "kind": "video",
-                    "id": int(video.id),
-                    "access_hash": int(video.access_hash),
-                    "file_reference": base64.b64encode(
-                        bytes(getattr(video, "file_reference", b"") or b"")
-                    ).decode(),
-                    "mime_type": str(getattr(video, "mime_type", "") or ""),
-                }
-            )
-        except (AttributeError, TypeError, ValueError):
-            pass
+        ref = _doc_media_dict("video", video)
+        if ref is not None:
+            return ref
     photo = getattr(event, "photo", None)
     if photo is not None:
         try:
@@ -2397,26 +2577,28 @@ def extract_media_reference(event) -> dict | None:
             )
         except (AttributeError, TypeError, ValueError):
             pass
+    sticker = getattr(event, "sticker", None)
+    if sticker is not None:
+        ref = _doc_media_dict("sticker", sticker)
+        if ref is not None:
+            return ref
+    voice = getattr(event, "voice", None)
+    if voice is not None:
+        ref = _doc_media_dict("voice", voice)
+        if ref is not None:
+            return ref
+    audio = getattr(event, "audio", None)
+    if audio is not None:
+        ref = _doc_media_dict("audio", audio)
+        if ref is not None:
+            return ref
     media = getattr(event, "media", None)
     if media is not None:
         doc = getattr(media, "document", None)
-        if doc is not None and str(
-            getattr(doc, "mime_type", "") or ""
-        ).startswith("video/"):
-            try:
-                return _clean_button_media(
-                    {
-                        "kind": "video",
-                        "id": int(doc.id),
-                        "access_hash": int(doc.access_hash),
-                        "file_reference": base64.b64encode(
-                            bytes(getattr(doc, "file_reference", b"") or b"")
-                        ).decode(),
-                        "mime_type": str(doc.mime_type),
-                    }
-                )
-            except (AttributeError, TypeError, ValueError):
-                pass
+        if doc is not None:
+            ref = _doc_media_dict(_classify_document(doc), doc)
+            if ref is not None:
+                return ref
         ph = getattr(media, "photo", None)
         if ph is not None:
             try:
@@ -2500,7 +2682,174 @@ def get_button_messages(btn: dict) -> list[dict]:
     ]
 
 
-def create_custom_button(name: str, text: str, style: str, created_by: int, entities=None, icon=None, messages=None, name_entities=None) -> int:
+# ------------------ BUTTON CLICKS & ACTIVE WINDOWS ------------------
+# Advance (2026-11-07): every tap on a custom button is counted
+# (clicks, persisted in the DB), and an admin can set a live window
+# (live_from / live_until) per button. TIMEZONE RULE: the admin types
+# the window in IST (Asia/Kolkata, UTC+5:30, no daylight saving); it
+# is stored as UTC ISO-8601 with a "Z" suffix and compared against
+# datetime.now(timezone.utc). Display converts back to IST. No window
+# set = always live, exactly the old behaviour.
+IST = timezone(timedelta(hours=5, minutes=30))
+
+
+def _parse_window_dt(text: str, end_of_day: bool = False) -> datetime:
+    """One side of a window ("YYYY-MM-DD HH:MM" or "YYYY-MM-DD"),
+    as an aware UTC datetime. Date-only means 00:00 IST for a start
+    and 23:59 IST for an end. Raises ValueError on bad input."""
+    text = (text or "").strip()
+    for fmt in ("%Y-%m-%d %H:%M", "%Y-%m-%d"):
+        try:
+            dt = datetime.strptime(text, fmt)
+        except ValueError:
+            continue
+        if fmt == "%Y-%m-%d" and end_of_day:
+            dt = dt.replace(hour=23, minute=59)
+        return dt.replace(tzinfo=IST).astimezone(timezone.utc)
+    raise ValueError(
+        "❌ Time galat hai — format: `YYYY-MM-DD HH:MM` (IST), "
+        "jaise `2026-11-08 18:00`."
+    )
+
+
+def _utc_iso(dt: datetime) -> str:
+    return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def parse_button_window(text: str) -> tuple[str | None, str | None]:
+    """Parse "FROM | UNTIL" (IST) into (live_from, live_until) UTC
+    ISO strings. Either side may be empty (open-ended). Raises
+    ValueError with a user-facing message on bad input, or when
+    from >= until."""
+    raw = (text or "").strip()
+    if "|" not in raw:
+        raise ValueError(
+            "❌ Format: `FROM | UNTIL` — jaise "
+            "`2026-11-08 18:00 | 2026-11-10 18:00` (IST). Koi ek side "
+            "khaali bhi ho sakti hai."
+        )
+    from_s, until_s = (p.strip() for p in raw.split("|", 1))
+    if not from_s and not until_s:
+        raise ValueError("❌ Dono side khaali hain — kam se kam ek time do.")
+    live_from = _parse_window_dt(from_s) if from_s else None
+    live_until = _parse_window_dt(until_s, end_of_day=True) if until_s else None
+    if (
+        live_from is not None
+        and live_until is not None
+        and live_from >= live_until
+    ):
+        raise ValueError("❌ 'From' time 'Until' se pehle hona chahiye.")
+    return (
+        _utc_iso(live_from) if live_from else None,
+        _utc_iso(live_until) if live_until else None,
+    )
+
+
+def _parse_stored_window(iso) -> datetime | None:
+    """A stored window bound ("...Z", or a naive "YYYY-MM-DD HH:MM"
+    treated as UTC) as an aware UTC datetime, or None."""
+    if not iso:
+        return None
+    text = str(iso).strip()
+    try:
+        if text.endswith("Z"):
+            return datetime.strptime(text, "%Y-%m-%dT%H:%M:%SZ").replace(
+                tzinfo=timezone.utc
+            )
+        return datetime.strptime(text, "%Y-%m-%d %H:%M").replace(
+            tzinfo=timezone.utc
+        )
+    except ValueError:
+        return None
+
+
+def format_window_ist(iso) -> str:
+    """A stored window bound as "08 Nov 2026, 18:00 IST" ("—" when
+    empty or unparseable)."""
+    dt = _parse_stored_window(iso)
+    if dt is None:
+        return "—"
+    return dt.astimezone(IST).strftime("%d %b %Y, %H:%M") + " IST"
+
+
+def button_window_status(btn: dict, now=None) -> tuple[str, str | None]:
+    """("live", None) | ("future", live_from) | ("expired",
+    live_until) for a button's stored window."""
+    now = now or datetime.now(timezone.utc)
+    live_from = _parse_stored_window((btn or {}).get("live_from"))
+    live_until = _parse_stored_window((btn or {}).get("live_until"))
+    if live_from is not None and now < live_from:
+        return ("future", (btn or {}).get("live_from"))
+    if live_until is not None and now > live_until:
+        return ("expired", (btn or {}).get("live_until"))
+    return ("live", None)
+
+
+def button_is_live(btn: dict, now=None) -> bool:
+    """True when a button is inside its live window (or has none)."""
+    return button_window_status(btn, now)[0] == "live"
+
+
+def button_window_line(btn: dict, now=None) -> str:
+    """One short window-status line for the Manage list / detail,
+    or "" when no window is set."""
+    live_from = (btn or {}).get("live_from")
+    live_until = (btn or {}).get("live_until")
+    if not live_from and not live_until:
+        return ""
+    status, _when = button_window_status(btn, now)
+    if status == "expired":
+        return f"⏰ Expired — `{format_window_ist(live_until)}` tak live tha"
+    if status == "future":
+        return f"⏳ Live hoga — `{format_window_ist(live_from)}` se"
+    if live_from and live_until:
+        return (
+            f"🗓 `{format_window_ist(live_from)}` → "
+            f"`{format_window_ist(live_until)}`"
+        )
+    if live_from:
+        return f"🗓 `{format_window_ist(live_from)}` se live"
+    return f"🗓 `{format_window_ist(live_until)}` tak live"
+
+
+def increment_button_clicks(btn_id: int) -> None:
+    """Count one tap, in memory and in the DB. Never raises — a
+    failed count must not break the tap."""
+    btn = custom_buttons.get(btn_id)
+    if btn is None:
+        return
+    btn["clicks"] = int(btn.get("clicks") or 0) + 1
+    try:
+        with sqlite3.connect(str(DB_PATH)) as conn:
+            conn.execute(
+                "UPDATE custom_buttons SET clicks=? WHERE id=?",
+                (btn["clicks"], btn_id),
+            )
+    except Exception:
+        pass
+
+
+def set_button_window(btn_id: int, live_from, live_until) -> bool:
+    """Store a live window (UTC ISO strings or None) on a button, in
+    memory and in the DB. Returns False when the button is gone."""
+    btn = custom_buttons.get(btn_id)
+    if btn is None:
+        return False
+    btn["live_from"] = live_from
+    btn["live_until"] = live_until
+    try:
+        with sqlite3.connect(str(DB_PATH)) as conn:
+            conn.execute(
+                "UPDATE custom_buttons SET live_from=?, live_until=? "
+                "WHERE id=?",
+                (live_from, live_until, btn_id),
+            )
+    except Exception:
+        pass
+    return True
+
+
+def create_custom_button(name: str, text: str, style: str, created_by: int, entities=None, icon=None, messages=None, name_entities=None, clicks: int = 0, live_from=None, live_until=None) -> int:
     """Save a new custom button. Returns its id.
 
     `text` must already be the stored plain text (see
@@ -2510,10 +2859,10 @@ def create_custom_button(name: str, text: str, style: str, created_by: int, enti
     default label icon. `messages` is the full ordered message list
     (each a (text, entities) or (text, entities, media) tuple or
     {"text","entities","media"} dict) — when omitted, the single
-    `text` is the only message. A message may carry a video/photo
-    instead of (or with) text: its media reference (document id +
-    access_hash + file reference) is stored per message and re-sent
-    on tap. The FIRST
+    `text` is the only message. A message may carry any media
+    (video/photo/document/audio/voice/sticker/GIF) instead of (or
+    with) text: its media reference (document id + access_hash +
+    file reference) is stored per message and re-sent on tap. The FIRST
     message is also kept in custom_buttons.text/entities_json, so
     old code and old backups keep working; every message (first
     included) is stored in custom_button_messages in order.
@@ -2534,13 +2883,13 @@ def create_custom_button(name: str, text: str, style: str, created_by: int, enti
     style = validate_button_colour(style)
     norm_messages = _normalise_button_messages(messages, text, entities)
     for m in norm_messages:
-        # A message is valid with text OR media: a video-only message
+        # A message is valid with text OR media: a media-only message
         # has no text at all (2026-11-07 video bug).
         if len(m["text"]) > 4000:
             raise ValueError("❌ Message text 4000 characters se zyada nahi ho sakta.")
         if not m["text"] and not m.get("media"):
             raise ValueError(
-                "❌ Message khaali nahi ho sakta — text bhejo ya video."
+                "❌ Message khaali nahi ho sakta — text bhejo ya koi media (photo/video/file/audio/voice/sticker/GIF)."
             )
     # The first message is the canonical one on the button row.
     text = norm_messages[0]["text"]
@@ -2568,11 +2917,17 @@ def create_custom_button(name: str, text: str, style: str, created_by: int, enti
             icon = None
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
     try:
+        clicks = int(clicks or 0)
+    except (TypeError, ValueError):
+        clicks = 0
+    live_from = live_from if isinstance(live_from, str) and live_from else None
+    live_until = live_until if isinstance(live_until, str) and live_until else None
+    try:
         with sqlite3.connect(str(DB_PATH)) as conn:
             cur = conn.execute(
-                "INSERT INTO custom_buttons (name, text, style, created_by, created_at, icon, entities_json, name_entities_json) "
-                "VALUES (?,?,?,?,?,?,?,?)",
-                (name, text, style, created_by, now_str, icon, json.dumps(stored_entities), json.dumps(stored_name_entities)),
+                "INSERT INTO custom_buttons (name, text, style, created_by, created_at, icon, entities_json, name_entities_json, clicks, live_from, live_until) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                (name, text, style, created_by, now_str, icon, json.dumps(stored_entities), json.dumps(stored_name_entities), clicks, live_from, live_until),
             )
             btn_id = cur.lastrowid
             for pos, m in enumerate(norm_messages):
@@ -2606,6 +2961,9 @@ def create_custom_button(name: str, text: str, style: str, created_by: int, enti
         "entities": stored_entities,
         "messages": norm_messages,
         "name_entities": stored_name_entities,
+        "clicks": clicks,
+        "live_from": live_from,
+        "live_until": live_until,
     }
     return btn_id
 
@@ -2680,9 +3038,14 @@ def custom_button_label(name: str, name_entities: list | None) -> str:
 def build_custom_button_rows() -> list:
     """Inline MESSAGE buttons for the user menu — one per custom
     button, in creation order, each in its admin-chosen colour.
-    Callback buttons only: no url, no web app, no forwarding."""
+    Callback buttons only: no url, no web app, no forwarding. Only
+    LIVE buttons show: a button outside its active window is hidden
+    here (tapping it via an old message answers that it is expired
+    / not live yet)."""
     rows = []
     for btn in list_custom_buttons():
+        if not button_is_live(btn):
+            continue
         rows.append(
             [
                 ibtn(
@@ -2718,10 +3081,14 @@ def build_custom_buttons_payload() -> tuple[str, list, list]:
         btns.append(
             [
                 ibtn(
-                    f"🗑 {btn['name']}",
-                    data=f"adm_cb_del_{btn['id']}".encode(),
-                    style="danger",
-                    icon=PREMIUM_EMOJI["trash"],
+                    f"🔘 {btn['name']}",
+                    data=f"adm_cb_detail_{btn['id']}".encode(),
+                    # The admin's own premium emoji from the button
+                    # NAME is the icon; buttons created before the
+                    # icon fix (icon=None) keep the label icon.
+                    icon=PREMIUM_EMOJI["label"]
+                    if not btn.get("icon")
+                    else btn.get("icon"),
                 )
             ]
         )
@@ -2733,26 +3100,98 @@ def build_custom_buttons_payload() -> tuple[str, list, list]:
             first = get_button_messages(btn)[0]
             preview = first["text"].replace("\n", " ")[:40]
             if not preview and first.get("media") is not None:
-                preview = (
-                    "🎬 Video"
-                    if first["media"].get("kind") == "video"
-                    else "🖼 Photo"
-                )
+                preview = _media_tag(first["media"])
             n = len(get_button_messages(btn))
-            lines.append(
-                f"• `#{btn['id']}` **{btn['name']}** — `{btn['style']}` · {n} message{'s' if n != 1 else ''}\n"
+            clicks = int(btn.get("clicks") or 0)
+            win = button_window_line(btn)
+            line = (
+                f"• `#{btn['id']}` **{btn['name']}** — `{btn['style']}` · {n} message{'s' if n != 1 else ''} · 👆 {clicks} tap{'s' if clicks != 1 else ''}\n"
                 f"  _{preview}{'…' if len(btn['text']) > 40 else ''}_"
             )
+            if win:
+                line += f"\n  {win}"
+            lines.append(line)
     text = (
         f"{admin_header('🔘 CUSTOM MESSAGE BUTTONS', 'ADMIN-CREATED MENU BUTTONS')}\n\n"
         f"**Total Buttons** — `{len(custom_buttons)}`\n\n"
         + "\n".join(lines)
-        + "\n\n👇 *Create par tap karo — naam, ek ya zyada messages (text ya video) aur colour do — "
+        + "\n\n👇 *Create par tap karo — naam, ek ya zyada messages (text ya koi media) aur colour do — "
         "ya kisi button ko delete karne ke liye uske 🗑 button par tap karo.*"
     )
     btns.append(HOME_BACK_ROW)
     plain, entities = render_premium(text)
     entities = _apply_stored_button_entities(plain, entities, list_custom_buttons())
+    return plain, entities, btns
+
+
+def build_custom_button_detail_payload(btn_id: int):
+    """One button's detail: colour, tap count, live window and its
+    messages in tap order, with Schedule / Delete / back-to-list
+    actions. Returns None when the button is gone."""
+    btn = custom_buttons.get(btn_id)
+    if btn is None:
+        return None
+    msgs = get_button_messages(btn)
+    clicks = int(btn.get("clicks") or 0)
+    win = button_window_line(btn)
+    meta_rows = [
+        f"Colour — `{btn['style']}`",
+        f"Taps — `👆 {clicks} tap{'s' if clicks != 1 else ''}`",
+        f"Window — {win or '`Always live`'}",
+    ]
+    header = (
+        f"{admin_header('🔘 BUTTON DETAIL', f'#{btn_id} · ' + btn['name'])}\n\n"
+        + admin_section("📋 DETAILS", meta_rows)
+        + "\n\n💬 **Messages (tap order):**"
+    )
+    header_plain, header_ents = render_premium(header)
+    plain = header_plain
+    all_dicts = [d for d in (entity_to_dict(e) for e in header_ents) if d is not None]
+    for i, m in enumerate(msgs):
+        btn_plain, btn_ents = render_button_message(
+            m["text"], m.get("entities") or []
+        )
+        tag = _media_tag(m.get("media"))
+        if tag:
+            btn_plain = (btn_plain + "\n" + tag) if btn_plain else tag
+        if len(msgs) > 1:
+            plain += f"\n\n💬 Message {i + 1}:\n"
+        else:
+            plain += "\n"
+        shift = _utf16_len(plain)
+        plain += btn_plain
+        for d in (entity_to_dict(e) for e in btn_ents):
+            if d is None:
+                continue
+            nd = dict(d)
+            nd["offset"] = int(nd["offset"]) + shift
+            all_dicts.append(nd)
+    all_dicts.sort(key=lambda d: (d["offset"], d["length"]))
+    entities = [e for e in (entity_from_dict(d) for d in all_dicts) if e is not None]
+    entities = _apply_stored_button_entities(plain, entities, [btn])
+    btns = [
+        [
+            ibtn(
+                "📅 Schedule",
+                data=f"adm_cb_sched_{btn_id}".encode(),
+                icon=PREMIUM_EMOJI["stopwatch"],
+            ),
+            ibtn(
+                "🗑 Delete",
+                data=f"adm_cb_del_{btn_id}".encode(),
+                style="danger",
+                icon=PREMIUM_EMOJI["trash"],
+            ),
+        ],
+        [
+            ibtn(
+                "⬅ Back to Buttons",
+                data=b"adm_open_cb",
+                icon=PREMIUM_EMOJI["left"],
+            ),
+        ],
+        HOME_BACK_ROW,
+    ]
     return plain, entities, btns
 
 
@@ -2763,7 +3202,10 @@ def get_growth_metrics():
     yesterday_str = (datetime.now() - timedelta(days=1)).strftime("%Y-%m-%d")
     joined_today = sum(1 for d in user_join_dates.values() if d == today_str)
     joined_yesterday = sum(1 for d in user_join_dates.values() if d == yesterday_str)
-    vip_count = sum(1 for m in user_meta.values() if m.get("vip"))
+    # "DIAMOND VIPs" counts the top tier only, not every VIP.
+    vip_count = sum(
+        1 for m in user_meta.values() if normalise_user_tier(m) == "diamond"
+    )
     return joined_today, joined_yesterday, vip_count
 
 
@@ -3468,10 +3910,11 @@ async def send_welcome_sequence(user, ref_id: int = 0):
     if is_new_user and ref_id and ref_id != uid and ref_id in tracked_users:
         valid_ref = ref_id
         ref_meta = user_meta.setdefault(
-            ref_id, {"referred_by": 0, "referrals": 0, "last_seen": "Unknown", "vip": 0}
+            ref_id, {"referred_by": 0, "referrals": 0, "last_seen": "Unknown", "vip": 0, "tier": "none"}
         )
         ref_meta["referrals"] = ref_meta.get("referrals", 0) + 1
         if ref_meta["referrals"] >= 5:
+            ref_meta["tier"] = "diamond"
             ref_meta["vip"] = 1
         save_user(ref_id, tracked_users[ref_id], blocked=(ref_id in blocked_users))
         try:
@@ -3480,7 +3923,7 @@ async def send_welcome_sequence(user, ref_id: int = 0):
                 f"{ui_header('NEW REFERRAL REWARD', 'VIP INVITE ENGINE')}\n\n"
                 f"🎉 **A new member joined via your personal invite link!**\n"
                 f"🏆 **Total Invites:** `{ref_meta['referrals']}`\n"
-                f"💎 **VIP Status:** `{'👑 DIAMOND VIP UNLOCKED' if ref_meta['vip'] else str(ref_meta['referrals']) + '/5 Invites'}`",
+                f"💎 **VIP Status:** `{user_tier_label(ref_meta) + ' UNLOCKED' if normalise_user_tier(ref_meta) != 'none' else str(ref_meta['referrals']) + '/5 Invites'}`",
             )
         except Exception:
             pass
@@ -3491,6 +3934,7 @@ async def send_welcome_sequence(user, ref_id: int = 0):
             "referrals": 0,
             "last_seen": datetime.now().strftime("%Y-%m-%d %H:%M"),
             "vip": 0,
+            "tier": "none",
         }
 
     save_user(uid, access_hash, blocked=False)
@@ -3630,10 +4074,11 @@ async def start(event):
 
 def build_vip_lounge_card(uid: int) -> tuple[str, list]:
     meta = user_meta.get(
-        uid, {"referred_by": 0, "referrals": 0, "last_seen": "Today", "vip": 0}
+        uid, {"referred_by": 0, "referrals": 0, "last_seen": "Today", "vip": 0, "tier": "none"}
     )
     refs = meta.get("referrals", 0)
-    is_vip = bool(meta.get("vip")) or refs >= 5
+    tier = normalise_user_tier(meta)
+    is_vip = tier != "none"
     bot_uname = bot_username_cache or "bot"
     ref_link = f"https://t.me/{bot_uname}?start=ref_{uid}"
     pct = min(100, int((refs / 5) * 100))
@@ -3647,7 +4092,7 @@ def build_vip_lounge_card(uid: int) -> tuple[str, list]:
         f"{ui_header('ROYAL VIP LOUNGE', 'PERSONAL MEMBERSHIP CARD')}\n\n"
         f"┏━━━ **🪪 MEMBER CREDENTIALS** ━━━┓\n"
         f"┃ 🆔 **Account ID:** `{uid}`\n"
-        f"┃ 🎖 **Tier Status:** `{'👑 DIAMOND VIP' if is_vip else '🔹 STANDARD MEMBER'}`\n"
+        f"┃ 🎖 **Tier Status:** `{user_tier_label(meta) if is_vip else '🔹 STANDARD MEMBER'}`\n"
         f"┃ 📅 **Joined On:** `{user_join_dates.get(uid, 'Today')}`\n"
         f"┃ 👥 **Direct Invites:** `{refs} / 5 Friends`\n"
         f"┃ 📊 **VIP Unlock:** `{make_bar(pct, style='gold')} {pct}%`\n"
@@ -3793,22 +4238,43 @@ async def custom_button_tap(event):
     btn = custom_buttons.get(btn_id)
     if not btn:
         return await event.answer("❌ Ye button ab nahi hai.", alert=True)
+    # Outside its active window, the button answers why instead of
+    # showing its messages — and the tap does NOT count as a click.
+    status, when = button_window_status(btn)
+    if status == "expired":
+        return await event.answer(
+            f"⏰ Ye button expire ho gaya — {format_window_ist(when)} tak live tha.",
+            alert=True,
+        )
+    if status == "future":
+        return await event.answer(
+            f"⏰ Ye button abhi live nahi hua — {format_window_ist(when)} se live hoga.",
+            alert=True,
+        )
     await event.answer()
+    increment_button_clicks(btn_id)
     # Same rendering path as the creation preview, per message: the
     # button's stored entities (the admin's original premium emojis)
     # + the 261-map for plain Unicode emojis, originals winning on
     # overlap. Every message goes out in the order it was set; if one
     # fails mid-sequence, log it and keep going with the rest. A
-    # message with stored media goes out as that video/photo, with
-    # its text as the caption.
+    # message with stored media goes out as that media, with its text
+    # as the caption — except voice notes and stickers, which take no
+    # caption: the media goes first and the caption follows as its
+    # own text message, so neither is ever dropped.
     for idx, msg in enumerate(get_button_messages(btn)):
         try:
             plain, entities = render_button_message(
                 msg["text"], msg.get("entities") or []
             )
             media_file = media_to_input_file(msg.get("media"))
+            media_kind = (msg.get("media") or {}).get("kind")
             if media_file is not None:
-                if plain:
+                if media_kind in _MEDIA_KINDS_WITHOUT_CAPTION:
+                    await event.respond(file=media_file, formatting_entities=[])
+                    if plain:
+                        await event.respond(plain, formatting_entities=entities)
+                elif plain:
                     await event.respond(plain, formatting_entities=entities, file=media_file)
                 else:
                     await event.respond(file=media_file, formatting_entities=[])
@@ -4103,6 +4569,76 @@ async def find_user_btn(event):
 
 
 # --- 1. INTERACTIVE BROADCAST MENU ---
+# ------------------ TARGETED BROADCAST ------------------
+# Advance (2026-11-07): the broadcast hub gains an audience picker
+# before the payload is asked for. "all" stays the default; "vip"
+# means any tier, "nonvip" means Standard members only.
+BROADCAST_AUDIENCES = {
+    "all": ("👥 All Users", "All users"),
+    "vip": ("👑 VIPs Only", "VIPs only (any tier)"),
+    "nonvip": ("🔹 Non-VIP", "Non-VIP (Standard)"),
+    "silver": ("🥈 Silver", "Silver tier"),
+    "gold": ("🥇 Gold", "Gold tier"),
+    "diamond": ("👑 Diamond", "Diamond tier"),
+}
+
+
+def broadcast_targets(audience: str = "all") -> list[int]:
+    """Reachable users for an audience. Blocked users are never
+    targets. An unknown audience falls back to all."""
+    if audience == "vip":
+        return [
+            uid
+            for uid in tracked_users
+            if uid not in blocked_users
+            and normalise_user_tier(user_meta.get(uid, {})) != "none"
+        ]
+    if audience == "nonvip":
+        return [
+            uid
+            for uid in tracked_users
+            if uid not in blocked_users
+            and normalise_user_tier(user_meta.get(uid, {})) == "none"
+        ]
+    if audience in ("silver", "gold", "diamond"):
+        return [
+            uid
+            for uid in tracked_users
+            if uid not in blocked_users
+            and normalise_user_tier(user_meta.get(uid, {})) == audience
+        ]
+    return [uid for uid in tracked_users if uid not in blocked_users]
+
+
+def build_broadcast_audience_payload() -> tuple[str, list]:
+    """Audience picker shown after a broadcast mode is tapped —
+    before the payload is asked for. The mode lives in
+    admin_chat_state["mode"]; tapping an audience carries it on."""
+    btns = []
+    for key, (label, _) in BROADCAST_AUDIENCES.items():
+        count = len(broadcast_targets(key))
+        btns.append(
+            [
+                ibtn(
+                    f"{label} ({count})",
+                    data=f"adm_bc_aud_{key}".encode(),
+                    style="success" if key == "all" else None,
+                    icon=PREMIUM_EMOJI["megaphone"],
+                )
+            ]
+        )
+    btns.append(
+        [ibtn("⬅ Back", data=b"adm_bc_hub", icon=PREMIUM_EMOJI["left"])]
+    )
+    btns.append(HOME_BACK_ROW)
+    text = (
+        f"{admin_header('👥 BROADCAST AUDIENCE', 'WHO GETS THIS?')}\n\n"
+        "👉 **Kisko bhejna hai?** Audience chuno — phir message bhejdo.\n\n"
+        "💡 *Default: All users. VIP = koi bhi tier; Non-VIP = Standard.*"
+    )
+    return text, btns
+
+
 def build_broadcast_hub_payload() -> tuple[str, list]:
     active_targets = len(tracked_users) - len(blocked_users)
     btns = [
@@ -4118,6 +4654,8 @@ def build_broadcast_hub_payload() -> tuple[str, list]:
             [
                 f"Total Database — `{len(tracked_users)}` peers",
                 f"Reachable Targets — `{active_targets}` peers",
+                f"VIPs — `{len(broadcast_targets('vip'))}` · Non-VIP — `{len(broadcast_targets('nonvip'))}`",
+                f"Silver — `{len(broadcast_targets('silver'))}` · Gold — `{len(broadcast_targets('gold'))}` · Diamond — `{len(broadcast_targets('diamond'))}`",
                 "Radar Refresh Rate — `Every 3 Users`",
             ],
         )
@@ -4344,15 +4882,50 @@ async def restore_menu_btn(event):
 # =====================================================================
 # 🎯 INLINE CALLBACK HANDLERS FOR ADMIN SUB-MENUS
 # =====================================================================
+def build_set_tier_payload(target_uid: int) -> tuple[str, list]:
+    """Tier picker for a user's dossier: none / silver / gold /
+    diamond, with the current tier marked."""
+    current = normalise_user_tier(user_meta.get(target_uid, {}))
+    btns = []
+    for tier in VIP_TIERS:
+        mark = "✅ " if tier == current else ""
+        btns.append(
+            [
+                ibtn(
+                    f"{mark}{VIP_TIER_LABELS[tier]}",
+                    data=f"adm_settier_{target_uid}_{tier}".encode(),
+                    style="primary" if tier == current else None,
+                    icon=PREMIUM_EMOJI["diamond"],
+                )
+            ]
+        )
+    btns.append(
+        [
+            ibtn(
+                "⬅ Back to Dossier",
+                data=f"adm_dossier_{target_uid}".encode(),
+                icon=PREMIUM_EMOJI["left"],
+            )
+        ]
+    )
+    btns.append(HOME_BACK_ROW)
+    text = (
+        f"{admin_header('🎖 SET VIP TIER', f'UID: {target_uid}')}\n\n"
+        f"**Abhi ka Tier** — `{VIP_TIER_LABELS[current]}`\n\n"
+        "👉 **Kaunsa tier set karna hai?**"
+    )
+    return text, btns
+
+
 async def render_user_dossier(event, target_uid: int, is_edit: bool = True):
     in_db = target_uid in tracked_users
     is_blk = target_uid in blocked_users
     is_ban = target_uid in banned_users
     j_date = user_join_dates.get(target_uid, "Unknown")
     meta = user_meta.get(
-        target_uid, {"referred_by": 0, "referrals": 0, "last_seen": "Unknown", "vip": 0}
+        target_uid, {"referred_by": 0, "referrals": 0, "last_seen": "Unknown", "vip": 0, "tier": "none"}
     )
-    is_vip = bool(meta.get("vip"))
+    tier = normalise_user_tier(meta)
 
     u_name = "Unknown"
     u_handle = "None"
@@ -4384,8 +4957,8 @@ async def render_user_dossier(event, target_uid: int, is_edit: bool = True):
         ],
         [
             ibtn(
-                "Revoke VIP" if is_vip else "Grant VIP",
-                data=f"adm_togglevip_{target_uid}".encode(), style="primary", icon=PREMIUM_EMOJI["diamond"],
+                "🎖 Set Tier",
+                data=f"adm_settier_{target_uid}".encode(), style="primary", icon=PREMIUM_EMOJI["diamond"],
             ),
             ibtn(
                 "Unban User" if is_ban else "Ban User",
@@ -4407,7 +4980,7 @@ async def render_user_dossier(event, target_uid: int, is_edit: bool = True):
                 f"Handle — `{u_handle}`",
                 f"UID — `{target_uid}`",
                 f"Status — `{status_badge}`",
-                f"Tier — `{'👑 DIAMOND VIP' if is_vip else '🔹 Standard'}`",
+                f"Tier — `{user_tier_label(meta)}`",
                 f"Invites — `{meta.get('referrals', 0)}` (Ref by: `{meta.get('referred_by', 0)}`)",
                 f"Joined — `{j_date}`",
                 f"Last Seen — `{meta.get('last_seen', 'Unknown')}`",
@@ -4549,6 +5122,45 @@ async def admin_callback_router(event):
         await event.edit(text, formatting_entities=ents, buttons=btns)
         return
 
+    if data.startswith("adm_cb_detail_"):
+        try:
+            target_id = int(data.split("_")[-1])
+        except ValueError:
+            return await event.answer("❌ Bad button.", alert=True)
+        payload = build_custom_button_detail_payload(target_id)
+        if payload is None:
+            return await event.answer("❌ Ye button ab nahi hai.", alert=True)
+        await event.answer()
+        text, ents, btns = payload
+        await event.edit(text, formatting_entities=ents, buttons=btns)
+        return
+
+    if data.startswith("adm_cb_sched_"):
+        try:
+            target_id = int(data.split("_")[-1])
+        except ValueError:
+            return await event.answer("❌ Bad button.", alert=True)
+        if target_id not in custom_buttons:
+            return await event.answer("❌ Ye button ab nahi hai.", alert=True)
+        await event.answer()
+        admin_chat_state[admin_id] = {
+            "step": "cb_step_schedule",
+            "btn_id": target_id,
+        }
+        btn = custom_buttons[target_id]
+        current = button_window_line(btn) or "Always live (koi window nahi)"
+        await edit_premium(event,
+            f"{admin_header('📅 BUTTON SCHEDULE', f'#{target_id} · ' + btn['name'])}\n\n"
+            f"**Abhi:** {current}\n\n"
+            "👉 **Window bhejo — `FROM | UNTIL` (IST), jaise:**\n"
+            "`2026-11-08 18:00 | 2026-11-10 18:00`\n\n"
+            "• Sirf date bhi chalegi (`2026-11-08` = us din 00:00 se, `2026-11-10` = us din 23:59 tak).\n"
+            "• Ek side khaali rakh sakte ho (`2026-11-08 18:00 |` = us time se hamesha live).\n"
+            "• Window hatane ke liye `clear` bhejo.",
+            buttons=CANCEL_BTN,
+        )
+        return
+
     if data == "adm_cb_create":
         await event.answer()
         admin_chat_state[admin_id] = {"step": "cb_step_name"}
@@ -4568,7 +5180,7 @@ async def admin_callback_router(event):
         await event.answer()
         await edit_premium(event,
             f"{admin_header('💬 ADD MESSAGE', f'STEP 3/4: MESSAGE {n + 1}')}\n\n"
-            f"👉 **Message {n + 1} bhejo (text ya video) — ye tap karne par {n + 1} number par dikhega:**",
+            f"👉 **Message {n + 1} bhejo (text ya koi media) — ye tap karne par {n + 1} number par dikhega:**",
             buttons=CANCEL_BTN,
         )
         return
@@ -4676,11 +5288,7 @@ async def admin_callback_router(event):
         _first = get_button_messages(btn)[0]
         _del_preview = _first["text"][:120]
         if not _del_preview and _first.get("media") is not None:
-            _del_preview = (
-                "🎬 Video"
-                if _first["media"].get("kind") == "video"
-                else "🖼 Photo"
-            )
+            _del_preview = _media_tag(_first["media"])
         del_plain, del_ents = render_text_with_button_entities(
             f"{admin_header('🗑 DELETE BUTTON?', 'CONFIRM')}\n\n"
             f"**Button** — `{btn['name']}`\n"
@@ -4770,23 +5378,41 @@ async def admin_callback_router(event):
         await render_user_dossier(event, target_uid, is_edit=False)
         return
 
+    if data.startswith("adm_settier_"):
+        # adm_settier_<uid> -> tier picker; adm_settier_<uid>_<tier>
+        # -> set that tier and re-render the dossier.
+        parts = data.split("_")
+        try:
+            target_uid = int(parts[2])
+        except (ValueError, IndexError):
+            return await event.answer("❌ Bad callback data.", alert=True)
+        if len(parts) == 3:
+            await event.answer()
+            text, btns = build_set_tier_payload(target_uid)
+            await edit_premium(event, text, buttons=btns)
+            return
+        tier = parts[3] if len(parts) > 3 else ""
+        if tier not in VIP_TIERS:
+            return await event.answer("❌ Bad tier.", alert=True)
+        set_user_tier(target_uid, tier)
+        await event.answer(
+            f"🎖 Tier set: {VIP_TIER_LABELS[tier]}!", alert=True
+        )
+        await render_user_dossier(event, target_uid, is_edit=True)
+        return
+
     if data.startswith("adm_togglevip_"):
+        # Legacy toggle (old dossier keyboards in flight): diamond
+        # on / off. Kept working; the dossier now shows Set Tier.
         try:
             target_uid = int(data.split("_")[-1])
         except ValueError:
             return await event.answer("❌ Bad callback data.", alert=True)
-        meta = user_meta.setdefault(
-            target_uid,
-            {"referred_by": 0, "referrals": 0, "last_seen": "Unknown", "vip": 0},
-        )
-        meta["vip"] = 0 if meta.get("vip") else 1
-        save_user(
-            target_uid,
-            tracked_users.get(target_uid, 0),
-            blocked=(target_uid in blocked_users),
-        )
+        meta = user_meta.get(target_uid, {})
+        new_tier = "none" if normalise_user_tier(meta) == "diamond" else "diamond"
+        set_user_tier(target_uid, new_tier)
         await event.answer(
-            f"💎 VIP {'Granted' if meta['vip'] else 'Revoked'}!", alert=True
+            f"💎 VIP {'Granted' if new_tier == 'diamond' else 'Revoked'}!", alert=True
         )
         await render_user_dossier(event, target_uid, is_edit=True)
         return
@@ -4908,30 +5534,66 @@ async def admin_callback_router(event):
             await event.answer("🗑 Message deleted!")
         return
 
-    if data in ("adm_bc_normal", "adm_bc_pin"):
-        should_pin = data == "adm_bc_pin"
-        mode_str = "📌 Broadcast + Auto-Pin" if should_pin else "📨 Standard Broadcast"
+    if data == "adm_bc_hub":
         await event.answer()
-        await edit_premium(event, 
+        text, btns = build_broadcast_hub_payload()
+        await edit_premium(event, text, buttons=btns)
+        return
+
+    if data in ("adm_bc_normal", "adm_bc_pin", "adm_bc_sched"):
+        # Mode tap -> audience picker first; the payload comes
+        # after the audience is chosen (step "broadcast_audience").
+        mode = {
+            "adm_bc_normal": "normal",
+            "adm_bc_pin": "pin",
+            "adm_bc_sched": "sched",
+        }[data]
+        await event.answer()
+        admin_chat_state[admin_id] = {"step": "broadcast_audience", "mode": mode}
+        text, btns = build_broadcast_audience_payload()
+        await edit_premium(event, text, buttons=btns)
+        return
+
+    if data.startswith("adm_bc_aud_"):
+        # Audience picked: carry the mode + audience on. Scheduled
+        # broadcasts go to the timer step next; the others go
+        # straight to the payload prompt.
+        audience = data.split("_")[-1]
+        if audience not in BROADCAST_AUDIENCES:
+            audience = "all"
+        state = admin_chat_state.get(admin_id, {})
+        mode = state.get("mode", "normal")
+        if mode not in ("normal", "pin", "sched"):
+            mode = "normal"
+        count = len(broadcast_targets(audience))
+        aud_label = BROADCAST_AUDIENCES[audience][0]
+        await event.answer()
+        if mode == "sched":
+            admin_chat_state[admin_id] = {
+                "step": "broadcast_sched_time",
+                "audience": audience,
+            }
+            await edit_premium(event,
+                f"{admin_header('⏱ SCHEDULED BROADCAST', 'STEP 1/2: COUNTDOWN TIMER')}\n\n"
+                f"👥 **Audience:** `{aud_label} — {count} users`\n\n"
+                "👉 **Enter the delay in minutes before firing (e.g., `10`, `30`, `60`):**",
+                buttons=CANCEL_BTN,
+            )
+            return
+        should_pin = mode == "pin"
+        mode_str = "📌 Broadcast + Auto-Pin" if should_pin else "📨 Standard Broadcast"
+        await edit_premium(event,
             f"{admin_header('📣 ' + mode_str.upper(), 'READY FOR PAYLOAD')}\n\n"
-            f"👉 **Send or forward the Message, Photo, Video, or Post to transmit to `{len(tracked_users)}` users:**",
+            f"👥 **Audience:** `{aud_label} — {count} users`\n\n"
+            f"👉 **Send or forward the Message, Photo, Video, or Post to transmit to `{count}` users:**",
             buttons=CANCEL_BTN,
         )
         admin_chat_state[admin_id] = {
             "step": "broadcast_send",
             "pin": should_pin,
             "delay_min": 0,
+            "audience": audience,
         }
-        return
-
-    if data == "adm_bc_sched":
-        await event.answer()
-        await edit_premium(event, 
-            f"{admin_header('⏱ SCHEDULED BROADCAST', 'STEP 1/2: COUNTDOWN TIMER')}\n\n"
-            "👉 **Enter the delay in minutes before firing (e.g., `10`, `30`, `60`):**",
-            buttons=CANCEL_BTN,
-        )
-        admin_chat_state[admin_id] = {"step": "broadcast_sched_time"}
         return
 
     if data.startswith("adm_seq_set_"):
@@ -5230,10 +5892,22 @@ async def execute_broadcast(
     manual_text: str = None,
     reply_msg_obj=None,
     delay_minutes: int = 0,
+    audience: str = "all",
 ):
     global broadcast_cancel_flag
     if not tracked_users:
         return await reply_premium(event, "❌ No tracked users in database.")
+
+    # Audience filter (default "all"): only the matched, reachable
+    # users are ever sent to. An empty audience is reported, not
+    # launched with zero targets.
+    targets = broadcast_targets(audience)
+    aud_label = BROADCAST_AUDIENCES.get(audience, BROADCAST_AUDIENCES["all"])[0]
+    if not targets:
+        return await reply_premium(
+            event,
+            f"❌ Is audience ({aud_label}) me koi reachable user nahi hai.",
+        )
 
     broadcast_cancel_flag = False
     if delay_minutes > 0:
@@ -5243,7 +5917,8 @@ async def execute_broadcast(
                 "⏳ SCHEDULE",
                 [
                     f"Scheduled Launch — `In {delay_minutes} minutes`",
-                    f"Target Audience — `{len(tracked_users)}` peers",
+                    f"Audience — `{aud_label}`",
+                    f"Target Audience — `{len(targets)}` peers",
                 ],
             )
             + "\n\n💡 *Transmission will initiate automatically when countdown completes.*"
@@ -5254,7 +5929,7 @@ async def execute_broadcast(
         except Exception:
             pass
 
-    total_targets = len(tracked_users)
+    total_targets = len(targets)
     stop_btn = [[ibtn("Abort Transmission", data=b"adm_bc_stop", style="danger", icon=PREMIUM_EMOJI["stop"])]]
 
     launch_frames = [
@@ -5278,10 +5953,11 @@ async def execute_broadcast(
     bc_start_time = time.time()
     spin_idx = 0
 
-    for uid, old_hash in list(tracked_users.items()):
+    for uid in targets:
         if broadcast_cancel_flag:
             break
 
+        old_hash = tracked_users.get(uid, 0)
         processed += 1
         if uid in blocked_users:
             skip += 1
@@ -5362,6 +6038,8 @@ async def execute_broadcast(
         + admin_section(
             "📈 FINAL METRICS",
             [
+                f"Audience — `{aud_label}`",
+                f"Matched — `{total_targets}`",
                 f"Processed — `{processed} / {total_targets}`",
                 f"Delivered — `{success}`",
                 f"Failed/Blocked — `{fail}`",
@@ -5477,9 +6155,12 @@ async def handle_admin_chat_state(event):
     elif step == "broadcast_send":
         should_pin = state.get("pin", False)
         delay_min = state.get("delay_min", 0)
+        audience = state.get("audience", "all")
         admin_chat_state.pop(admin_id, None)
         asyncio.create_task(
-            execute_broadcast(event, should_pin, delay_minutes=delay_min)
+            execute_broadcast(
+                event, should_pin, delay_minutes=delay_min, audience=audience
+            )
         )
 
     # 4. Set Welcome Sequence Step
@@ -5673,7 +6354,7 @@ async def handle_admin_chat_state(event):
         state["step"] = "cb_step_text"
         locked_plain, locked_ents = render_premium_with_name(
             f"{admin_header('🔘 BUTTON NAME LOCKED', f'NAME: {raw_txt}')}\n\n"
-            "👉 **Step 2/4: Ab wo MESSAGE bhejo jo user ko button tap karne par dikhega — text ya video (video ke saath caption bhi chalega):**",
+            "👉 **Step 2/4: Ab wo MESSAGE bhejo jo user ko button tap karne par dikhega — text, photo, video, file, audio, voice note, sticker ya GIF (caption ke saath bhi chalega):**",
             raw_txt,
             state["name_entities"],
         )
@@ -5681,9 +6362,9 @@ async def handle_admin_chat_state(event):
 
     # CB-2. Custom Button: Message text (shown when tapped)
     elif step == "cb_step_text":
-        # A video-only message has NO raw_text — it is still a valid
+        # A media-only message has NO raw_text — it is still a valid
         # button message (2026-11-07 video bug: the old code rejected
-        # it here and the flow stalled). Text, video, or video + caption.
+        # it here and the flow stalled). Text, any media, or media + caption.
         media = extract_media_reference(event)
         if len(raw_txt) > 4000:
             return await reply_premium(event,
@@ -5692,7 +6373,7 @@ async def handle_admin_chat_state(event):
             )
         if not raw_txt and media is None:
             return await reply_premium(event,
-                "❌ Message khaali nahi ho sakta — text bhejo ya video. Dobara bhejo:",
+                "❌ Message khaali nahi ho sakta — text bhejo ya koi media (photo/video/file/audio/voice/sticker/GIF). Dobara bhejo:",
                 buttons=CANCEL_BTN,
             )
         # Capture the admin's ORIGINAL premium emojis (entities) NOW —
@@ -5724,7 +6405,7 @@ async def handle_admin_chat_state(event):
             )
         if not raw_txt and media is None:
             return await reply_premium(event,
-                "❌ Message khaali nahi ho sakta — text bhejo ya video. Dobara bhejo:",
+                "❌ Message khaali nahi ho sakta — text bhejo ya koi media (photo/video/file/audio/voice/sticker/GIF). Dobara bhejo:",
                 buttons=CANCEL_BTN,
             )
         if raw_txt:
@@ -5760,6 +6441,30 @@ async def handle_admin_chat_state(event):
             state["name"], colour, _cb_state_messages(state)
         )
         await event.reply(preview_text, formatting_entities=preview_ents, buttons=preview_btns)
+
+    # CB-4. Custom Button: Schedule window (live-from / live-until, IST).
+    elif step == "cb_step_schedule":
+        btn_id = state.get("btn_id")
+        if btn_id not in custom_buttons:
+            admin_chat_state.pop(admin_id, None)
+            return await reply_premium(event,
+                "❌ Ye button ab nahi hai.", buttons=[HOME_BACK_ROW]
+            )
+        if raw_txt.strip().lower() == "clear":
+            set_button_window(btn_id, None, None)
+            admin_chat_state.pop(admin_id, None)
+            payload = build_custom_button_detail_payload(btn_id)
+            text, ents, btns = payload
+            return await event.reply(text, formatting_entities=ents, buttons=btns)
+        try:
+            live_from, live_until = parse_button_window(raw_txt)
+        except ValueError as e:
+            return await reply_premium(event, str(e), buttons=CANCEL_BTN)
+        set_button_window(btn_id, live_from, live_until)
+        admin_chat_state.pop(admin_id, None)
+        payload = build_custom_button_detail_payload(btn_id)
+        text, ents, btns = payload
+        await event.reply(text, formatting_entities=ents, buttons=btns)
 
     # 14. Restore via JSON Upload
     elif step == "restore_upload_json":
@@ -6109,6 +6814,13 @@ def restore_from_dict(data: dict):
     banned_users = set(int(u) for u in data.get("banned", []))
     user_join_dates = {int(k): str(v) for k, v in data.get("join_dates", {}).items()}
     user_meta = {int(k): v for k, v in data.get("user_meta", {}).items()}
+    # Old backups pre-date tiers: give every restored meta an
+    # explicit tier (vip=1 -> diamond) so the in-memory shape is
+    # uniform; normalise_user_tier would also cover it.
+    for _m in user_meta.values():
+        if isinstance(_m, dict):
+            _m["tier"] = normalise_user_tier(_m)
+            _m["vip"] = 1 if _m["tier"] == "diamond" else 0
     saved_messages = {int(k): v for k, v in data.get("messages", {}).items()}
     welcome_enabled = data.get("welcome", True)
     animations_enabled = data.get("animations_enabled", True)
@@ -6156,12 +6868,16 @@ def restore_from_dict(data: dict):
         )
         # Old DBs pre-date the icon/entities/name_entities columns;
         # make sure they exist before the restore INSERTs use them.
+        # Same for clicks + live window (2026-11-07 buttons advance).
         cur0 = conn.execute("PRAGMA table_info(custom_buttons)")
         _btn_cols = {row[1] for row in cur0.fetchall()}
         for _col, _def in [
             ("icon", "INTEGER"),
             ("entities_json", "TEXT NOT NULL DEFAULT '[]'"),
             ("name_entities_json", "TEXT NOT NULL DEFAULT '[]'"),
+            ("clicks", "INTEGER NOT NULL DEFAULT 0"),
+            ("live_from", "TEXT"),
+            ("live_until", "TEXT"),
         ]:
             if _col not in _btn_cols:
                 try:
@@ -6187,16 +6903,29 @@ def restore_from_dict(data: dict):
         conn.execute("DELETE FROM auto_replies")
         conn.execute("DELETE FROM admins")
         conn.execute("DELETE FROM banned")
+        # Users gained a tier column (2026-11-07 VIP tiers); old DBs
+        # get it before the INSERTs below use it.
+        _u_cols = {
+            row[1] for row in conn.execute("PRAGMA table_info(users)")
+        }
+        if "tier" not in _u_cols:
+            try:
+                conn.execute(
+                    "ALTER TABLE users ADD COLUMN tier TEXT DEFAULT 'none'"
+                )
+            except Exception:
+                pass
 
         for uid, hsh in tracked_users.items():
             jdate = user_join_dates.get(uid, datetime.now().strftime("%Y-%m-%d"))
             meta = user_meta.get(
                 uid, {"referred_by": 0, "referrals": 0, "last_seen": jdate, "vip": 0}
             )
+            _rtier = normalise_user_tier(meta)
             conn.execute(
                 """INSERT OR REPLACE INTO users 
-                   (user_id, access_hash, blocked, joined_date, referred_by, referrals, last_seen, vip) 
-                   VALUES (?,?,?,?,?,?,?,?)""",
+                   (user_id, access_hash, blocked, joined_date, referred_by, referrals, last_seen, vip, tier)
+                   VALUES (?,?,?,?,?,?,?,?,?)""",
                 (
                     uid,
                     hsh,
@@ -6205,7 +6934,8 @@ def restore_from_dict(data: dict):
                     meta.get("referred_by", 0),
                     meta.get("referrals", 0),
                     meta.get("last_seen", jdate),
-                    meta.get("vip", 0),
+                    1 if _rtier == "diamond" else 0,
+                    _rtier,
                 ),
             )
         for uid in banned_users:
@@ -6258,7 +6988,7 @@ def restore_from_dict(data: dict):
                     # Multi-messages: the backup's "messages" list if
                     # present, else the button's single text (old
                     # backups pre-date multi-messages). A message
-                    # counts with text OR media — a video-only message
+                    # counts with text OR media — a media-only message
                     # has no text (2026-11-07 video fix); backups
                     # pre-dating media just have no "media" key.
                     raw_msgs = b.get("messages")
@@ -6288,9 +7018,23 @@ def restore_from_dict(data: dict):
                                 "media": None,
                             }
                         ]
+                    # Clicks + live window (2026-11-07 buttons
+                    # advance): the backed-up count is kept, never
+                    # silently reset; old backups without the keys
+                    # restore as 0 clicks and no window.
+                    try:
+                        restored_clicks = int(b.get("clicks") or 0)
+                    except (TypeError, ValueError):
+                        restored_clicks = 0
+                    restored_from = b.get("live_from")
+                    if not isinstance(restored_from, str) or not restored_from:
+                        restored_from = None
+                    restored_until = b.get("live_until")
+                    if not isinstance(restored_until, str) or not restored_until:
+                        restored_until = None
                     cur = conn.execute(
-                        "INSERT INTO custom_buttons (name, text, style, created_by, created_at, icon, entities_json, name_entities_json) "
-                        "VALUES (?,?,?,?,?,?,?,?)",
+                        "INSERT INTO custom_buttons (name, text, style, created_by, created_at, icon, entities_json, name_entities_json, clicks, live_from, live_until) "
+                        "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
                         (
                             b["name"],
                             b["text"],
@@ -6300,6 +7044,9 @@ def restore_from_dict(data: dict):
                             restored_icon,
                             json.dumps(restored_entities),
                             json.dumps(restored_name_entities),
+                            restored_clicks,
+                            restored_from,
+                            restored_until,
                         ),
                     )
                     for pos, m in enumerate(norm_msgs):
@@ -6326,6 +7073,9 @@ def restore_from_dict(data: dict):
                         "entities": restored_entities,
                         "messages": norm_msgs,
                         "name_entities": restored_name_entities,
+                        "clicks": restored_clicks,
+                        "live_from": restored_from,
+                        "live_until": restored_until,
                     }
                 except Exception:
                     continue
@@ -6464,12 +7214,12 @@ async def seamless_chat_handler(event):
 
             user = await event.get_sender()
             name = user.first_name or "User"
-            is_vip = user_meta.get(event.sender_id, {}).get("vip", 0)
+            tier = normalise_user_tier(user_meta.get(event.sender_id, {}))
 
             caption = build_intercept_caption(
                 name,
                 event.sender_id,
-                bool(is_vip),
+                tier,
                 bot_auto_replied,
                 event.raw_text or "",
                 ticket,

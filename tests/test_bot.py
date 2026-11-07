@@ -1052,6 +1052,9 @@ class TestCustomButtons(unittest.TestCase):
                         {"text": "Hello there", "entities": [], "media": None}
                     ],
                     "name_entities": [],
+                    "clicks": 0,
+                    "live_from": None,
+                    "live_until": None,
                 }
             ],
         )
@@ -2782,7 +2785,7 @@ class TestSupportTickets(unittest.TestCase):
     def test_intercept_caption_carries_ticket_number(self):
         ticket, _ = bot.create_ticket(999)
         caption = bot.build_intercept_caption(
-            "Mishbah", 999, False, False, "help chahiye", ticket
+            "Mishbah", 999, "none", False, "help chahiye", ticket
         )
         self.assertIn(f"Ticket #{ticket['id']}", caption)
         self.assertIn("OPEN", caption)
@@ -3151,7 +3154,7 @@ class TestAdminDesignSystem(unittest.TestCase):
     def test_intercept_caption_slim_and_routable(self):
         ticket, _ = bot.create_ticket(999)
         caption = bot.build_intercept_caption(
-            "Mishbah", 999, True, False, "help chahiye", ticket
+            "Mishbah", 999, "diamond", False, "help chahiye", ticket
         )
         self.assertIn(f"Ticket #{ticket['id']}", caption)
         self.assertIn("🆔 `999`", caption)
@@ -3581,3 +3584,1060 @@ class TestCustomButtonVideo(unittest.IsolatedAsyncioTestCase):
             os.remove(old_db)
         except OSError:
             pass
+
+# ---------------------------------------------------------------------------
+# Full media in custom buttons + buttons advance + VIP tiers + targeted
+# broadcast (2026-11-07, user: "Media full — audio, sticker, GIF bhi"
+# and "Sab advance kar, ek hi chiz nahe"). Reproduce-first: these tests
+# were written BEFORE the implementation, against the 5ccfc75 code.
+# ---------------------------------------------------------------------------
+
+_MEDIA_IDS = {
+    "video": (123456789, 987654321, b"ref-bytes-123", "video/mp4"),
+    "photo": (555666777, 111222333, b"photo-ref", "image/jpeg"),
+    "document": (777888999, 123123123, b"doc-ref", "application/pdf"),
+    "audio": (888999000, 234234234, b"audio-ref", "audio/mpeg"),
+    "voice": (999000111, 345345345, b"voice-ref", "audio/ogg"),
+    "sticker": (111000222, 456456456, b"sticker-ref", "image/webp"),
+    "gif": (222000333, 567567567, b"gif-ref", "video/mp4"),
+}
+
+
+def _media_dict(kind):
+    import base64
+
+    did, ahash, ref, mime = _MEDIA_IDS[kind]
+    return {
+        "kind": kind,
+        "id": did,
+        "access_hash": ahash,
+        "file_reference": base64.b64encode(ref).decode(),
+        "mime_type": mime,
+    }
+
+
+def _fake_media_event(kind, caption=""):
+    """A minimal stand-in for a Telethon NewMessage event carrying a
+    document-kind media: document / audio / voice / sticker / gif."""
+    from types import SimpleNamespace
+
+    did, ahash, ref, mime = _MEDIA_IDS[kind]
+    doc = SimpleNamespace(
+        id=did, access_hash=ahash, file_reference=ref, mime_type=mime
+    )
+    ev = _FakeEvent()
+    ev.sender_id = 111
+    ev.raw_text = caption
+    ev.message = SimpleNamespace(message=caption, entities=[])
+    ev.media = SimpleNamespace(document=doc)
+    ev.video = None
+    ev.photo = None
+    ev.document = doc
+    ev.audio = doc if kind == "audio" else None
+    ev.voice = doc if kind == "voice" else None
+    ev.sticker = doc if kind == "sticker" else None
+    ev.gif = doc if kind == "gif" else None
+    return ev
+
+
+def _fake_text_event(text, sender_id=111):
+    """A _FakeEvent carrying plain text (admin input step)."""
+    from types import SimpleNamespace
+
+    ev = _FakeEvent()
+    ev.sender_id = sender_id
+    ev.raw_text = text
+    ev.message = SimpleNamespace(message=text, entities=[])
+    ev.media = None
+    ev.video = None
+    ev.photo = None
+    ev.audio = None
+    ev.voice = None
+    ev.sticker = None
+    ev.gif = None
+    ev.document = None
+    return ev
+
+
+class _FakeCallbackEvent(_FakeEvent):
+    def __init__(self, data: bytes, sender_id=111):
+        super().__init__()
+        self.data = data
+        self.sender_id = sender_id
+
+    async def answer(self, text=None, **kwargs):
+        self.calls.append(("answer", text, kwargs))
+
+    async def delete(self):
+        self.calls.append(("delete",))
+
+
+class _FakeMsg:
+    def __init__(self):
+        self.calls = []
+        self.id = 4242
+
+    async def edit(self, text, **kwargs):
+        self.calls.append(("edit", text, kwargs))
+
+    async def delete(self):
+        self.calls.append(("delete",))
+
+
+class _FakeBroadcastEvent(_FakeEvent):
+    def __init__(self):
+        super().__init__()
+        self.sender_id = 111
+        self.raw_text = "Hello sabko!"
+        self.text = "Hello sabko!"
+        self.fwd_from = None
+        self.media = None
+        self.msg = _FakeMsg()
+
+    async def reply(self, text, **kwargs):
+        self.calls.append(("reply", text, kwargs))
+        return self.msg
+
+    async def respond(self, text=None, **kwargs):
+        self.calls.append(("respond", text, kwargs))
+        return self.msg
+
+
+class _FakeBcClient:
+    def __init__(self):
+        self.sent = []
+
+    async def get_input_entity(self, uid):
+        return uid
+
+    async def send_message(self, entity, text, **kwargs):
+        self.sent.append((entity, text, kwargs))
+        return SimpleNamespace(id=777)
+
+
+class _TempDbTestCase(unittest.IsolatedAsyncioTestCase):
+    """Temp-DB base: mirrors TestCustomButtonVideo's setUp, plus the
+    tracked-user globals the tier/broadcast tests need."""
+
+    def setUp(self):
+        self._old_db_path = bot.DB_PATH
+        self._tmp_db = os.path.join(
+            tempfile.mkdtemp(prefix="sigma_bro_adv_"), "bot_data.db"
+        )
+        bot.DB_PATH = type(bot.DB_PATH)(self._tmp_db)
+        bot.init_db()
+        bot.custom_buttons.clear()
+        bot.admin_chat_state.clear()
+        self._old_tracked = dict(bot.tracked_users)
+        self._old_meta = {k: dict(v) for k, v in bot.user_meta.items()}
+        self._old_joins = dict(bot.user_join_dates)
+        self._old_blocked = set(bot.blocked_users)
+        self._old_banned = set(bot.banned_users)
+        bot.tracked_users.clear()
+        bot.user_meta.clear()
+        bot.user_join_dates.clear()
+        bot.blocked_users.clear()
+        bot.banned_users.clear()
+
+    def tearDown(self):
+        bot.custom_buttons.clear()
+        bot.admin_chat_state.clear()
+        bot.tracked_users.clear()
+        bot.tracked_users.update(self._old_tracked)
+        bot.user_meta.clear()
+        bot.user_meta.update(self._old_meta)
+        bot.user_join_dates.clear()
+        bot.user_join_dates.update(self._old_joins)
+        bot.blocked_users.clear()
+        bot.blocked_users.update(self._old_blocked)
+        bot.banned_users.clear()
+        bot.banned_users.update(self._old_banned)
+        bot.DB_PATH = self._old_db_path
+        try:
+            os.remove(self._tmp_db)
+        except OSError:
+            pass
+
+    async def _drive_admin_handler(self, ev):
+        from telethon import events as _tg_events
+
+        try:
+            await bot.handle_admin_chat_state(ev)
+        except _tg_events.StopPropagation:
+            pass
+
+    async def _drive_router(self, data: bytes, sender_id=111):
+        ev = _FakeCallbackEvent(data, sender_id=sender_id)
+        try:
+            await bot.admin_callback_router(ev)
+        except Exception:
+            # Router bugs surface as assertion failures below, not here.
+            raise
+        return ev
+
+    async def _tap(self, btn_id, sender_id=999):
+        import re
+
+        event = _FakeEvent()
+        event.sender_id = sender_id
+        event.pattern_match = re.match(
+            rb"^usr_btn_(\d+)$", f"usr_btn_{btn_id}".encode()
+        )
+        event.calls = []
+
+        async def _answer(text=None, **kwargs):
+            event.calls.append(("answer", text, kwargs))
+
+        event.answer = _answer
+        await bot.custom_button_tap(event)
+        return event
+
+class TestCustomButtonFullMedia(_TempDbTestCase):
+    """2026-11-07 live bug (follow-up to the video fix): a generic FILE
+    uploaded as a button message never arrived — only its caption text
+    did. extract_media_reference only knew video/photo, and its .media
+    fallback only accepted video-mime documents. Same for audio,
+    voice, sticker and GIF: extend capture + replay to every kind."""
+
+    def test_extract_media_reference_per_kind(self):
+        for kind in ("document", "audio", "voice", "sticker", "gif"):
+            with self.subTest(kind=kind):
+                ref = bot.extract_media_reference(_fake_media_event(kind))
+                self.assertEqual(ref["kind"], kind)
+                did, ahash, _ref, mime = _MEDIA_IDS[kind]
+                self.assertEqual(ref["id"], did)
+                self.assertEqual(ref["access_hash"], ahash)
+                self.assertEqual(ref["mime_type"], mime)
+
+    def test_extract_media_reference_document_from_plain_document(self):
+        # A file with NO event attribute set (only .media) still
+        # captures as kind "document".
+        from types import SimpleNamespace
+
+        doc = SimpleNamespace(
+            id=777888999,
+            access_hash=123123123,
+            file_reference=b"doc-ref",
+            mime_type="application/pdf",
+        )
+        ev = _FakeEvent()
+        ev.sender_id = 111
+        ev.raw_text = ""
+        ev.message = SimpleNamespace(message="", entities=[])
+        ev.media = SimpleNamespace(document=doc)
+        ev.video = None
+        ev.photo = None
+        ev.document = None
+        ev.audio = None
+        ev.voice = None
+        ev.sticker = None
+        ev.gif = None
+        ref = bot.extract_media_reference(ev)
+        self.assertEqual(ref["kind"], "document")
+
+    def test_extract_media_reference_video_mime_document_stays_video(self):
+        # A video sent as a plain document (video mime, no video
+        # attribute) stays kind "video" — never reclassified.
+        from types import SimpleNamespace
+
+        doc = SimpleNamespace(
+            id=123456789,
+            access_hash=987654321,
+            file_reference=b"ref-bytes-123",
+            mime_type="video/mp4",
+        )
+        ev = _FakeEvent()
+        ev.sender_id = 111
+        ev.raw_text = ""
+        ev.message = SimpleNamespace(message="", entities=[])
+        ev.media = SimpleNamespace(document=doc)
+        ev.video = None
+        ev.photo = None
+        ev.document = doc
+        ev.audio = None
+        ev.voice = None
+        ev.sticker = None
+        ev.gif = None
+        ref = bot.extract_media_reference(ev)
+        self.assertEqual(ref["kind"], "video")
+
+    def test_extract_voice_from_attributes_only(self):
+        # A voice note visible ONLY via .media + real Telethon
+        # attributes (no event.voice set) classifies as voice.
+        from types import SimpleNamespace
+
+        from telethon.tl.types import DocumentAttributeAudio
+
+        doc = SimpleNamespace(
+            id=999000111,
+            access_hash=345345345,
+            file_reference=b"voice-ref",
+            mime_type="audio/ogg",
+            attributes=[DocumentAttributeAudio(duration=5, voice=True)],
+        )
+        ev = _FakeEvent()
+        ev.sender_id = 111
+        ev.raw_text = ""
+        ev.message = SimpleNamespace(message="", entities=[])
+        ev.media = SimpleNamespace(document=doc)
+        ev.video = None
+        ev.photo = None
+        ev.document = None
+        ev.audio = None
+        ev.voice = None
+        ev.sticker = None
+        ev.gif = None
+        ref = bot.extract_media_reference(ev)
+        self.assertEqual(ref["kind"], "voice")
+
+    def test_media_to_input_file_per_kind(self):
+        from telethon.tl.types import InputDocument
+
+        for kind in ("document", "audio", "voice", "sticker", "gif"):
+            with self.subTest(kind=kind):
+                f = bot.media_to_input_file(_media_dict(kind))
+                self.assertIsInstance(f, InputDocument)
+                self.assertEqual(f.id, _MEDIA_IDS[kind][0])
+
+    def test_media_tag_per_kind(self):
+        expected = {
+            "video": "🎬 Video",
+            "photo": "🖼 Photo",
+            "document": "📁 File",
+            "audio": "🎵 Audio",
+            "voice": "🎙 Voice",
+            "sticker": "✨ Sticker",
+            "gif": "🎞 GIF",
+        }
+        for kind, tag in expected.items():
+            with self.subTest(kind=kind):
+                self.assertEqual(bot._media_tag(_media_dict(kind)), tag)
+
+    async def test_creation_step_accepts_each_media_only(self):
+        for kind in ("document", "audio", "voice", "sticker", "gif"):
+            with self.subTest(kind=kind):
+                bot.admin_chat_state[111] = {"step": "cb_step_text", "name": "M"}
+                ev = _fake_media_event(kind)
+                await self._drive_admin_handler(ev)
+                state = bot.admin_chat_state.get(111)
+                self.assertEqual(state.get("step"), "cb_step_more")
+                self.assertEqual(
+                    state["messages"][0].get("media", {}).get("kind"), kind
+                )
+                self.assertFalse(
+                    any("khaali" in str(c[1]) for c in ev.calls if c[0] == "reply")
+                )
+                bot.admin_chat_state.pop(111, None)
+
+    async def test_creation_step_accepts_document_with_caption(self):
+        bot.admin_chat_state[111] = {"step": "cb_step_text", "name": "F"}
+        ev = _fake_media_event("document", "Ye lo file!")
+        await self._drive_admin_handler(ev)
+        state = bot.admin_chat_state.get(111)
+        self.assertEqual(state.get("step"), "cb_step_more")
+        self.assertEqual(state["messages"][0]["text"], "Ye lo file!")
+        self.assertEqual(state["messages"][0]["media"]["kind"], "document")
+
+    async def test_creation_step_text_more_accepts_gif(self):
+        bot.admin_chat_state[111] = {
+            "step": "cb_step_text_more",
+            "name": "G",
+            "messages": [{"text": "Pehla", "entities": [], "media": None}],
+        }
+        ev = _fake_media_event("gif")
+        await self._drive_admin_handler(ev)
+        state = bot.admin_chat_state.get(111)
+        self.assertEqual(len(state["messages"]), 2)
+        self.assertEqual(state["messages"][1]["media"]["kind"], "gif")
+
+    async def test_tap_sends_document_with_caption(self):
+        btn_id = bot.create_custom_button(
+            "F", "Ye lo file!", "blue", 111,
+            messages=[{"text": "Ye lo file!", "entities": [], "media": _media_dict("document")}],
+        )
+        ev = await self._tap(btn_id)
+        responds = [c for c in ev.calls if c[0] == "respond"]
+        self.assertEqual(len(responds), 1)
+        self.assertEqual(responds[0][1], "Ye lo file!")
+        from telethon.tl.types import InputDocument
+
+        sent_file = responds[0][2].get("file")
+        self.assertIsInstance(sent_file, InputDocument)
+        self.assertEqual(sent_file.id, 777888999)
+
+    async def test_tap_sends_document_only(self):
+        btn_id = bot.create_custom_button(
+            "F", "", "blue", 111,
+            messages=[{"text": "", "entities": [], "media": _media_dict("document")}],
+        )
+        ev = await self._tap(btn_id)
+        responds = [c for c in ev.calls if c[0] == "respond"]
+        self.assertEqual(len(responds), 1)
+        self.assertIsNone(responds[0][1])
+        self.assertIn("file", responds[0][2])
+
+    async def test_tap_sends_audio_with_caption_in_one_send(self):
+        btn_id = bot.create_custom_button(
+            "A", "Sun lo!", "blue", 111,
+            messages=[{"text": "Sun lo!", "entities": [], "media": _media_dict("audio")}],
+        )
+        ev = await self._tap(btn_id)
+        responds = [c for c in ev.calls if c[0] == "respond"]
+        self.assertEqual(len(responds), 1)
+        self.assertEqual(responds[0][1], "Sun lo!")
+        self.assertIn("file", responds[0][2])
+
+    async def test_tap_sends_gif_with_caption_in_one_send(self):
+        btn_id = bot.create_custom_button(
+            "G", "Dekho!", "blue", 111,
+            messages=[{"text": "Dekho!", "entities": [], "media": _media_dict("gif")}],
+        )
+        ev = await self._tap(btn_id)
+        responds = [c for c in ev.calls if c[0] == "respond"]
+        self.assertEqual(len(responds), 1)
+        self.assertEqual(responds[0][1], "Dekho!")
+        self.assertIn("file", responds[0][2])
+
+    async def test_tap_sends_voice_then_caption_separately(self):
+        # Voice notes do NOT support captions: media first, caption as
+        # its own following text message — neither is dropped.
+        btn_id = bot.create_custom_button(
+            "V", "Sun lo!", "blue", 111,
+            messages=[{"text": "Sun lo!", "entities": [], "media": _media_dict("voice")}],
+        )
+        ev = await self._tap(btn_id)
+        responds = [c for c in ev.calls if c[0] == "respond"]
+        self.assertEqual(len(responds), 2)
+        self.assertIsNone(responds[0][1])
+        self.assertIn("file", responds[0][2])
+        self.assertEqual(responds[1][1], "Sun lo!")
+        self.assertNotIn("file", responds[1][2])
+
+    async def test_tap_sends_sticker_then_caption_separately(self):
+        btn_id = bot.create_custom_button(
+            "S", "Ye lo!", "blue", 111,
+            messages=[{"text": "Ye lo!", "entities": [], "media": _media_dict("sticker")}],
+        )
+        ev = await self._tap(btn_id)
+        responds = [c for c in ev.calls if c[0] == "respond"]
+        self.assertEqual(len(responds), 2)
+        self.assertIsNone(responds[0][1])
+        self.assertIn("file", responds[0][2])
+        self.assertEqual(responds[1][1], "Ye lo!")
+        self.assertNotIn("file", responds[1][2])
+
+    async def test_tap_voice_only_no_caption_is_one_send(self):
+        btn_id = bot.create_custom_button(
+            "V", "", "blue", 111,
+            messages=[{"text": "", "entities": [], "media": _media_dict("voice")}],
+        )
+        ev = await self._tap(btn_id)
+        responds = [c for c in ev.calls if c[0] == "respond"]
+        self.assertEqual(len(responds), 1)
+        self.assertIn("file", responds[0][2])
+
+    async def test_mixed_media_messages_keep_order(self):
+        btn_id = bot.create_custom_button(
+            "Mix", "Pehla", "green", 111,
+            messages=[
+                {"text": "Pehla", "entities": []},
+                {"text": "File wala", "entities": [], "media": _media_dict("document")},
+                {"text": "Voice wala", "entities": [], "media": _media_dict("voice")},
+                {"text": "Aakhri", "entities": []},
+            ],
+        )
+        ev = await self._tap(btn_id)
+        responds = [c for c in ev.calls if c[0] == "respond"]
+        # text, doc+caption, voice, voice-caption, text = 5 sends.
+        self.assertEqual(len(responds), 5)
+        self.assertEqual(responds[0][1], "Pehla")
+        self.assertNotIn("file", responds[0][2])
+        self.assertEqual(responds[1][1], "File wala")
+        self.assertIn("file", responds[1][2])
+        self.assertIsNone(responds[2][1])
+        self.assertIn("file", responds[2][2])
+        self.assertEqual(responds[3][1], "Voice wala")
+        self.assertEqual(responds[4][1], "Aakhri")
+
+    def test_preview_tags_per_kind(self):
+        tags = {
+            "document": "📁 File",
+            "audio": "🎵 Audio",
+            "voice": "🎙 Voice",
+            "sticker": "✨ Sticker",
+            "gif": "🎞 GIF",
+        }
+        for kind, tag in tags.items():
+            with self.subTest(kind=kind):
+                text, _ = bot.preview_custom_button_multi(
+                    "B", "blue", [("", [], _media_dict(kind))]
+                )
+                self.assertIn(tag, text)
+
+    def test_backup_restore_round_trips_all_kinds(self):
+        msgs = [
+            {"text": "", "entities": [], "media": _media_dict(k)}
+            for k in ("video", "photo", "document", "audio", "voice", "sticker", "gif")
+        ]
+        bot.create_custom_button("All", "", "blue", 111, messages=msgs)
+        data = bot.build_backup_data()
+        bot.custom_buttons.clear()
+        bot.restore_from_dict(data)
+        self.assertEqual(len(bot.custom_buttons), 1)
+        restored = bot.get_button_messages(next(iter(bot.custom_buttons.values())))
+        self.assertEqual(
+            [m["media"]["kind"] for m in restored],
+            ["video", "photo", "document", "audio", "voice", "sticker", "gif"],
+        )
+
+class TestButtonClicksAndSchedule(_TempDbTestCase):
+    """Buttons advance (2026-11-07): click counts persisted per button,
+    and an active window (live-from / live-until, admin types IST).
+    Buttons outside their window hide from the user menu; tapping one
+    via an old message says so in Hinglish. No window = always live."""
+
+    def _make_button(self, name="B", **kw):
+        return bot.create_custom_button(name, "Hello", "blue", 111, **kw)
+
+    def test_click_count_starts_at_zero(self):
+        bid = self._make_button()
+        self.assertEqual(bot.custom_buttons[bid].get("clicks"), 0)
+
+    async def test_tap_increments_clicks_and_survives_reload(self):
+        bid = self._make_button()
+        await self._tap(bid)
+        await self._tap(bid)
+        self.assertEqual(bot.custom_buttons[bid]["clicks"], 2)
+        bot.custom_buttons.clear()
+        bot.load_from_db()
+        self.assertEqual(bot.custom_buttons[bid]["clicks"], 2)
+
+    def test_button_is_live_no_window(self):
+        self.assertTrue(bot.button_is_live({"clicks": 0}))
+        self.assertTrue(bot.button_is_live({}))
+
+    def test_button_is_live_inside_outside_window(self):
+        from datetime import datetime, timezone
+
+        btn = {
+            "live_from": "2026-11-07T00:00:00Z",
+            "live_until": "2026-11-09T00:00:00Z",
+        }
+        self.assertTrue(
+            bot.button_is_live(btn, datetime(2026, 11, 8, 12, 0, tzinfo=timezone.utc))
+        )
+        self.assertFalse(
+            bot.button_is_live(btn, datetime(2026, 11, 6, 12, 0, tzinfo=timezone.utc))
+        )
+        self.assertFalse(
+            bot.button_is_live(btn, datetime(2026, 11, 10, 12, 0, tzinfo=timezone.utc))
+        )
+
+    def test_button_window_status(self):
+        from datetime import datetime, timezone
+
+        now = datetime(2026, 11, 8, 12, 0, tzinfo=timezone.utc)
+        self.assertEqual(
+            bot.button_window_status({}, now), ("live", None)
+        )
+        self.assertEqual(
+            bot.button_window_status(
+                {"live_from": "2026-11-09T00:00:00Z"}, now
+            ),
+            ("future", "2026-11-09T00:00:00Z"),
+        )
+        self.assertEqual(
+            bot.button_window_status(
+                {"live_until": "2026-11-07T00:00:00Z"}, now
+            ),
+            ("expired", "2026-11-07T00:00:00Z"),
+        )
+
+    def test_parse_button_window_full(self):
+        frm, until = bot.parse_button_window("2026-11-08 18:00 | 2026-11-10 18:00")
+        self.assertEqual(frm, "2026-11-08T12:30:00Z")
+        self.assertEqual(until, "2026-11-10T12:30:00Z")
+
+    def test_parse_button_window_date_only(self):
+        # Date-only: from = 00:00 IST, until = 23:59 IST.
+        frm, until = bot.parse_button_window("2026-11-08 | 2026-11-10")
+        self.assertEqual(frm, "2026-11-07T18:30:00Z")
+        self.assertEqual(until, "2026-11-10T18:29:00Z")
+
+    def test_parse_button_window_one_side(self):
+        frm, until = bot.parse_button_window("2026-11-08 18:00 |")
+        self.assertEqual(frm, "2026-11-08T12:30:00Z")
+        self.assertIsNone(until)
+        frm, until = bot.parse_button_window("| 2026-11-10 18:00")
+        self.assertIsNone(frm)
+        self.assertEqual(until, "2026-11-10T12:30:00Z")
+
+    def test_parse_button_window_invalid(self):
+        for bad in (
+            "kal se",
+            "2026-11-08 18:00",
+            "2026-13-01 10:00 | 2026-11-10 10:00",
+            "2026-11-10 18:00 | 2026-11-08 18:00",
+            "18:00 | 20:00",
+        ):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    bot.parse_button_window(bad)
+
+    def test_format_window_ist(self):
+        self.assertEqual(
+            bot.format_window_ist("2026-11-08T12:30:00Z"),
+            "08 Nov 2026, 18:00 IST",
+        )
+        self.assertEqual(bot.format_window_ist(None), "—")
+        self.assertEqual(bot.format_window_ist("junk"), "—")
+
+    async def test_schedule_flow_sets_window(self):
+        bid = self._make_button()
+        bot.admin_chat_state[111] = {"step": "cb_step_schedule", "btn_id": bid}
+        ev = _fake_text_event("2026-11-08 18:00 | 2026-11-10 18:00")
+        await self._drive_admin_handler(ev)
+        self.assertEqual(
+            bot.custom_buttons[bid]["live_from"], "2026-11-08T12:30:00Z"
+        )
+        self.assertEqual(
+            bot.custom_buttons[bid]["live_until"], "2026-11-10T12:30:00Z"
+        )
+        bot.custom_buttons.clear()
+        bot.load_from_db()
+        self.assertEqual(
+            bot.custom_buttons[bid]["live_from"], "2026-11-08T12:30:00Z"
+        )
+
+    async def test_schedule_flow_rejects_bad_input_and_keeps_step(self):
+        bid = self._make_button()
+        bot.admin_chat_state[111] = {"step": "cb_step_schedule", "btn_id": bid}
+        ev = _fake_text_event("kal se")
+        await self._drive_admin_handler(ev)
+        self.assertEqual(
+            bot.admin_chat_state[111].get("step"), "cb_step_schedule"
+        )
+        self.assertIsNone(bot.custom_buttons[bid].get("live_from"))
+
+    async def test_schedule_clear_removes_window(self):
+        bid = self._make_button()
+        bot.set_button_window(bid, "2026-11-08T12:30:00Z", "2026-11-10T12:30:00Z")
+        bot.admin_chat_state[111] = {"step": "cb_step_schedule", "btn_id": bid}
+        ev = _fake_text_event("clear")
+        await self._drive_admin_handler(ev)
+        self.assertIsNone(bot.custom_buttons[bid].get("live_from"))
+        self.assertIsNone(bot.custom_buttons[bid].get("live_until"))
+
+    def test_menu_hides_expired_and_future_buttons(self):
+        from datetime import datetime, timezone, timedelta
+
+        now = datetime.now(timezone.utc)
+        past = (now - timedelta(days=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        future = (now + timedelta(days=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        live_id = self._make_button("Live")
+        exp_id = self._make_button(
+            "Old", live_from="2026-01-01T00:00:00Z", live_until=past
+        )
+        fut_id = self._make_button("Soon", live_from=future)
+        rows = bot.build_custom_button_rows()
+        datas = [r[0].type.data for r in rows]
+        self.assertIn(f"usr_btn_{live_id}".encode(), datas)
+        self.assertNotIn(f"usr_btn_{exp_id}".encode(), datas)
+        self.assertNotIn(f"usr_btn_{fut_id}".encode(), datas)
+
+    async def test_tap_expired_replies_alert_and_does_not_count(self):
+        from datetime import datetime, timezone, timedelta
+
+        past = (datetime.now(timezone.utc) - timedelta(days=1)).strftime(
+            "%Y-%m-%dT%H:%M:%SZ"
+        )
+        bid = self._make_button(
+            "Old", live_from="2026-01-01T00:00:00Z", live_until=past
+        )
+        ev = await self._tap(bid)
+        answers = [c for c in ev.calls if c[0] == "answer"]
+        self.assertTrue(answers)
+        self.assertIn("expire", str(answers[0][1]).lower())
+        self.assertTrue(answers[0][2].get("alert"))
+        self.assertFalse([c for c in ev.calls if c[0] == "respond"])
+        self.assertEqual(bot.custom_buttons[bid]["clicks"], 0)
+
+    async def test_tap_not_yet_live_replies_alert(self):
+        from datetime import datetime, timezone, timedelta
+
+        future = (datetime.now(timezone.utc) + timedelta(days=2)).strftime(
+            "%Y-%m-%dT%H:%M:%SZ"
+        )
+        bid = self._make_button("Soon", live_from=future)
+        ev = await self._tap(bid)
+        answers = [c for c in ev.calls if c[0] == "answer"]
+        self.assertTrue(answers)
+        self.assertIn("live nahi hua", str(answers[0][1]).lower())
+        self.assertTrue(answers[0][2].get("alert"))
+        self.assertFalse([c for c in ev.calls if c[0] == "respond"])
+
+    def test_manage_list_shows_clicks_and_window(self):
+        bid = self._make_button()
+        bot.increment_button_clicks(bid)
+        bot.set_button_window(bid, "2026-11-08T12:30:00Z", "2026-11-10T12:30:00Z")
+        plain, _, _ = bot.build_custom_buttons_payload()
+        self.assertIn("👆 1 tap", plain)
+        self.assertIn("08 Nov 2026", plain)
+
+    def test_detail_payload_shows_clicks_window_and_actions(self):
+        bid = self._make_button()
+        bot.increment_button_clicks(bid)
+        bot.increment_button_clicks(bid)
+        bot.set_button_window(bid, "2026-11-08T12:30:00Z", "2026-11-10T12:30:00Z")
+        text, _ents, btns = bot.build_custom_button_detail_payload(bid)
+        self.assertIn("👆 2 taps", text)
+        self.assertIn("08 Nov 2026", text)
+        self.assertIn("Hello", text)
+        datas = [b.type.data for row in btns for b in row]
+        self.assertIn(f"adm_cb_sched_{bid}".encode(), datas)
+        self.assertIn(f"adm_cb_del_{bid}".encode(), datas)
+
+    async def test_router_opens_detail(self):
+        bid = self._make_button()
+        ev = await self._drive_router(f"adm_cb_detail_{bid}".encode())
+        edits = [c for c in ev.calls if c[0] == "edit"]
+        self.assertTrue(edits)
+        self.assertIn("Hello", str(edits[0][1]))
+
+    async def test_router_schedule_prompt_sets_state(self):
+        bid = self._make_button()
+        ev = await self._drive_router(f"adm_cb_sched_{bid}".encode())
+        self.assertEqual(bot.admin_chat_state[111].get("step"), "cb_step_schedule")
+        self.assertEqual(bot.admin_chat_state[111].get("btn_id"), bid)
+        edits = [c for c in ev.calls if c[0] == "edit"]
+        self.assertTrue(edits)
+        self.assertIn("IST", str(edits[0][1]))
+
+    def test_backup_restore_round_trips_clicks_and_window(self):
+        bid = self._make_button()
+        bot.increment_button_clicks(bid)
+        bot.increment_button_clicks(bid)
+        bot.set_button_window(bid, "2026-11-08T12:30:00Z", "2026-11-10T12:30:00Z")
+        data = bot.build_backup_data()
+        bot.custom_buttons.clear()
+        bot.restore_from_dict(data)
+        self.assertEqual(len(bot.custom_buttons), 1)
+        restored = next(iter(bot.custom_buttons.values()))
+        self.assertEqual(restored["clicks"], 2)
+        self.assertEqual(restored["live_from"], "2026-11-08T12:30:00Z")
+        self.assertEqual(restored["live_until"], "2026-11-10T12:30:00Z")
+
+    def test_old_backup_without_clicks_restores_zero_and_no_window(self):
+        self._make_button()
+        data = bot.build_backup_data()
+        for b in data["custom_buttons"]:
+            b.pop("clicks", None)
+            b.pop("live_from", None)
+            b.pop("live_until", None)
+        bot.custom_buttons.clear()
+        bot.restore_from_dict(data)
+        restored = next(iter(bot.custom_buttons.values()))
+        self.assertEqual(restored.get("clicks"), 0)
+        self.assertIsNone(restored.get("live_from"))
+        self.assertIsNone(restored.get("live_until"))
+
+    def test_old_schema_db_gains_clicks_and_window_columns(self):
+        old_db = os.path.join(
+            tempfile.mkdtemp(prefix="sigma_bro_btn_"), "bot_data.db"
+        )
+        with sqlite3.connect(old_db) as conn:
+            conn.execute(
+                "CREATE TABLE custom_buttons (id INTEGER PRIMARY KEY "
+                "AUTOINCREMENT, name TEXT UNIQUE NOT NULL, text TEXT NOT "
+                "NULL, style TEXT NOT NULL DEFAULT 'blue', created_by "
+                "INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, "
+                "icon INTEGER, entities_json TEXT NOT NULL DEFAULT '[]', "
+                "name_entities_json TEXT NOT NULL DEFAULT '[]')"
+            )
+            conn.execute(
+                "INSERT INTO custom_buttons (name, text, style, "
+                "created_by, created_at) VALUES ('Old', 'Hello', 'blue', "
+                "111, '2026-11-07 10:00')"
+            )
+        bot.DB_PATH = type(bot.DB_PATH)(old_db)
+        bot.init_db()
+        with sqlite3.connect(old_db) as conn:
+            cols = {
+                row[1] for row in conn.execute("PRAGMA table_info(custom_buttons)")
+            }
+        self.assertIn("clicks", cols)
+        self.assertIn("live_from", cols)
+        self.assertIn("live_until", cols)
+        bot.custom_buttons.clear()
+        bot.load_from_db()
+        self.assertEqual(len(bot.custom_buttons), 1)
+        self.assertEqual(
+            next(iter(bot.custom_buttons.values())).get("clicks"), 0
+        )
+        try:
+            os.remove(old_db)
+        except OSError:
+            pass
+
+class TestVipTiers(_TempDbTestCase):
+    """VIP tiers (2026-11-07): the single vip 0/1 flag becomes tiers
+    none / silver / gold / diamond. Top tier keeps the existing
+    '👑 DIAMOND VIP' label. Existing vip=1 users migrate to diamond."""
+
+    def _set_user(self, uid, **meta):
+        bot.tracked_users[uid] = 1000 + uid
+        base = {
+            "referred_by": 0,
+            "referrals": 0,
+            "last_seen": "2026-11-07",
+            "vip": 0,
+            "tier": "none",
+        }
+        base.update(meta)
+        bot.user_meta[uid] = base
+        bot.user_join_dates[uid] = "2026-11-07"
+
+    def test_normalise_legacy_vip_flag(self):
+        self.assertEqual(bot.normalise_user_tier({"vip": 1}), "diamond")
+        self.assertEqual(bot.normalise_user_tier({"vip": 0}), "none")
+        self.assertEqual(bot.normalise_user_tier({"tier": "gold"}), "gold")
+        self.assertEqual(bot.normalise_user_tier({"tier": "bogus", "vip": 0}), "none")
+        self.assertEqual(bot.normalise_user_tier({}), "none")
+        self.assertEqual(bot.normalise_user_tier(None), "none")
+        self.assertEqual(bot.normalise_user_tier({"referrals": 5}), "diamond")
+        # An explicit tier wins over the legacy flag.
+        self.assertEqual(
+            bot.normalise_user_tier({"tier": "silver", "vip": 1}), "silver"
+        )
+
+    def test_tier_labels(self):
+        self.assertEqual(bot.VIP_TIER_LABELS["diamond"], "👑 DIAMOND VIP")
+        self.assertEqual(bot.VIP_TIER_LABELS["gold"], "🥇 GOLD VIP")
+        self.assertEqual(bot.VIP_TIER_LABELS["silver"], "🥈 SILVER VIP")
+        self.assertEqual(bot.VIP_TIER_LABELS["none"], "🔹 Standard")
+
+    def test_migration_vip1_becomes_diamond_on_load(self):
+        bot.save_user(1001, 555, blocked=False)
+        bot.save_user(1002, 556, blocked=False)
+        with sqlite3.connect(str(bot.DB_PATH)) as conn:
+            conn.execute("UPDATE users SET vip=1 WHERE user_id=1001")
+        bot.tracked_users.clear()
+        bot.user_meta.clear()
+        bot.user_join_dates.clear()
+        bot.load_from_db()
+        self.assertEqual(bot.user_meta[1001]["tier"], "diamond")
+        self.assertEqual(bot.user_meta[1002]["tier"], "none")
+
+    def test_set_user_tier_persists(self):
+        self._set_user(1003)
+        bot.set_user_tier(1003, "gold")
+        self.assertEqual(bot.user_meta[1003]["tier"], "gold")
+        self.assertEqual(bot.user_meta[1003]["vip"], 0)
+        bot.user_meta.clear()
+        bot.tracked_users.clear()
+        bot.user_join_dates.clear()
+        bot.load_from_db()
+        self.assertEqual(bot.user_meta[1003]["tier"], "gold")
+        bot.set_user_tier(1003, "diamond")
+        self.assertEqual(bot.user_meta[1003]["tier"], "diamond")
+        self.assertEqual(bot.user_meta[1003]["vip"], 1)
+
+    def test_set_user_tier_rejects_bad_tier(self):
+        self._set_user(1004)
+        with self.assertRaises(ValueError):
+            bot.set_user_tier(1004, "platinum")
+
+    def test_intercept_caption_shows_tier(self):
+        caption = bot.build_intercept_caption("A", 999, "gold", False, "hi", None)
+        self.assertIn("🥇 GOLD VIP", caption)
+        self.assertIn("🆔 `999`", caption)
+        caption2 = bot.build_intercept_caption("A", 999, "none", False, "hi", None)
+        self.assertNotIn("Tier —", caption2)
+        self.assertIn("🆔 `999`", caption2)
+
+    def test_vip_lounge_card_shows_tier(self):
+        self._set_user(1005, tier="silver", referrals=1)
+        text, _ = bot.build_vip_lounge_card(1005)
+        self.assertIn("🥈 SILVER VIP", text)
+        self._set_user(1006, tier="none", referrals=0)
+        text2, _ = bot.build_vip_lounge_card(1006)
+        self.assertIn("STANDARD MEMBER", text2)
+        # 5+ referrals still unlock diamond, as before.
+        self._set_user(1007, tier="none", referrals=7)
+        text3, _ = bot.build_vip_lounge_card(1007)
+        self.assertIn("DIAMOND VIP", text3)
+
+    async def test_dossier_shows_tier_and_set_tier_button(self):
+        self._set_user(1008, tier="gold")
+        old_client = bot.client
+
+        class _NoEntity:
+            async def get_entity(self, uid):
+                raise ValueError("no entity in tests")
+
+        bot.client = _NoEntity()
+        try:
+            ev = _FakeCallbackEvent(b"adm_dossier_1008")
+            await bot.render_user_dossier(ev, 1008, is_edit=True)
+        finally:
+            bot.client = old_client
+        edits = [c for c in ev.calls if c[0] == "edit"]
+        self.assertTrue(edits)
+        self.assertIn("🥇 GOLD VIP", str(edits[0][1]))
+        btns = edits[0][2].get("buttons", [])
+        datas = [b.type.data for row in btns for b in row]
+        self.assertIn(b"adm_settier_1008", datas)
+
+    async def test_set_tier_flow_via_router(self):
+        self._set_user(1009)
+        old_client = bot.client
+
+        class _NoEntity:
+            async def get_entity(self, uid):
+                raise ValueError("no entity in tests")
+
+        bot.client = _NoEntity()
+        try:
+            picker = await self._drive_router(b"adm_settier_1009")
+            edits = [c for c in picker.calls if c[0] == "edit"]
+            self.assertTrue(edits)
+            datas = [b.type.data for row in edits[0][2].get("buttons", []) for b in row]
+            for tier in ("none", "silver", "gold", "diamond"):
+                self.assertIn(f"adm_settier_1009_{tier}".encode(), datas)
+            done = await self._drive_router(b"adm_settier_1009_gold")
+            self.assertEqual(bot.user_meta[1009]["tier"], "gold")
+            edits2 = [c for c in done.calls if c[0] == "edit"]
+            self.assertTrue(edits2)
+            self.assertIn("🥇 GOLD VIP", str(edits2[0][1]))
+        finally:
+            bot.client = old_client
+        # Persists across a reload.
+        bot.user_meta.clear()
+        bot.tracked_users.clear()
+        bot.user_join_dates.clear()
+        bot.load_from_db()
+        self.assertEqual(bot.user_meta[1009]["tier"], "gold")
+
+    async def test_togglevip_still_works_for_old_keyboards(self):
+        self._set_user(1010)
+        old_client = bot.client
+
+        class _NoEntity:
+            async def get_entity(self, uid):
+                raise ValueError("no entity in tests")
+
+        bot.client = _NoEntity()
+        try:
+            await self._drive_router(b"adm_togglevip_1010")
+        finally:
+            bot.client = old_client
+        self.assertEqual(bot.user_meta[1010]["tier"], "diamond")
+        self.assertEqual(bot.user_meta[1010]["vip"], 1)
+
+
+class TestBroadcastAudience(_TempDbTestCase):
+    """Targeted broadcast (2026-11-07): the hub gains an audience
+    picker before confirming — All / VIPs / Non-VIP / one tier. The
+    summary reports how many matched and how many were sent to."""
+
+    def _seed_users(self):
+        # uid: tier
+        for uid, tier in (
+            (2001, "none"),
+            (2002, "silver"),
+            (2003, "gold"),
+            (2004, "diamond"),
+            (2005, "gold"),
+        ):
+            bot.tracked_users[uid] = 1000 + uid
+            bot.user_meta[uid] = {
+                "referred_by": 0,
+                "referrals": 0,
+                "last_seen": "2026-11-07",
+                "vip": 1 if tier == "diamond" else 0,
+                "tier": tier,
+            }
+            bot.user_join_dates[uid] = "2026-11-07"
+
+    def test_broadcast_targets_per_audience(self):
+        self._seed_users()
+        self.assertEqual(
+            sorted(bot.broadcast_targets("all")), [2001, 2002, 2003, 2004, 2005]
+        )
+        self.assertEqual(
+            sorted(bot.broadcast_targets("vip")), [2002, 2003, 2004, 2005]
+        )
+        self.assertEqual(sorted(bot.broadcast_targets("nonvip")), [2001])
+        self.assertEqual(sorted(bot.broadcast_targets("silver")), [2002])
+        self.assertEqual(sorted(bot.broadcast_targets("gold")), [2003, 2005])
+        self.assertEqual(sorted(bot.broadcast_targets("diamond")), [2004])
+        self.assertEqual(
+            sorted(bot.broadcast_targets("bogus")), [2001, 2002, 2003, 2004, 2005]
+        )
+
+    def test_hub_shows_audience_counts(self):
+        self._seed_users()
+        text, _ = bot.build_broadcast_hub_payload()
+        self.assertIn("TARGET TELEMETRY", text)
+        self.assertIn("`5` peers", text)
+        self.assertIn("VIP", text)
+
+    async def test_audience_picker_flow(self):
+        self._seed_users()
+        # Pick "Standard Broadcast" -> audience picker appears.
+        ev = await self._drive_router(b"adm_bc_normal")
+        edits = [c for c in ev.calls if c[0] == "edit"]
+        self.assertTrue(edits)
+        self.assertIn("Audience", str(edits[0][1]))
+        self.assertEqual(
+            bot.admin_chat_state[111].get("step"), "broadcast_audience"
+        )
+        # Pick Gold -> payload prompt, audience stored.
+        ev2 = await self._drive_router(b"adm_bc_aud_gold")
+        self.assertEqual(bot.admin_chat_state[111].get("audience"), "gold")
+        self.assertEqual(bot.admin_chat_state[111].get("step"), "broadcast_send")
+        edits2 = [c for c in ev2.calls if c[0] == "edit"]
+        self.assertTrue(edits2)
+        self.assertIn("Gold", str(edits2[0][1]))
+
+    async def test_execute_broadcast_sends_only_to_audience(self):
+        self._seed_users()
+        old_client = bot.client
+        old_anim = bot.animations_enabled
+        fake_client = _FakeBcClient()
+        bot.client = fake_client
+        bot.animations_enabled = False
+        try:
+            ev = _FakeBroadcastEvent()
+            await bot.execute_broadcast(
+                ev, False, manual_text="Hello Gold!", audience="gold"
+            )
+        finally:
+            bot.client = old_client
+            bot.animations_enabled = old_anim
+        sent_to = [e for (e, _t, _k) in fake_client.sent]
+        self.assertEqual(sorted(sent_to), [2003, 2005])
+        # Summary reports matched + sent. NOTE: edit_premium renders
+        # the markdown, so the captured summary is the PLAIN text —
+        # backticks are stripped by tg_markdown.parse; assert the
+        # rendered rows, not the markdown source.
+        summary = ev.msg.calls[-1][1] if ev.msg.calls else ""
+        self.assertIn("Matched", summary)
+        self.assertIn("Matched — 2", summary)
+        self.assertIn("Delivered — 2", summary)
+
+    async def test_execute_broadcast_all_is_default(self):
+        self._seed_users()
+        old_client = bot.client
+        old_anim = bot.animations_enabled
+        fake_client = _FakeBcClient()
+        bot.client = fake_client
+        bot.animations_enabled = False
+        try:
+            ev = _FakeBroadcastEvent()
+            await bot.execute_broadcast(ev, False, manual_text="Hello sabko!")
+        finally:
+            bot.client = old_client
+            bot.animations_enabled = old_anim
+        sent_to = [e for (e, _t, _k) in fake_client.sent]
+        self.assertEqual(sorted(sent_to), [2001, 2002, 2003, 2004, 2005])
