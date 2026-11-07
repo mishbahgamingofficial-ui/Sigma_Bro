@@ -1,0 +1,345 @@
+"""Admin slash commands (split from bot.py)."""
+
+import config
+import core
+import state
+from telethon import events
+from telethon.errors import UserIsBlockedError
+from telethon.tl.types import InputPeerUser
+import asyncio
+import json
+import os
+from admin_router import execute_broadcast
+from buttons import _apply_stored_button_entities, create_custom_button, delete_custom_button, get_button_messages, parse_createbutton_args, resolve_custom_button
+from db import get_connection, list_custom_buttons, restore_from_dict, save_message_step, save_user
+from emojis import _utf16_len, button_icon_from_entities, extract_message_entities, pipe_part_starts, prepare_button_text, render_premium, render_premium_with_name, reply_premium, respond_premium, send_premium, shift_entities
+from handlers import admin_only
+from tickets import build_tickets_payload
+
+
+
+
+# =====================================================================
+# 🛠 LEGACY SLASH COMMANDS (BACKWARD COMPATIBILITY)
+# =====================================================================
+@core.client.on(events.NewMessage(pattern=r"^/cancel$"))
+@admin_only
+async def cancel_state_cmd(event):
+    state.admin_chat_state.pop(event.sender_id, None)
+    await reply_premium(event, "🚫 `[Notice] Operation cancelled successfully.`")
+
+
+
+@core.client.on(events.NewMessage(pattern=r"^/del$"))
+@admin_only
+async def global_delete_cmd(event):
+    if not event.is_reply:
+        return await reply_premium(event, 
+            "❌ `[Error] Please reply to the user's message with /del to wipe it.`"
+        )
+    replied = await event.get_reply_message()
+    key = (event.chat_id, replied.id)
+    if key in state.admin_msg_map:
+        target_msgs = state.admin_msg_map[key]
+        for adm_id, msg_id in target_msgs:
+            try:
+                await core.client.delete_messages(adm_id, [msg_id])
+            except Exception:
+                pass
+            state.admin_msg_map.pop((adm_id, msg_id), None)
+        del_confirm = await respond_premium(event, 
+            "✅ `[sys] Message wiped globally from all Admin panels.`"
+        )
+        try:
+            await event.delete()
+        except Exception:
+            pass
+        await asyncio.sleep(3)
+        try:
+            await del_confirm.delete()
+        except Exception:
+            pass
+    else:
+        warn = await reply_premium(event, 
+            "⚠️ `[Notice] Cannot wipe. Message not found in active global registry.`"
+        )
+        await asyncio.sleep(3)
+        try:
+            await warn.delete()
+        except Exception:
+            pass
+
+
+
+@core.client.on(events.NewMessage(pattern=r"^/send\s+(\d+)(?:\s+(.+))?"))
+@admin_only
+async def send_dm_manual(event):
+    target_uid = int(event.pattern_match.group(1))
+    text_msg = event.pattern_match.group(2)
+    try:
+        _hash = state.tracked_users.get(target_uid, 0)
+        peer = InputPeerUser(target_uid, _hash) if _hash else target_uid
+        if event.is_reply:
+            reply_msg = await event.get_reply_message()
+            await send_premium(
+                peer, text_msg or reply_msg.text or "", file=reply_msg.media
+            )
+        elif text_msg:
+            await send_premium(peer, text_msg.strip())
+        state.user_chat_state[target_uid] = True
+        await reply_premium(event, f"✅ **Message successfully delivered to `{target_uid}`!**")
+    except UserIsBlockedError:
+        state.blocked_users.add(target_uid)
+        save_user(target_uid, state.tracked_users.get(target_uid, 0), blocked=True)
+        await reply_premium(event, "❌ `[Error] Delivery Failed: User blocked the bot.`")
+    except Exception:
+        await reply_premium(event, "❌ `[Error] Delivery Failed:` System issue ya invalid ID.")
+
+
+
+@core.client.on(events.NewMessage(pattern=r"^/broadcast(_pin)?(?:\s+(.+))?"))
+@admin_only
+async def broadcast_slash(event):
+    should_pin = bool(event.pattern_match.group(1))
+    text = (
+        event.raw_text.replace("/broadcast_pin", "", 1)
+        .replace("/broadcast", "", 1)
+        .strip()
+    )
+    if not text and not event.is_reply:
+        return await reply_premium(event, 
+            "❌ Message text dein ya kisi message par reply karein."
+        )
+    reply_msg = await event.get_reply_message() if event.is_reply else None
+    await execute_broadcast(
+        event,
+        should_pin,
+        manual_text=text if not reply_msg else None,
+        reply_msg_obj=reply_msg,
+    )
+
+
+
+@core.client.on(events.NewMessage(pattern=r"^/setmsg(\d+)(?:\s+(.+))?"))
+@admin_only
+async def setmsg_slash(event):
+    step = int(event.pattern_match.group(1))
+    extra = event.pattern_match.group(2)
+    if event.is_reply:
+        reply_msg = await event.get_reply_message()
+        data = {"type": "forward", "msg_id": reply_msg.id, "from_chat": event.chat_id}
+    elif extra is not None:
+        data = {"type": "text", "text": extra.strip()}
+    else:
+        if step in state.saved_messages:
+            del state.saved_messages[step]
+            with get_connection() as conn:
+                conn.execute("DELETE FROM messages WHERE step=?", (step,))
+            return await reply_premium(event, f"🗑 Sequence step {step} hata diya gaya hai.")
+        return await reply_premium(event, 
+            "❌ Text provide karein ya kisi message par reply karein."
+        )
+    state.saved_messages[step] = data
+    save_message_step(step, data)
+    await reply_premium(event, f"✅ Sequence Step {step} save ho gaya hai.")
+
+
+
+@core.client.on(events.NewMessage(pattern=r"^/addadmin\s+(\d+)"))
+@admin_only
+async def add_admin_slash(event):
+    new_admin_id = int(event.pattern_match.group(1))
+    if new_admin_id in state.ADMIN_IDS:
+        return await reply_premium(event, f"⚠️ User `{new_admin_id}` pehle se hi admin hai.")
+    state.ADMIN_IDS.append(new_admin_id)
+    with get_connection() as conn:
+        conn.execute(
+            "INSERT OR IGNORE INTO admins (user_id) VALUES (?)", (new_admin_id,)
+        )
+    await reply_premium(event, f"✅ Naya admin add ho gaya hai: `{new_admin_id}`")
+
+
+
+@core.client.on(events.NewMessage(pattern=r"^/deladmin\s+(\d+)"))
+@admin_only
+async def del_admin_slash(event):
+    target_admin_id = int(event.pattern_match.group(1))
+    if target_admin_id in config.ROOT_ADMINS:
+        return await reply_premium(event, "❌ Root Admin ko remove nahi kiya ja sakta.")
+    if target_admin_id in state.ADMIN_IDS:
+        state.ADMIN_IDS.remove(target_admin_id)
+    with get_connection() as conn:
+        conn.execute("DELETE FROM admins WHERE user_id=?", (target_admin_id,))
+    await reply_premium(event, f"🗑 Admin privileges hata di gayi hain: `{target_admin_id}`")
+
+
+
+@core.client.on(events.NewMessage(pattern=r"^/listadmins"))
+@admin_only
+async def list_admins_slash(event):
+    msg = "👑 **CURRENT ADMINS:**\n➖➖➖➖➖➖➖➖➖➖➖➖\n"
+    for aid in state.ADMIN_IDS:
+        role = "⭐ (Root Admin)" if aid in config.ROOT_ADMINS else "🔹 (Sub Admin)"
+        msg += f"{role} `{aid}`\n"
+    await reply_premium(event, msg)
+
+
+
+@core.client.on(events.NewMessage(pattern=r"^/setreply\s+(.+?)\s*\|\s*(.+)"))
+@admin_only
+async def set_auto_reply_slash(event):
+    keyword = event.pattern_match.group(1).strip().lower()
+    response = event.pattern_match.group(2).strip()
+    state.auto_replies[keyword] = response
+    with get_connection() as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO auto_replies (keyword, response) VALUES (?, ?)",
+            (keyword, response),
+        )
+    await reply_premium(event, f"✅ **Auto-Reply Saved:** `{keyword}`")
+
+
+
+@core.client.on(events.NewMessage(pattern=r"^/delreply\s+(.+)"))
+@admin_only
+async def del_auto_reply_slash(event):
+    keyword = event.pattern_match.group(1).strip().lower()
+    if keyword in state.auto_replies:
+        del state.auto_replies[keyword]
+        with get_connection() as conn:
+            conn.execute("DELETE FROM auto_replies WHERE keyword=?", (keyword,))
+        await reply_premium(event, f"🗑 Auto-reply deleted: `{keyword}`")
+    else:
+        await reply_premium(event, "⚠️ Keyword nahi mila.")
+
+
+
+@core.client.on(events.NewMessage(pattern=r"^/listreplies$"))
+@admin_only
+async def list_auto_replies_slash(event):
+    if not state.auto_replies:
+        return await reply_premium(event, "📭 Abhi koi auto-replies set nahi hain.")
+    msg = "🤖 **ACTIVE AUTO-REPLIES:**\n➖➖➖➖➖➖➖➖➖➖➖➖\n"
+    for kw, resp in state.auto_replies.items():
+        msg += f"🔹 `{kw}` ➡ {resp[:25]}\n"
+    await reply_premium(event, msg)
+
+
+
+@core.client.on(events.NewMessage(pattern=r"^/createbutton(?:\s+(.+))?$"))
+@admin_only
+async def create_button_slash(event):
+    arg = event.pattern_match.group(1)
+    if not arg:
+        return await reply_premium(event,
+            "❌ Format: `/createbutton <name> | <message text>` — optional `| blue|green|red|grey` at the end, "
+            "aur zyada messages ke liye `| <message 2> | <message 3>`."
+        )
+    try:
+        name, texts, style = parse_createbutton_args(arg)
+        # Preserve the admin's premium emojis: the command message's
+        # entities are in raw_text coordinates — rebase them into the
+        # name / text parts of the arg, then prepare each message.
+        raw = event.raw_text or ""
+        arg_start_utf16 = _utf16_len(raw[: event.pattern_match.start(1)])
+        arg_entities = shift_entities(
+            extract_message_entities(event), -arg_start_utf16, _utf16_len(arg)
+        )
+        starts = pipe_part_starts(arg)
+        name_entities = shift_entities(
+            arg_entities, -_utf16_len(arg[: starts[0]]), _utf16_len(name)
+        )
+        prepared = []
+        for i, text in enumerate(texts):
+            part_entities = shift_entities(
+                arg_entities,
+                -_utf16_len(arg[: starts[1 + i]]),
+                _utf16_len(text),
+            )
+            prepared.append(prepare_button_text(text, part_entities))
+        btn_id = create_custom_button(
+            name,
+            prepared[0][0],
+            style,
+            event.sender_id,
+            entities=prepared[0][1],
+            icon=button_icon_from_entities(name_entities),
+            messages=prepared,
+            name_entities=name_entities,
+        )
+    except ValueError as e:
+        return await reply_premium(event, str(e))
+    # Echo the name with the admin's OWN premium emoji, same as
+    # BUTTON NAME LOCKED — not the map's version of it.
+    done_plain, done_ents = render_premium_with_name(
+        f"✅ **Button ban gaya!** `#{btn_id}` **{name}** (`{style}`) — user ke menu me dikhega.",
+        name,
+        name_entities,
+    )
+    await event.reply(done_plain, formatting_entities=done_ents)
+
+
+
+@core.client.on(events.NewMessage(pattern=r"^/tickets$"))
+@admin_only
+async def tickets_slash(event):
+    text, btns = build_tickets_payload()
+    await reply_premium(event, text, buttons=btns)
+
+
+
+@core.client.on(events.NewMessage(pattern=r"^/listbuttons$"))
+@admin_only
+async def list_buttons_slash(event):
+    if not state.custom_buttons:
+        return await reply_premium(event, 
+            "📭 Abhi koi custom button nahi hai. `/createbutton <name> | <message text>` se banao."
+        )
+    msg = "🔘 **CUSTOM MESSAGE BUTTONS:**\n➖➖➖➖➖➖➖➖➖➖➖➖\n"
+    for btn in list_custom_buttons():
+        preview = btn["text"].replace("\n", " ")[:40]
+        n = len(get_button_messages(btn))
+        msg += (
+            f"`#{btn['id']}` **{btn['name']}** (`{btn['style']}`) • "
+            f"{n} message{'s' if n != 1 else ''} — {preview}\n"
+        )
+    plain, entities = render_premium(msg)
+    entities = _apply_stored_button_entities(plain, entities, list_custom_buttons())
+    await event.reply(plain, formatting_entities=entities)
+
+
+
+@core.client.on(events.NewMessage(pattern=r"^/delbutton\s+(.+)$"))
+@admin_only
+async def del_button_slash(event):
+    ref = event.pattern_match.group(1).strip()
+    btn_id = resolve_custom_button(ref)
+    if btn_id is None:
+        return await reply_premium(event, f"⚠️ Button nahi mila: `{ref}`")
+    name = state.custom_buttons[btn_id]["name"]
+    delete_custom_button(btn_id)
+    await reply_premium(event, f"🗑 Button delete ho gaya: `{name}`")
+
+
+
+@core.client.on(events.NewMessage(pattern=r"^/restore"))
+@admin_only
+async def restore_slash(event):
+    if not event.is_reply:
+        return await reply_premium(event, "❌ Please reply to a `.json` backup file.")
+    rep = await event.get_reply_message()
+    if not rep.file or not (rep.file.name or "").endswith(".json"):
+        return await reply_premium(event, "❌ Invalid file format.")
+    path = await core.client.download_media(rep.media)
+    try:
+        with open(path, "r") as f:
+            data = json.load(f)
+        extra_adm = restore_from_dict(data)
+        await reply_premium(event, 
+            f"✅ **Restore Successful:** Loaded `{len(state.tracked_users)}` users and `{extra_adm}` extra admins."
+        )
+    except Exception as e:
+        await reply_premium(event, f"❌ Restore failed: {e}")
+    finally:
+        if os.path.exists(path):
+            os.remove(path)

@@ -32,6 +32,26 @@ os.chdir(_TMP)
 import bot  # noqa: E402
 
 
+# The bot was split from one 8,439-line bot.py into modules (2026-11-07,
+# branch modular-split). Source-scanning tests read every module, not
+# just bot.py, so the guardrails still cover the whole codebase.
+MODULE_FILES = [
+    "config.py", "state.py", "core.py", "emojis.py", "db.py", "ui.py",
+    "tickets.py", "buttons.py", "dashboard.py", "handlers.py", "admin.py",
+    "admin_router.py", "admin_slash.py", "chat.py", "bot.py",
+]
+
+
+def _read_all_sources(exclude=()):
+    parts = []
+    for name in MODULE_FILES:
+        if name in exclude:
+            continue
+        with open(os.path.join(REPO_ROOT, name), encoding="utf-8") as f:
+            parts.append(f.read())
+    return "\n".join(parts)
+
+
 def _signed_init_data(token, user, auth_date=None):
     pairs = {
         "auth_date": str(auth_date if auth_date is not None else int(time.time())),
@@ -84,8 +104,7 @@ class TestPureHelpers(unittest.TestCase):
 
 class TestForwardSystemRemoved(unittest.TestCase):
     def test_no_forward_system_strings(self):
-        with open(os.path.join(REPO_ROOT, "bot.py"), encoding="utf-8") as f:
-            src = f.read()
+        src = _read_all_sources()
         for dead in [
             "button_forwards",
             "button_msgs",
@@ -107,8 +126,7 @@ class TestForwardSystemRemoved(unittest.TestCase):
             self.assertNotIn(dead, src, f"leftover forward-system string: {dead}")
 
     def test_no_fake_accuracy_claims(self):
-        with open(os.path.join(REPO_ROOT, "bot.py"), encoding="utf-8") as f:
-            src = f.read()
+        src = _read_all_sources()
         for fake in ["99.4%", "99.6%", "99.8%", "SHA-256", "instant winning signals"]:
             self.assertNotIn(fake, src, f"leftover fake claim: {fake}")
 
@@ -740,8 +758,7 @@ class TestButtonStyleSystem(unittest.TestCase):
     def test_no_dot_emojis_in_any_button_label(self):
         import re
 
-        with open(os.path.join(REPO_ROOT, "bot.py"), encoding="utf-8") as f:
-            src = f.read()
+        src = _read_all_sources()
         found = 0
         for m in re.finditer(
             r'''(?:Button\.(?:inline|text|url)|ibtn|ubtn)\(\s*(?:f)?"([^"]*)"''',
@@ -767,8 +784,7 @@ class TestButtonStyleSystem(unittest.TestCase):
     def test_no_dot_emojis_in_reply_keyboard_patterns(self):
         import re
 
-        with open(os.path.join(REPO_ROOT, "bot.py"), encoding="utf-8") as f:
-            src = f.read()
+        src = _read_all_sources()
         for m in re.finditer(r'''pattern=r"([^"]*)"''', src):
             for dot in self.DOTS:
                 self.assertNotIn(dot, m.group(1), m.group(0))
@@ -811,8 +827,7 @@ class TestButtonStyleSystem(unittest.TestCase):
         # no longer a label at all.
         import re
 
-        with open(os.path.join(REPO_ROOT, "bot.py"), encoding="utf-8") as f:
-            src = f.read()
+        src = _read_all_sources()
         patterns = re.findall(r'''pattern=r"([^"]*)"''', src)
         labels = [
             btn.button.text for row in bot.get_admin_keyboard() for btn in row
@@ -905,8 +920,7 @@ class TestButtonStyleSystem(unittest.TestCase):
         # choice, an extra icon would be redundant).
         import re
 
-        with open(os.path.join(REPO_ROOT, "bot.py"), encoding="utf-8") as f:
-            src = f.read()
+        src = _read_all_sources()
         calls = 0
         for m in re.finditer(r"(?<!def )[ui]btn\(", src):
             line_no = src[: m.start()].count("\n")
@@ -919,8 +933,7 @@ class TestButtonStyleSystem(unittest.TestCase):
     def test_no_reply_keyboard_icons(self):
         import re
 
-        with open(os.path.join(REPO_ROOT, "bot.py"), encoding="utf-8") as f:
-            src = f.read()
+        src = _read_all_sources()
         self.assertIsNone(re.search(r"Button\.text\([^)]*icon=", src))
 
     def test_home_back_row_styles(self):
@@ -948,14 +961,11 @@ class TestPremiumEverywhere(unittest.TestCase):
     def test_all_plain_sends_go_through_premium_helpers(self):
         import re
 
-        with open(os.path.join(REPO_ROOT, "bot.py"), encoding="utf-8") as f:
-            src = f.read()
-        # Outside the helper definitions themselves, no raw event/client
-        # send may remain (except the one send_user_menu call that
-        # already passes formatting_entities= explicitly).
-        helper = src.index("async def reply_premium")
-        helper_end = src.index("def parse_admin_ids")
-        body = src[:helper] + src[helper_end:]
+        # Outside the premium-helper module itself (emojis.py, where the
+        # helpers live), no raw event/client send may remain (except the
+        # one send_user_menu call that already passes formatting_entities=
+        # explicitly).
+        body = _read_all_sources(exclude=("emojis.py",))
         raw = []
         for m in re.finditer(
             r"await (?:event\.(?:reply|respond|edit)|client\.send_message)\(",
@@ -1236,8 +1246,7 @@ class TestContactSupportRemoved(unittest.TestCase):
             pass
 
     def test_contact_support_is_message_button_not_keyboard(self):
-        with open(os.path.join(REPO_ROOT, "bot.py"), encoding="utf-8") as f:
-            src = f.read()
+        src = _read_all_sources()
         # Inline message button with the usr_support callback exists.
         self.assertIn('data=b"usr_support"', src)
         self.assertIn('"Contact Support"', src)
@@ -1249,8 +1258,7 @@ class TestContactSupportRemoved(unittest.TestCase):
         self.assertNotIn("contact_admin_handler", src)
 
     def test_send_user_menu_has_no_reply_keyboard(self):
-        with open(os.path.join(REPO_ROOT, "bot.py"), encoding="utf-8") as f:
-            src = f.read()
+        src = _read_all_sources()
         start = src.index("async def send_user_menu")
         end = src.index("async def send_welcome_sequence")
         body = src[start:end]
@@ -1890,13 +1898,12 @@ class TestMultiMessageButtons(unittest.TestCase):
         # The @client.on CallbackQuery decorator must sit directly
         # above admin_callback_router — helpers inserted between the
         # decorator and the router silently un-register the router.
-        with open(os.path.join(REPO_ROOT, "bot.py"), encoding="utf-8") as f:
-            src = f.read()
+        src = _read_all_sources()
         idx = src.index("async def admin_callback_router(event):")
         before = src[:idx].rstrip()
         self.assertTrue(
             before.endswith(
-                '@client.on(events.CallbackQuery(pattern=b"^adm_"))'
+                '@core.client.on(events.CallbackQuery(pattern=b"^adm_"))'
             )
         )
 
@@ -2698,8 +2705,7 @@ class TestHelpRemoved(unittest.TestCase):
 
     def test_no_help_handler_or_mention_in_bot(self):
         self.assertFalse(hasattr(bot, "help_cmd"))
-        with open(os.path.join(REPO_ROOT, "bot.py"), encoding="utf-8") as f:
-            src = f.read()
+        src = _read_all_sources()
         self.assertNotIn("/help", src)
         self.assertNotIn("help_cmd", src)
 

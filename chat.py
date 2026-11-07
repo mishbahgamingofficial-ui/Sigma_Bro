@@ -1,0 +1,178 @@
+"""Two-way chat & auto-reply (split from bot.py)."""
+
+import core
+import state
+from telethon import events
+from telethon.errors import UserIsBlockedError
+from telethon.tl.types import InputPeerUser
+import asyncio
+import re
+from db import increment_click, normalise_user_tier, save_user
+from emojis import PREMIUM_EMOJI, edit_premium, ibtn, reply_premium, send_premium
+from tickets import add_ticket_message, build_intercept_caption, create_ticket
+from ui import ADMIN_KB_LABELS, check_rate_limit
+
+
+
+
+# ------------------ TWO-WAY CHAT & AUTO-REPLY ------------------
+@core.client.on(events.NewMessage(incoming=True, func=lambda e: e.is_private))
+async def seamless_chat_handler(event):
+    if event.sender_id in state.banned_users or event.sender_id in state.admin_chat_state:
+        return
+
+    text = event.raw_text.strip().lower() if event.raw_text else ""
+
+    # Ignore admin commands & labels.
+    if text.startswith("/") or text in ADMIN_KB_LABELS:
+        return
+
+    if event.sender_id not in state.ADMIN_IDS:
+        if check_rate_limit(event.sender_id):
+            return
+        # --- USER TO ADMIN ---
+        # No Contact Support button anymore: a user's first DM opens
+        # the support session by itself, then the message is relayed.
+        if not state.user_chat_state.get(event.sender_id):
+            state.user_chat_state[event.sender_id] = True
+            increment_click("support")
+        if True:
+            bot_auto_replied = False
+            for kw, resp in state.auto_replies.items():
+                if kw in text:
+                    try:
+                        await send_premium(event.sender_id, resp)
+                        bot_auto_replied = True
+                        break
+                    except Exception:
+                        pass
+
+            # Support ticket: a first DM (or a DM after the last
+            # ticket was closed) opens a NEW ticket; a DM inside an
+            # open ticket reuses it. Every user message is stored.
+            ticket, _ = create_ticket(event.sender_id)
+            add_ticket_message(
+                ticket["id"], "user", event.raw_text or "(media)"
+            )
+
+            user = await event.get_sender()
+            name = user.first_name or "User"
+            tier = normalise_user_tier(state.user_meta.get(event.sender_id, {}))
+
+            caption = build_intercept_caption(
+                name,
+                event.sender_id,
+                tier,
+                bot_auto_replied,
+                event.raw_text or "",
+                ticket,
+            )
+
+            intercept_btns = [
+                [
+                    ibtn(
+                        "Quick Reply",
+                        data=f"adm_quickdm_{event.sender_id}".encode(), style="primary", icon=PREMIUM_EMOJI["mail"],
+                    ),
+                    ibtn(
+                        "Dossier",
+                        data=f"adm_dossier_{event.sender_id}".encode(),
+                        icon=PREMIUM_EMOJI["search"],
+                    ),
+                ],
+                [
+                    ibtn("Wipe Global", data=b"adm_wipemsg", style="danger", icon=PREMIUM_EMOJI["broom"]),
+                    ibtn(
+                        "Ban", data=f"adm_quickban_{event.sender_id}".encode(), style="danger",
+                        icon=PREMIUM_EMOJI["no_entry"],
+                    ),
+                ],
+                [
+                    ibtn(
+                        f"Close Ticket #{ticket['id']}",
+                        data=f"adm_close_ticket_{ticket['id']}".encode(),
+                        style="danger",
+                        icon=PREMIUM_EMOJI["lock"],
+                    ),
+                ],
+            ]
+
+            sent_admin_msgs = []
+            for admin_id in state.ADMIN_IDS:
+                try:
+                    sent_msg = await send_premium(
+                        admin_id, caption, file=event.media, buttons=intercept_btns
+                    )
+                    sent_admin_msgs.append((admin_id, sent_msg.id))
+                except Exception:
+                    pass
+
+            if sent_admin_msgs:
+                for adm_id, msg_id in sent_admin_msgs:
+                    state.admin_msg_map[(adm_id, msg_id)] = sent_admin_msgs
+
+            try:
+                if not bot_auto_replied:
+                    feedback_msg = await reply_premium(event, 
+                        "📡 `Routing message to VIP Concierge...`"
+                    )
+                    await asyncio.sleep(0.4)
+                    await edit_premium(feedback_msg, 
+                        "✨ **Delivered to Executive Support!** *An admin will reply shortly.*"
+                    )
+                    await asyncio.sleep(2.5)
+                    await feedback_msg.delete()
+            except Exception:
+                pass
+    else:
+        # --- ADMIN TO USER ---
+        if event.is_reply:
+            replied_msg = await event.get_reply_message()
+            replied_text = replied_msg.raw_text or ""
+
+            match = re.search(r"🆔 `(\d+)`", replied_text)
+            if match:
+                target_uid = int(match.group(1))
+                try:
+                    access_hash = state.tracked_users.get(target_uid, 0)
+                    peer = (
+                        InputPeerUser(target_uid, access_hash)
+                        if access_hash
+                        else target_uid
+                    )
+
+                    if event.raw_text:
+                        await send_premium(
+                            peer, event.raw_text, file=event.media
+                        )
+                    elif event.media:
+                        await send_premium(peer, file=event.media)
+
+                    # Store the admin reply on the user's ticket.
+                    admin_ticket, _ = create_ticket(target_uid)
+                    add_ticket_message(
+                        admin_ticket["id"],
+                        "admin",
+                        event.raw_text or "(media)",
+                    )
+
+                    state.user_chat_state[target_uid] = True
+                    admin_feedback = await reply_premium(event, "⚡ `Encrypting & dispatching...`")
+                    await asyncio.sleep(0.3)
+                    await admin_feedback.edit("✨ **Dispatched to User!**")
+                    await asyncio.sleep(2)
+                    try:
+                        await admin_feedback.delete()
+                    except Exception:
+                        pass
+
+                except UserIsBlockedError:
+                    state.blocked_users.add(target_uid)
+                    save_user(
+                        target_uid, state.tracked_users.get(target_uid, 0), blocked=True
+                    )
+                    await reply_premium(event, 
+                        "❌ `[Error] Transmission failed: User blocked the bot.`"
+                    )
+                except Exception as e:
+                    await reply_premium(event, f"❌ **Error:** `{e}`")
