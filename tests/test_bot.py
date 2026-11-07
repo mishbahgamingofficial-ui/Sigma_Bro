@@ -312,6 +312,26 @@ class TestPremiumEmojis(unittest.TestCase):
         self.assertEqual(bot.premium_entities_for("🎬 test"), [])
         self.assertEqual(bot.premium_entities_for("hello"), [])
 
+    def test_new_placeholders_render_premium(self):
+        # The 2026-11-07 expansion (all 24 sets): fire, rocket, lock,
+        # green/red status lights, gift, sparkles and brain all render
+        # as animated custom emojis now.
+        ents = bot.premium_entities_for("🔥 🚀 🔒 🟢 🔴 🎁 ✨ 🧠")
+        self.assertEqual(len(ents), 8)
+        self.assertEqual(
+            [e.document_id for e in ents],
+            [
+                5424972470023104089,  # 🔥 NewsEmoji
+                5195033767969839232,  # 🚀 FinanceEmoji
+                5296369303661067030,  # 🔒 NewsEmoji
+                5416081784641168838,  # 🟢 NewsEmoji
+                5411225014148014586,  # 🔴 NewsEmoji
+                5235826903490764103,  # 🎁 IslomjonAnimeEmoji
+                6334867575217850170,  # ✨ peachgomaemoji
+                5226639745106330551,  # 🧠 GameEmoji
+            ],
+        )
+
     def test_render_premium_keeps_markdown(self):
         plain, ents = bot.render_premium("👑 **DIAMOND VIP** and `code`")
         self.assertEqual(plain, "👑 DIAMOND VIP and code")
@@ -374,9 +394,12 @@ class TestButtonStyleSystem(unittest.TestCase):
 
     DOTS = {"🟢", "🔴", "🟡", "🔵", "🟣", "⚫", "⚪"}
 
-    # The verified premium custom-emoji set, copied from VerifyHub's
-    # bot.py (each ID verified with getCustomEmojiStickers 2026-11-06).
-    # Sigma_Bro must never invent an ID outside this set.
+    # The verified premium custom-emoji set. ORIGINAL_34 came from
+    # VerifyHub's bot.py (each ID verified with getCustomEmojiStickers
+    # 2026-11-06). NEW_38 were resolved 2026-11-07 from all 24
+    # user-supplied sets via getStickerSet + getCustomEmojiStickers
+    # (see tests/emoji_sets.json). Sigma_Bro must never invent an ID
+    # outside these two dicts.
     VERIFIED_PREMIUM_IDS = {
         "crown": 6052853159204757225,
         "chart": 5190806721286657692,
@@ -412,6 +435,46 @@ class TestButtonStyleSystem(unittest.TestCase):
         "mail": 5316899676832670505,
         "white_circle": 5418106131576789858,
         "new": 5317044902561849319,
+    }
+    NEW_PREMIUM_IDS = {
+        "stopwatch": 5382194935057372936,
+        "sparkles": 6334867575217850170,
+        "minus": 6069122040055471376,
+        "seedling": 5366350371205695465,
+        "gift": 5235826903490764103,
+        "party": 5461151367559141950,
+        "medal": 5229045747130843073,
+        "headphone": 5436366434143843798,
+        "palette": 5197444326954650210,
+        "home": 5416041192905265756,
+        "label": 5240228673738527951,
+        "eye": 5228822494730797152,
+        "point_right": 5463392464314315076,
+        "person": 6055124668623365116,
+        "ghost": 5239975081689498076,
+        "bulb": 5262844652964303985,
+        "package": 5463172695132745432,
+        "speaker": 5318799366637494428,
+        "battery": 5454125707300978880,
+        "lock_key": 5350619413533958825,
+        "key": 6176966310920983412,
+        "lock": 5296369303661067030,
+        "unlock": 5465443379917629504,
+        "link": 5271604874419647061,
+        "numbers": 5211007082056138654,
+        "fire": 5424972470023104089,
+        "red_circle": 5411225014148014586,
+        "frame": 5262517101578443800,
+        "trash": 5445267414562389170,
+        "rocket": 5195033767969839232,
+        "no_entry": 5240241223632954241,
+        "stop": 5438372364259702287,
+        "tools": 5462921117423384478,
+        "green_circle": 5416081784641168838,
+        "robot": 5436015659869812817,
+        "bronze": 5453902265922376865,
+        "brain": 5226639745106330551,
+        "broom": 5039751080808809534,
     }
 
     def test_style_map(self):
@@ -485,27 +548,59 @@ class TestButtonStyleSystem(unittest.TestCase):
             for dot in self.DOTS:
                 self.assertNotIn(dot, m.group(1), m.group(0))
 
-    def test_admin_keyboard_labels_are_plain(self):
+    def test_admin_keyboard_labels_have_unicode_emojis(self):
+        # Reply keyboards cannot carry premium custom emojis or
+        # colours in Telegram, so the labels carry a Unicode emoji in
+        # the text instead — never the coloured dots (removed 2d96936).
         labels = [
             btn.button.text for row in bot.get_admin_keyboard() for btn in row
         ]
         self.assertEqual(
             labels,
             [
-                "Stats", "Status",
-                "Broadcast", "Send Message",
-                "Set Sequence", "Menu & Banner",
-                "Force Join", "Auto-Replies",
-                "Manage Admins", "Find User",
-                "Anim Theme", "Maintenance",
-                "Backup", "Restore",
-                "Toggle Welcome", "Cleanup",
+                "📊 Stats", "📈 Status",
+                "📣 Broadcast", "✉️ Send Message",
+                "🎬 Set Sequence", "🖼️ Menu & Banner",
+                "🔗 Force Join", "💬 Auto-Replies",
+                "👑 Manage Admins", "🔍 Find User",
+                "🎨 Anim Theme", "🛠️ Maintenance",
+                "💾 Backup", "🔄 Restore",
+                "👋 Toggle Welcome", "🧹 Cleanup",
             ],
         )
         for label in labels:
             self.assertFalse(
                 any(dot in label for dot in self.DOTS), label
             )
+            # Every label is "<emoji> <words>": first token is a
+            # non-ASCII emoji, the rest is the plain label text.
+            emoji, _, words = label.partition(" ")
+            self.assertTrue(emoji and not emoji.isascii(), label)
+            self.assertTrue(words and words[0].isalpha(), label)
+
+    def test_keyboard_labels_dispatch(self):
+        # Every reply-keyboard label (admin keyboard + Contact Support)
+        # must still dispatch: its lowercased form is in
+        # ADMIN_KB_LABELS and some NewMessage pattern in bot.py matches
+        # the exact tapped text (Contact Support is matched by a
+        # substring check instead of a pattern).
+        import re
+
+        with open(os.path.join(REPO_ROOT, "bot.py"), encoding="utf-8") as f:
+            src = f.read()
+        patterns = re.findall(r'''pattern=r"([^"]*)"''', src)
+        labels = [
+            btn.button.text for row in bot.get_admin_keyboard() for btn in row
+        ] + ["🎧 Contact Support"]
+        for label in labels:
+            self.assertIn(label.lower(), bot.ADMIN_KB_LABELS, label)
+            if "contact support" in label.lower():
+                self.assertIn('"contact support" in', src)
+                continue
+            matched = any(
+                re.search(p, label) for p in patterns
+            )
+            self.assertTrue(matched, f"no handler pattern matches {label!r}")
 
     def test_admin_kb_labels_set(self):
         for label in bot.ADMIN_KB_LABELS:
@@ -514,6 +609,11 @@ class TestButtonStyleSystem(unittest.TestCase):
             )
         self.assertIn("manage admins", bot.ADMIN_KB_LABELS)
         self.assertIn("stats", bot.ADMIN_KB_LABELS)
+        # Emoji-prefixed (tapped) forms must be present too, or the
+        # admin-chat-state guard would swallow keyboard taps as input.
+        self.assertIn("👑 manage admins", bot.ADMIN_KB_LABELS)
+        self.assertIn("📊 stats", bot.ADMIN_KB_LABELS)
+        self.assertIn("🎧 contact support", bot.ADMIN_KB_LABELS)
 
     def test_inline_hub_buttons_have_valid_styles_and_real_icons(self):
         for row in bot.get_admin_inline_hub():
@@ -535,7 +635,55 @@ class TestButtonStyleSystem(unittest.TestCase):
                     self.assertNotIn(dot, btn.text, btn.text)
 
     def test_premium_map_is_exactly_the_verified_set(self):
-        self.assertEqual(bot.PREMIUM_EMOJI, self.VERIFIED_PREMIUM_IDS)
+        self.assertEqual(
+            bot.PREMIUM_EMOJI,
+            {**self.VERIFIED_PREMIUM_IDS, **self.NEW_PREMIUM_IDS},
+        )
+        # No invented IDs: every document_id must come from one of the
+        # 24 sets resolved live via getStickerSet (tests/emoji_sets.json).
+        with open(
+            os.path.join(REPO_ROOT, "tests", "emoji_sets.json"),
+            encoding="utf-8",
+        ) as f:
+            resolved = json.load(f)
+        self.assertEqual(len(resolved["resolved_sets"]), 24)
+        self.assertEqual(resolved["unresolved_sets"], {})
+        all_ids = {
+            cid
+            for per_set in resolved["sets"].values()
+            for cid in per_set.values()
+        }
+        for name, doc_id in bot.PREMIUM_EMOJI.items():
+            self.assertIn(str(doc_id), all_ids, name)
+
+    def test_all_inline_buttons_carry_premium_icons(self):
+        # Runtime check on the payloads we can build without a client:
+        # every inline button has a premium icon from the map.
+        payloads = [
+            bot.get_admin_inline_hub(),
+            bot.build_theme_studio_payload()[1],
+            [bot.HOME_BACK_ROW],
+            bot.CANCEL_BTN,
+        ]
+        count = 0
+        for rows in payloads:
+            for row in rows:
+                for btn in row:
+                    self.assertIsNotNone(btn.style, btn.text)
+                    self.assertIn(
+                        btn.style.icon, bot.PREMIUM_EMOJI.values(), btn.text
+                    )
+                    count += 1
+        self.assertGreater(count, 15)
+        # Source check: every ibtn(/ubtn( call site carries one icon=
+        # (excluding the two helper definitions themselves).
+        import re
+
+        with open(os.path.join(REPO_ROOT, "bot.py"), encoding="utf-8") as f:
+            src = f.read()
+        calls = len(re.findall(r"(?<!def )[ui]btn\(", src))
+        icons = len(re.findall(r"icon=PREMIUM_EMOJI\[", src))
+        self.assertEqual(icons, calls, "every inline/URL button needs one icon")
 
     def test_no_reply_keyboard_icons(self):
         import re

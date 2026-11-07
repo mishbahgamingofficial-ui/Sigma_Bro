@@ -73,15 +73,19 @@ START_TIME = time.time()
 # - The Unicode character next to each ID is the FALLBACK: it stays in
 #   the message text, so if Telegram cannot render the custom emoji the
 #   plain Unicode emoji still shows and nothing ever looks blank.
-# - Reply-keyboard buttons (Button.text) stay plain text, no icons, no
-#   colour dots: the Bot API offers icon_custom_emoji_id for inline
-#   buttons only, and VerifyHub likewise kept reply keyboards plain.
+# - Reply-keyboard buttons (Button.text) carry a UNICODE emoji in the
+#   label text (added 2026-11-07, user request) — Telegram offers NO
+#   premium custom-emoji icons and NO colours on reply keyboards, so
+#   they stay Unicode, and never the coloured dots (removed 2d96936).
+#   Inline buttons keep real style= colours + premium icon=.
 # - Every user-facing message send goes through reply_premium /
 #   respond_premium / edit_premium / send_premium below, so the premium
 #   (animated) custom emojis render everywhere in message text too.
-#   Emojis with no premium version in VerifyHub's sets (🟢 🔴 🔒 🚫 ✨
-#   and friends) stay Unicode in message text — they are status lights,
-#   not button dots, and no animated version of them exists.
+#   Emojis with no premium version in ANY of the 24 resolved sets
+#   (⚙ 🎬 🆔 💾 📁 📅 📋 📡 📨 📭 🔁 🔹 🕒 🕵 🪪 ✖️ ↩️ ⌨️ and
+#   friends) stay Unicode in message text. The 🟢/🔴 status lights
+#   now DO have animated premium versions (NewsEmoji), so they render
+#   animated in message text too — they are status lights, not dots.
 PREMIUM_EMOJI: dict[str, int] = {
     "crown": 6052853159204757225,      # 👑 emoji_H_M_by_TgEmodziBot
     "chart": 5190806721286657692,      # 📊 FinanceEmoji
@@ -117,12 +121,54 @@ PREMIUM_EMOJI: dict[str, int] = {
     "mail": 5316899676832670505,       # 📩 Decoration_Pack2
     "white_circle": 5418106131576789858,  # ⚪ IslomjonAnimeEmoji
     "new": 5317044902561849319,        # 🆕 Decoration_Pack2
+    # --- Added 2026-11-07: all 24 user-supplied sets resolved via
+    # getStickerSet, every ID verified with getCustomEmojiStickers.
+    # Animated first where a set offered one; static/video only where
+    # no animated version exists (minus: static, speaker: video).
+    "stopwatch": 5382194935057372936,  # ⏱ FinanceEmoji (animated)
+    "sparkles": 6334867575217850170,   # ✨ peachgomaemoji (animated)
+    "minus": 6069122040055471376,      # ➖ emoji_H_M_by_TgEmodziBot (static)
+    "seedling": 5366350371205695465,   # 🌱 AttractivePack (animated)
+    "gift": 5235826903490764103,       # 🎁 IslomjonAnimeEmoji (animated)
+    "party": 5461151367559141950,      # 🎉 NewsEmoji (animated)
+    "medal": 5229045747130843073,      # 🎖 GameEmoji (animated)
+    "headphone": 5436366434143843798,  # 🎧 VariousAnimations (animated)
+    "palette": 5197444326954650210,    # 🎨 Round_Pack (animated)
+    "home": 5416041192905265756,       # 🏠 NewsEmoji (animated)
+    "label": 5240228673738527951,      # 🏷 FinanceEmoji (animated)
+    "eye": 5228822494730797152,        # 👁 GameEmoji (animated)
+    "point_right": 5463392464314315076,  # 👉 GameEmoji (animated)
+    "person": 6055124668623365116,     # 👤 PraveshOp (animated)
+    "ghost": 5239975081689498076,      # 👻 IslomjonAnimeEmoji (animated)
+    "bulb": 5262844652964303985,       # 💡 FinanceEmoji (animated)
+    "package": 5463172695132745432,    # 📦 GameEmoji (animated)
+    "speaker": 5318799366637494428,    # 🔊 Decoration_Pack2 (video)
+    "battery": 5454125707300978880,    # 🔋 GameEmoji (animated)
+    "lock_key": 5350619413533958825,   # 🔐 IslomjonAnimeEmoji (animated)
+    "key": 6176966310920983412,        # 🔑 DSPSIR_by_TgEmojis_bot (animated)
+    "lock": 5296369303661067030,       # 🔒 NewsEmoji (animated)
+    "unlock": 5465443379917629504,     # 🔓 GameEmoji (animated)
+    "link": 5271604874419647061,       # 🔗 NewsEmoji (animated)
+    "numbers": 5211007082056138654,    # 🔢 AttractivePack (animated)
+    "fire": 5424972470023104089,       # 🔥 NewsEmoji (animated)
+    "red_circle": 5411225014148014586,  # 🔴 NewsEmoji (animated)
+    "frame": 5262517101578443800,      # 🖼 FinanceEmoji (animated)
+    "trash": 5445267414562389170,      # 🗑 NewsEmoji (animated)
+    "rocket": 5195033767969839232,     # 🚀 FinanceEmoji (animated)
+    "no_entry": 5240241223632954241,   # 🚫 NewsEmoji (animated)
+    "stop": 5438372364259702287,       # 🛑 VariousAnimations (animated)
+    "tools": 5462921117423384478,      # 🛠 GameEmoji (animated)
+    "green_circle": 5416081784641168838,  # 🟢 NewsEmoji (animated)
+    "robot": 5436015659869812817,      # 🤖 VariousAnimations (animated)
+    "bronze": 5453902265922376865,     # 🥉 NewsEmoji (animated)
+    "brain": 5226639745106330551,      # 🧠 GameEmoji (animated)
+    "broom": 5039751080808809534,      # 🧹 Udif7rr7_by_fStikBot (animated)
 }
 
 # Unicode placeholder (base character, without any variation selector)
-# -> premium emoji name. Emojis with no premium version in any of
-# VerifyHub's sets (✖️ ↩️ 📋 🔁 📅 🌱 🎬 🖼️ 🔒 🤖 🛠 👁 🆔 🎖 🔗 🎁 🚀
-# 🕵️ 🚫 🔴 🟢 ✨ and friends) are simply absent here and stay Unicode.
+# -> premium emoji name. Emojis with no premium version in any of the
+# 24 resolved sets (✖️ ↩️ 📋 🔁 📅 🎬 🆔 💾 📁 📡 📨 📭 🔹 🕒 🕵 🪪 ⚙️
+# and friends) are simply absent here and stay Unicode.
 PREMIUM_PLACEHOLDERS: dict[str, str] = {
     "👑": "crown",
     "📊": "chart",
@@ -158,6 +204,44 @@ PREMIUM_PLACEHOLDERS: dict[str, str] = {
     "📩": "mail",
     "⚪": "white_circle",
     "🆕": "new",
+    "⏱": "stopwatch",
+    "✨": "sparkles",
+    "➖": "minus",
+    "🌱": "seedling",
+    "🎁": "gift",
+    "🎉": "party",
+    "🎖": "medal",
+    "🎧": "headphone",
+    "🎨": "palette",
+    "🏠": "home",
+    "🏷": "label",
+    "👁": "eye",
+    "👉": "point_right",
+    "👤": "person",
+    "👻": "ghost",
+    "💡": "bulb",
+    "📦": "package",
+    "🔊": "speaker",
+    "🔋": "battery",
+    "🔐": "lock_key",
+    "🔑": "key",
+    "🔒": "lock",
+    "🔓": "unlock",
+    "🔗": "link",
+    "🔢": "numbers",
+    "🔥": "fire",
+    "🔴": "red_circle",
+    "🖼": "frame",
+    "🗑": "trash",
+    "🚀": "rocket",
+    "🚫": "no_entry",
+    "🛑": "stop",
+    "🛠": "tools",
+    "🟢": "green_circle",
+    "🤖": "robot",
+    "🥉": "bronze",
+    "🧠": "brain",
+    "🧹": "broom",
 }
 
 
@@ -331,22 +415,31 @@ auto_replies: dict[str, str] = {}
 admin_msg_map: dict[tuple, list] = {}
 rate_limit_bucket: dict[int, list[float]] = {}  # Anti-flood tracking
 
+# Bare labels (typed) + emoji-prefixed labels (tapped on the reply
+# keyboard, which now carries a Unicode emoji per button). Both must
+# stay in sync with get_admin_keyboard() / send_user_menu().
 ADMIN_KB_LABELS = {
     "stats", "status", "broadcast", "send message",
     "set sequence", "menu & banner",
     "force join", "auto-replies", "manage admins", "toggle welcome",
     "backup", "restore", "cleanup", "find user", "maintenance",
-    "anim theme", "panel", "menu", "admin"
+    "anim theme", "panel", "menu", "admin",
+    "📊 stats", "📈 status", "📣 broadcast", "✉️ send message",
+    "🎬 set sequence", "🖼️ menu & banner",
+    "🔗 force join", "💬 auto-replies", "👑 manage admins",
+    "👋 toggle welcome",
+    "💾 backup", "🔄 restore", "🧹 cleanup", "🔍 find user",
+    "🛠️ maintenance", "🎨 anim theme", "🎧 contact support",
 }
 
 HOME_BACK_ROW = [
     ibtn("Console Home", data=b"adm_home", icon=PREMIUM_EMOJI["left"]),
-    ibtn("Dismiss", data=b"adm_cancel"),
+    ibtn("Dismiss", data=b"adm_cancel", icon=PREMIUM_EMOJI["cross"]),
 ]
 CANCEL_BTN = [
     [
         ibtn("Back to Console", data=b"adm_home", icon=PREMIUM_EMOJI["left"]),
-        ibtn("Cancel", data=b"adm_cancel"),
+        ibtn("Cancel", data=b"adm_cancel", icon=PREMIUM_EMOJI["cross"]),
     ]
 ]
 SPINNER_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
@@ -1071,14 +1164,14 @@ def admin_only(func):
 
 def get_admin_keyboard():
     return [
-        [Button.text("Stats", resize=True), Button.text("Status", resize=True)],
-        [Button.text("Broadcast", resize=True), Button.text("Send Message", resize=True)],
-        [Button.text("Set Sequence", resize=True), Button.text("Menu & Banner", resize=True)],
-        [Button.text("Force Join", resize=True), Button.text("Auto-Replies", resize=True)],
-        [Button.text("Manage Admins", resize=True), Button.text("Find User", resize=True)],
-        [Button.text("Anim Theme", resize=True), Button.text("Maintenance", resize=True)],
-        [Button.text("Backup", resize=True), Button.text("Restore", resize=True)],
-        [Button.text("Toggle Welcome", resize=True), Button.text("Cleanup", resize=True)],
+        [Button.text("📊 Stats", resize=True), Button.text("📈 Status", resize=True)],
+        [Button.text("📣 Broadcast", resize=True), Button.text("✉️ Send Message", resize=True)],
+        [Button.text("🎬 Set Sequence", resize=True), Button.text("🖼️ Menu & Banner", resize=True)],
+        [Button.text("🔗 Force Join", resize=True), Button.text("💬 Auto-Replies", resize=True)],
+        [Button.text("👑 Manage Admins", resize=True), Button.text("🔍 Find User", resize=True)],
+        [Button.text("🎨 Anim Theme", resize=True), Button.text("🛠️ Maintenance", resize=True)],
+        [Button.text("💾 Backup", resize=True), Button.text("🔄 Restore", resize=True)],
+        [Button.text("👋 Toggle Welcome", resize=True), Button.text("🧹 Cleanup", resize=True)],
     ]
 
 
@@ -1090,20 +1183,21 @@ def get_admin_inline_hub():
             ibtn("Broadcast Hub", data=b"adm_open_bc", style="success", icon=PREMIUM_EMOJI["megaphone"]),
         ],
         [
-            ibtn("Theme Studio", data=b"adm_open_theme"),
-            ibtn("Menu & Banner", data=b"adm_open_mb"),
+            ibtn("Theme Studio", data=b"adm_open_theme", icon=PREMIUM_EMOJI["palette"]),
+            ibtn("Menu & Banner", data=b"adm_open_mb", icon=PREMIUM_EMOJI["frame"]),
         ],
         [
-            ibtn("Force Join", data=b"adm_open_fj"),
-            ibtn("Auto-Replies", data=b"adm_open_ar"),
+            ibtn("Force Join", data=b"adm_open_fj", icon=PREMIUM_EMOJI["link"]),
+            ibtn("Auto-Replies", data=b"adm_open_ar", icon=PREMIUM_EMOJI["chat"]),
         ],
         [
             ibtn(
                 f"Maintenance: {'ON' if maintenance_mode else 'OFF'}",
                 data=b"adm_toggle_maint_inline",
                 style="danger" if maintenance_mode else "success",
+                icon=PREMIUM_EMOJI["tools"],
             ),
-            ibtn("User Preview", data=b"adm_mb_preview"),
+            ibtn("User Preview", data=b"adm_mb_preview", icon=PREMIUM_EMOJI["eye"]),
         ],
     ]
 
@@ -1168,12 +1262,13 @@ async def send_force_join_prompt(event):
                         f"Join VIP Channel #{idx} (@{clean_ch})",
                         f"https://t.me/{clean_ch}",
                         style="success",
+                        icon=PREMIUM_EMOJI["link"],
                     )
                 ]
             )
 
     btns.append(
-        [ibtn("Verify & Unlock VIP Access", data=b"usr_verify", style="success")]
+        [ibtn("Verify & Unlock VIP Access", data=b"usr_verify", style="success", icon=PREMIUM_EMOJI["check"])]
     )
     joined_count = len(force_channels) - len(missing)
     pct = int((joined_count / max(1, len(force_channels))) * 100)
@@ -1238,8 +1333,8 @@ async def notify_admins_new_user(user, referred_by: int = 0):
     btns = [
         [
             ibtn("Quick DM", data=f"adm_quickdm_{user.id}".encode(), style="primary", icon=PREMIUM_EMOJI["mail"]),
-            ibtn("Dossier", data=f"adm_dossier_{user.id}".encode()),
-            ibtn("Ban", data=f"adm_quickban_{user.id}".encode(), style="danger"),
+            ibtn("Dossier", data=f"adm_dossier_{user.id}".encode(), icon=PREMIUM_EMOJI["search"]),
+            ibtn("Ban", data=f"adm_quickban_{user.id}".encode(), style="danger", icon=PREMIUM_EMOJI["no_entry"]),
         ]
     ]
     for admin_id in ADMIN_IDS:
@@ -1260,7 +1355,7 @@ async def send_user_menu(entity):
     # buttons are gone — they only forwarded admin-configured files.
     # The menu is now just Contact Support; VIP lives under /vip.
     btns = [
-        [Button.text("Contact Support", resize=True)],
+        [Button.text("🎧 Contact Support", resize=True)],
     ]
     try:
         safe_text = user_menu_text or "👇"
@@ -1529,7 +1624,7 @@ def build_vip_lounge_card(uid: int) -> tuple[str, list]:
         f"🎁 *Invite 5 friends using the button below to unlock **👑 DIAMOND VIP** priority access & instant support!*"
     )
     btns = [
-        [ubtn("Share Invite Link with Friends", share_url, style="primary")],
+        [ubtn("Share Invite Link with Friends", share_url, style="primary", icon=PREMIUM_EMOJI["gift"])],
         [ibtn("Top VIP Leaderboard", data=b"usr_vip_leaderboard", style="primary", icon=PREMIUM_EMOJI["trophy"])],
     ]
     return text, btns
@@ -1636,7 +1731,7 @@ async def contact_admin_handler(event):
 
     end_chat_btn = [
         [ibtn("View My VIP Card", data=b"usr_vip_back", style="primary", icon=PREMIUM_EMOJI["diamond"])],
-        [ibtn("Close Support Session", data=b"usr_end_support", style="danger")],
+        [ibtn("Close Support Session", data=b"usr_end_support", style="danger", icon=PREMIUM_EMOJI["cross"])],
     ]
     await reply_premium(
         event,
@@ -1710,7 +1805,7 @@ def build_stats_payload() -> tuple[str, list]:
     return msg, btns
 
 
-@client.on(events.NewMessage(pattern=r"^(/stats|Stats)$"))
+@client.on(events.NewMessage(pattern=r"^(?:📊 )?(/stats|Stats)$"))
 @admin_only
 async def stats_btn_handler(event):
     admin_chat_state.pop(event.sender_id, None)
@@ -1723,7 +1818,7 @@ async def stats_btn_handler(event):
     await edit_premium(scan_msg, msg, buttons=btns)
 
 
-@client.on(events.NewMessage(pattern=r"^(/status|Status)$"))
+@client.on(events.NewMessage(pattern=r"^(?:📈 )?(/status|Status)$"))
 @admin_only
 async def status_btn_handler(event):
     admin_chat_state.pop(event.sender_id, None)
@@ -1766,6 +1861,7 @@ def build_theme_studio_payload() -> tuple[str, list]:
                 f"{'👑 ' if anim_style == 'royal_gold' else ''}Royal Gold (Luxury)",
                 data=b"adm_theme_royal_gold",
                 style="success" if anim_style == "royal_gold" else None,
+                icon=PREMIUM_EMOJI["crown"],
             )
         ],
         [
@@ -1773,11 +1869,13 @@ def build_theme_studio_payload() -> tuple[str, list]:
                 f"{'✅ ' if anim_style == 'cyberpunk' else ''}Cyberpunk",
                 data=b"adm_theme_cyberpunk",
                 style="success" if anim_style == "cyberpunk" else None,
+                icon=PREMIUM_EMOJI["robot"],
             ),
             ibtn(
                 f"{'✅ ' if anim_style == 'matrix' else ''}Matrix Code",
                 data=b"adm_theme_matrix",
                 style="success" if anim_style == "matrix" else None,
+                icon=PREMIUM_EMOJI["numbers"],
             ),
         ],
         [
@@ -1785,11 +1883,13 @@ def build_theme_studio_payload() -> tuple[str, list]:
                 f"{'✅ ' if anim_style == 'quantum' else ''}Quantum AI",
                 data=b"adm_theme_quantum",
                 style="success" if anim_style == "quantum" else None,
+                icon=PREMIUM_EMOJI["sparkles"],
             ),
             ibtn(
                 f"{'✅ ' if anim_style == 'stealth' else ''}Stealth (Instant)",
                 data=b"adm_theme_stealth",
                 style="success" if anim_style == "stealth" else None,
+                icon=PREMIUM_EMOJI["ghost"],
             ),
         ],
         HOME_BACK_ROW,
@@ -1808,7 +1908,7 @@ def build_theme_studio_payload() -> tuple[str, list]:
     return text, btns
 
 
-@client.on(events.NewMessage(pattern=r"^Anim Theme$"))
+@client.on(events.NewMessage(pattern=r"^(?:🎨 )?Anim Theme$"))
 @admin_only
 async def anim_theme_menu_btn(event):
     admin_chat_state.pop(event.sender_id, None)
@@ -1816,7 +1916,7 @@ async def anim_theme_menu_btn(event):
     await reply_premium(event, text, buttons=btns)
 
 
-@client.on(events.NewMessage(pattern=r"^Maintenance$"))
+@client.on(events.NewMessage(pattern=r"^(?:🛠️ )?Maintenance$"))
 @admin_only
 async def maintenance_toggle_btn(event):
     global maintenance_mode
@@ -1833,7 +1933,7 @@ async def maintenance_toggle_btn(event):
     )
 
 
-@client.on(events.NewMessage(pattern=r"^(/togglewelcome|Toggle Welcome)$"))
+@client.on(events.NewMessage(pattern=r"^(?:👋 )?(/togglewelcome|Toggle Welcome)$"))
 @admin_only
 async def toggle_welcome_btn(event):
     global welcome_enabled
@@ -1846,7 +1946,7 @@ async def toggle_welcome_btn(event):
     )
 
 
-@client.on(events.NewMessage(pattern=r"^(/cleanup|Cleanup)$"))
+@client.on(events.NewMessage(pattern=r"^(?:🧹 )?(/cleanup|Cleanup)$"))
 @admin_only
 async def cleanup_btn(event):
     admin_chat_state.pop(event.sender_id, None)
@@ -1872,7 +1972,7 @@ async def cleanup_btn(event):
     )
 
 
-@client.on(events.NewMessage(pattern=r"^(/backup|Backup)$"))
+@client.on(events.NewMessage(pattern=r"^(?:💾 )?(/backup|Backup)$"))
 @admin_only
 async def backup_btn(event):
     admin_chat_state.pop(event.sender_id, None)
@@ -1926,7 +2026,7 @@ async def backup_btn(event):
 
 
 # --- 🔍 FIND USER (VIP DOSSIER) ---
-@client.on(events.NewMessage(pattern=r"^Find User$"))
+@client.on(events.NewMessage(pattern=r"^(?:🔍 )?Find User$"))
 @admin_only
 async def find_user_btn(event):
     admin_id = event.sender_id
@@ -1942,9 +2042,9 @@ async def find_user_btn(event):
 def build_broadcast_hub_payload() -> tuple[str, list]:
     active_targets = len(tracked_users) - len(blocked_users)
     btns = [
-        [ibtn("Standard Broadcast (Live Radar)", data=b"adm_bc_normal", style="success")],
+        [ibtn("Standard Broadcast (Live Radar)", data=b"adm_bc_normal", style="success", icon=PREMIUM_EMOJI["megaphone"])],
         [ibtn("Broadcast + Auto-Pin Message", data=b"adm_bc_pin", style="success", icon=PREMIUM_EMOJI["pin"])],
-        [ibtn("Scheduled Timer Broadcast", data=b"adm_bc_sched", style="success")],
+        [ibtn("Scheduled Timer Broadcast", data=b"adm_bc_sched", style="success", icon=PREMIUM_EMOJI["stopwatch"])],
         HOME_BACK_ROW,
     ]
     text = (
@@ -1959,7 +2059,7 @@ def build_broadcast_hub_payload() -> tuple[str, list]:
     return text, btns
 
 
-@client.on(events.NewMessage(pattern=r"^Broadcast$"))
+@client.on(events.NewMessage(pattern=r"^(?:📣 )?Broadcast$"))
 @admin_only
 async def broadcast_menu_btn(event):
     admin_chat_state.pop(event.sender_id, None)
@@ -1968,7 +2068,7 @@ async def broadcast_menu_btn(event):
 
 
 # --- 2. INTERACTIVE SEND DM ---
-@client.on(events.NewMessage(pattern=r"^Send Message$"))
+@client.on(events.NewMessage(pattern=r"^(?:✉️ )?Send Message$"))
 @admin_only
 async def send_dm_btn(event):
     admin_id = event.sender_id
@@ -1985,7 +2085,7 @@ async def send_dm_btn(event):
 
 
 # --- 3. INTERACTIVE WELCOME SEQUENCE MENU ---
-@client.on(events.NewMessage(pattern=r"^Set Sequence$"))
+@client.on(events.NewMessage(pattern=r"^(?:🎬 )?Set Sequence$"))
 @admin_only
 async def sequence_menu_btn(event):
     admin_chat_state.pop(event.sender_id, None)
@@ -1994,20 +2094,20 @@ async def sequence_menu_btn(event):
     )
     btns = [
         [
-            ibtn("Step 1", data=b"adm_seq_set_1", style="success"),
-            ibtn("Step 2", data=b"adm_seq_set_2", style="success"),
-            ibtn("Step 3", data=b"adm_seq_set_3", style="success"),
+            ibtn("Step 1", data=b"adm_seq_set_1", style="success", icon=PREMIUM_EMOJI["numbers"]),
+            ibtn("Step 2", data=b"adm_seq_set_2", style="success", icon=PREMIUM_EMOJI["numbers"]),
+            ibtn("Step 3", data=b"adm_seq_set_3", style="success", icon=PREMIUM_EMOJI["numbers"]),
         ],
         [
-            ibtn("Step 4", data=b"adm_seq_set_4", style="success"),
-            ibtn("Step 5", data=b"adm_seq_set_5", style="success"),
+            ibtn("Step 4", data=b"adm_seq_set_4", style="success", icon=PREMIUM_EMOJI["numbers"]),
+            ibtn("Step 5", data=b"adm_seq_set_5", style="success", icon=PREMIUM_EMOJI["numbers"]),
         ],
         [
-            ibtn("Del 1", data=b"adm_seq_del_1", style="danger"),
-            ibtn("Del 2", data=b"adm_seq_del_2", style="danger"),
-            ibtn("Del 3", data=b"adm_seq_del_3", style="danger"),
+            ibtn("Del 1", data=b"adm_seq_del_1", style="danger", icon=PREMIUM_EMOJI["trash"]),
+            ibtn("Del 2", data=b"adm_seq_del_2", style="danger", icon=PREMIUM_EMOJI["trash"]),
+            ibtn("Del 3", data=b"adm_seq_del_3", style="danger", icon=PREMIUM_EMOJI["trash"]),
         ],
-        [ibtn("Wipe ALL Welcome Steps", data=b"adm_seq_del_all", style="danger")],
+        [ibtn("Wipe ALL Welcome Steps", data=b"adm_seq_del_all", style="danger", icon=PREMIUM_EMOJI["broom"])],
         HOME_BACK_ROW,
     ]
     await reply_premium(event, 
@@ -2023,15 +2123,15 @@ def build_menu_banner_payload() -> tuple[str, list]:
     b_stat = "🟢 Active" if banner_config.get("msg_id") else "🔴 Not Set"
     anim_stat = f"🟢 {anim_style.upper()}" if animations_enabled else "🔴 OFF"
     btns = [
-        [ibtn("Edit Menu Prompt Text", data=b"adm_mb_text")],
+        [ibtn("Edit Menu Prompt Text", data=b"adm_mb_text", icon=PREMIUM_EMOJI["write"])],
         [
-            ibtn("Upload Banner Media", data=b"adm_mb_setbanner", style="success"),
-            ibtn("Remove Banner", data=b"adm_mb_delbanner", style="danger"),
+            ibtn("Upload Banner Media", data=b"adm_mb_setbanner", style="success", icon=PREMIUM_EMOJI["frame"]),
+            ibtn("Remove Banner", data=b"adm_mb_delbanner", style="danger", icon=PREMIUM_EMOJI["trash"]),
         ],
-        [ibtn("Change Support @Handle", data=b"adm_mb_support")],
+        [ibtn("Change Support @Handle", data=b"adm_mb_support", icon=PREMIUM_EMOJI["chat"])],
         [
-            ibtn(f"Switch Theme ({anim_style.upper() if animations_enabled else 'OFF'})", data=b"adm_open_theme"),
-            ibtn("Preview Menu", data=b"adm_mb_preview"),
+            ibtn(f"Switch Theme ({anim_style.upper() if animations_enabled else 'OFF'})", data=b"adm_open_theme", icon=PREMIUM_EMOJI["palette"]),
+            ibtn("Preview Menu", data=b"adm_mb_preview", icon=PREMIUM_EMOJI["eye"]),
         ],
         HOME_BACK_ROW,
     ]
@@ -2048,7 +2148,7 @@ def build_menu_banner_payload() -> tuple[str, list]:
     return text, btns
 
 
-@client.on(events.NewMessage(pattern=r"^Menu & Banner$"))
+@client.on(events.NewMessage(pattern=r"^(?:🖼️ )?Menu & Banner$"))
 @admin_only
 async def menu_banner_btn(event):
     admin_chat_state.pop(event.sender_id, None)
@@ -2063,8 +2163,8 @@ def build_force_join_payload() -> tuple[str, list]:
     )
     btns = [
         [
-            ibtn("Configure Channel(s)", data=b"adm_fj_set", style="success"),
-            ibtn("Disable Gate", data=b"adm_fj_clear", style="danger"),
+            ibtn("Configure Channel(s)", data=b"adm_fj_set", style="success", icon=PREMIUM_EMOJI["link"]),
+            ibtn("Disable Gate", data=b"adm_fj_clear", style="danger", icon=PREMIUM_EMOJI["unlock"]),
         ],
         HOME_BACK_ROW,
     ]
@@ -2076,7 +2176,7 @@ def build_force_join_payload() -> tuple[str, list]:
     return text, btns
 
 
-@client.on(events.NewMessage(pattern=r"^Force Join$"))
+@client.on(events.NewMessage(pattern=r"^(?:🔗 )?Force Join$"))
 @admin_only
 async def force_join_menu_btn(event):
     admin_chat_state.pop(event.sender_id, None)
@@ -2089,8 +2189,8 @@ def build_auto_replies_payload() -> tuple[str, list]:
     btns = [
         [ibtn("Create Auto-Reply Rule", data=b"adm_ar_add", style="success", icon=PREMIUM_EMOJI["plus"])],
         [
-            ibtn(f"View Rules ({len(auto_replies)})", data=b"adm_ar_list"),
-            ibtn("Delete Rule", data=b"adm_ar_del", style="danger"),
+            ibtn(f"View Rules ({len(auto_replies)})", data=b"adm_ar_list", icon=PREMIUM_EMOJI["page"]),
+            ibtn("Delete Rule", data=b"adm_ar_del", style="danger", icon=PREMIUM_EMOJI["trash"]),
         ],
         HOME_BACK_ROW,
     ]
@@ -2102,7 +2202,7 @@ def build_auto_replies_payload() -> tuple[str, list]:
     return text, btns
 
 
-@client.on(events.NewMessage(pattern=r"^Auto-Replies$"))
+@client.on(events.NewMessage(pattern=r"^(?:💬 )?Auto-Replies$"))
 @admin_only
 async def auto_replies_menu_btn(event):
     admin_chat_state.pop(event.sender_id, None)
@@ -2111,24 +2211,26 @@ async def auto_replies_menu_btn(event):
 
 
 # --- 7. INTERACTIVE ADMIN & SECURITY MENU ---
-@client.on(events.NewMessage(pattern=r"^Manage Admins$"))
+@client.on(events.NewMessage(pattern=r"^(?:👑 )?Manage Admins$"))
 @admin_only
 async def manage_admins_menu_btn(event):
     admin_chat_state.pop(event.sender_id, None)
     btns = [
         [
             ibtn("Promote Admin", data=b"adm_sec_addadmin", style="success", icon=PREMIUM_EMOJI["plus"]),
-            ibtn("Revoke Admin", data=b"adm_sec_deladmin", style="danger"),
+            ibtn("Revoke Admin", data=b"adm_sec_deladmin", style="danger", icon=PREMIUM_EMOJI["cross"]),
         ],
         [
             ibtn(
-                f"Admin Roster ({len(ADMIN_IDS)})", data=b"adm_sec_listadmins"
+                f"Admin Roster ({len(ADMIN_IDS)})", data=b"adm_sec_listadmins",
+                icon=PREMIUM_EMOJI["people"],
             )
         ],
         [
-            ibtn("Ban User", data=b"adm_sec_ban", style="danger"),
+            ibtn("Ban User", data=b"adm_sec_ban", style="danger", icon=PREMIUM_EMOJI["no_entry"]),
             ibtn(
-                f"Unban User ({len(banned_users)})", data=b"adm_sec_unban", style="success"
+                f"Unban User ({len(banned_users)})", data=b"adm_sec_unban", style="success",
+                icon=PREMIUM_EMOJI["check"],
             ),
         ],
         HOME_BACK_ROW,
@@ -2142,20 +2244,21 @@ async def manage_admins_menu_btn(event):
 
 
 # --- 8. INTERACTIVE RESTORE MENU ---
-@client.on(events.NewMessage(pattern=r"^Restore$"))
+@client.on(events.NewMessage(pattern=r"^(?:🔄 )?Restore$"))
 @admin_only
 async def restore_menu_btn(event):
     admin_chat_state.pop(event.sender_id, None)
     has_auto = os.path.exists("auto_backup.json")
     btns = [
-        [ibtn("Upload Backup (.json) File", data=b"adm_res_upload", style="primary")],
+        [ibtn("Upload Backup (.json) File", data=b"adm_res_upload", style="primary", icon=PREMIUM_EMOJI["inbox"])],
     ]
     if has_auto:
         btns.insert(
             0,
             [
                 ibtn(
-                    "Instant Restore (auto_backup.json)", data=b"adm_res_auto", style="success"
+                    "Instant Restore (auto_backup.json)", data=b"adm_res_auto", style="success",
+                    icon=PREMIUM_EMOJI["refresh"],
                 )
             ],
         )
@@ -2220,6 +2323,7 @@ async def render_user_dossier(event, target_uid: int, is_edit: bool = True):
                 if is_ban
                 else f"adm_quickban_{target_uid}".encode(),
                 style="success" if is_ban else "danger",
+                icon=PREMIUM_EMOJI["check"] if is_ban else PREMIUM_EMOJI["no_entry"],
             ),
         ],
         HOME_BACK_ROW,
@@ -2608,7 +2712,7 @@ async def admin_callback_router(event):
         kw_btns = []
         for kw in list(auto_replies.keys())[:15]:
             kw_btns.append(
-                [ibtn(f"Delete '{kw}'", data=f"adm_ardelkw_{kw}".encode(), style="danger")]
+                [ibtn(f"Delete '{kw}'", data=f"adm_ardelkw_{kw}".encode(), style="danger", icon=PREMIUM_EMOJI["trash"])]
             )
         kw_btns.append(HOME_BACK_ROW)
         await edit_premium(event, 
@@ -2647,7 +2751,7 @@ async def admin_callback_router(event):
                 buttons=[HOME_BACK_ROW],
             )
         adm_btns = [
-            [ibtn(f"Revoke Admin {aid}", data=f"adm_secdelid_{aid}".encode(), style="danger")]
+            [ibtn(f"Revoke Admin {aid}", data=f"adm_secdelid_{aid}".encode(), style="danger", icon=PREMIUM_EMOJI["cross"])]
             for aid in sub_admins
         ]
         adm_btns.append(HOME_BACK_ROW)
@@ -2702,7 +2806,7 @@ async def admin_callback_router(event):
                 "✅ **Blacklist is currently empty.**", buttons=[HOME_BACK_ROW]
             )
         ub_btns = [
-            [ibtn(f"Unban {uid}", data=f"adm_secunbanid_{uid}".encode(), style="success")]
+            [ibtn(f"Unban {uid}", data=f"adm_secunbanid_{uid}".encode(), style="success", icon=PREMIUM_EMOJI["check"])]
             for uid in list(banned_users)[:15]
         ]
         ub_btns.append(HOME_BACK_ROW)
@@ -2787,7 +2891,7 @@ async def execute_broadcast(
             pass
 
     total_targets = len(tracked_users)
-    stop_btn = [[ibtn("Abort Transmission", data=b"adm_bc_stop", style="danger")]]
+    stop_btn = [[ibtn("Abort Transmission", data=b"adm_bc_stop", style="danger", icon=PREMIUM_EMOJI["stop"])]]
 
     launch_frames = [
         (
@@ -3583,12 +3687,14 @@ async def seamless_chat_handler(event):
                     ibtn(
                         "Dossier",
                         data=f"adm_dossier_{event.sender_id}".encode(),
+                        icon=PREMIUM_EMOJI["search"],
                     ),
                 ],
                 [
-                    ibtn("Wipe Global", data=b"adm_wipemsg", style="danger"),
+                    ibtn("Wipe Global", data=b"adm_wipemsg", style="danger", icon=PREMIUM_EMOJI["broom"]),
                     ibtn(
-                        "Ban", data=f"adm_quickban_{event.sender_id}".encode(), style="danger"
+                        "Ban", data=f"adm_quickban_{event.sender_id}".encode(), style="danger",
+                        icon=PREMIUM_EMOJI["no_entry"],
                     ),
                 ],
             ]
