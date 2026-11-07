@@ -288,7 +288,7 @@ rows), `admin_empty()` (standard 📭 empty state) — replacing the old
 heavy ASCII boxes (`╭━━━✦ … ┏━━━ … ┗━━━`) that rendered noisy on
 phone screens. The hub is grouped by section in the same order as the
 section map on the admin home card: 📊 Analytics (Live Analytics ·
-Broadcast Hub), 🎨 Content (Theme · Menu & Banner · Buttons), 🎧
+Broadcast Hub · Button Analytics), 🎨 Content (Theme · Menu & Banner · Buttons), 🎧
 Support (Tickets · Auto-Replies · Force Join), ⚙️ System
 (Maintenance · User Preview). Stats, Status, Tickets list/detail,
 intercept card, dossier, Manage Buttons, broadcast, theme studio and
@@ -316,6 +316,26 @@ No window set = always live, exactly as before. Counts and windows
 round-trip in Backup/Restore (a restore keeps the backed-up count,
 never resets it); old backups without them restore as 0 clicks and
 no window.
+
+**Button analytics (2026-11-07).** The total counter says HOW MANY
+times a button was tapped, not WHEN or by WHOM — so every tap is now
+also recorded as an event (`button_click_events`: button, user, UTC
+timestamp) in the `usr_btn` handler, right next to the total counter.
+Expired / not-yet-live taps are NOT recorded, exactly like the
+counter. Admin hub → Analytics → **📊 Button Analytics** shows total
+taps all-time / today / last 7 days (IST calendar days), and every
+custom button ranked by taps — zero-tap buttons show 0, not a blank.
+Tapping a button's row opens its detail: totals, unique users, last
+tap time, and the last 5 tappers (name + ID). Individual names/IDs
+appear ONLY in this admin-only detail view, never in the user menu or
+a broadcast. **Daily digest:** once a day (~09:00 IST) the bot sends
+all admins yesterday's digest — total taps, top 3 buttons, and any
+button that got its first-ever tap. A zero-tap day sends nothing, and
+the sent day is stored in settings, so a mid-day restart never
+double-sends. Tap events round-trip in Backup/Restore
+(`button_click_events` key), capped to the last 90 days so the backup
+stays small; old backups without the key restore fine and keep live
+events.
 
 **VIP tiers (2026-11-07 advance).** The single vip 0/1 flag is now
 four tiers — none / silver / gold / diamond — with the labels

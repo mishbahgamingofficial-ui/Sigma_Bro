@@ -1653,6 +1653,13 @@ def init_db():
                 text TEXT NOT NULL,
                 created_at TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS button_click_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                button_id INTEGER NOT NULL,
+                user_id INTEGER NOT NULL,
+                user_name TEXT NOT NULL DEFAULT '',
+                clicked_at TEXT NOT NULL
+            );
             """
         )
         cur = conn.cursor()
@@ -1968,6 +1975,18 @@ def set_setting(key: str, value: str):
         conn.execute(
             "INSERT OR REPLACE INTO settings (key, value) VALUES (?,?)", (key, value)
         )
+
+
+def get_setting(key: str, default: str = "") -> str:
+    """A stored setting value, or `default` when it was never set."""
+    try:
+        with sqlite3.connect(str(DB_PATH)) as conn:
+            row = conn.execute(
+                "SELECT value FROM settings WHERE key=?", (key,)
+            ).fetchone()
+    except Exception:
+        return default
+    return row[0] if row else default
 
 
 def increment_click(key: str):
@@ -2356,8 +2375,10 @@ def build_backup_data() -> dict:
     other. Covers users, settings, auto-replies, custom buttons
     (with all their messages) AND uid_submissions: a UID a user
     submitted for verification must survive an update exactly like
-    everything else. Old backups without a key still restore fine —
-    restore only touches a section when its key is present."""
+    everything else. Button tap events are included too, capped to
+    the last 90 days (see list_button_click_events). Old backups
+    without a key still restore fine — restore only touches a section
+    when its key is present."""
     db_admins = [a for a in ADMIN_IDS if a not in ROOT_ADMINS]
     return {
         "tracked": tracked_users,
@@ -2377,6 +2398,7 @@ def build_backup_data() -> dict:
         "click_stats": click_stats,
         "auto_replies": auto_replies,
         "custom_buttons": list_custom_buttons(),
+        "button_click_events": list_button_click_events(),
         "uid_submissions": list_uid_submissions(),
         "support_tickets": list_support_tickets(),
         "db_admins": db_admins,
@@ -2827,6 +2849,309 @@ def increment_button_clicks(btn_id: int) -> None:
             )
     except Exception:
         pass
+
+
+# ------------------ BUTTON ANALYTICS ------------------
+# (2026-11-07): the total `clicks` counter says HOW MANY times a
+# button was tapped, but not WHEN or by WHOM. Every tap is also
+# recorded as an event (button, user, UTC timestamp) in
+# button_click_events, so the admin gets all-time / today / 7-day
+# windows, unique users, last-tap times and a once-a-day digest.
+# TIMEZONE RULE (same as the live windows): day boundaries are IST
+# calendar days; timestamps are stored as UTC ISO-8601 with "Z".
+# Privacy: aggregates for everyone; individual user IDs/names appear
+# ONLY in the admin-only detail view, never in the user menu or a
+# broadcast.
+_BUTTON_ANALYTICS_BACKUP_DAYS = 90
+
+
+def record_button_tap(btn_id: int, user_id: int, user_name: str = "", when=None) -> bool:
+    """Record one tap event. `when` is an aware UTC datetime (now by
+    default). Returns True on success. Never raises — a failed record
+    must not break the tap."""
+    if when is None:
+        when = datetime.now(timezone.utc)
+    elif when.tzinfo is None:
+        when = when.replace(tzinfo=timezone.utc)
+    try:
+        with sqlite3.connect(str(DB_PATH)) as conn:
+            conn.execute(
+                "INSERT INTO button_click_events "
+                "(button_id, user_id, user_name, clicked_at) VALUES (?,?,?,?)",
+                (int(btn_id), int(user_id), str(user_name or ""), _utc_iso(when)),
+            )
+        return True
+    except Exception:
+        return False
+
+
+def _ist_window_bounds(now_utc: datetime) -> tuple[str, str]:
+    """(today_start, week_start) as UTC ISO strings — the start of
+    today (IST calendar day) and of 6 days ago, i.e. the last 7 IST
+    days including today."""
+    ist_now = now_utc.astimezone(IST)
+    today_start = datetime(
+        ist_now.year, ist_now.month, ist_now.day, tzinfo=IST
+    ).astimezone(timezone.utc)
+    week_start = today_start - timedelta(days=6)
+    return _utc_iso(today_start), _utc_iso(week_start)
+
+
+def _fetch_button_events():
+    """All tap events, oldest first: (button_id, user_id, user_name,
+    clicked_at). Empty list when the table is missing or unreadable."""
+    try:
+        with sqlite3.connect(str(DB_PATH)) as conn:
+            return conn.execute(
+                "SELECT button_id, user_id, user_name, clicked_at "
+                "FROM button_click_events ORDER BY id"
+            ).fetchall()
+    except Exception:
+        return []
+
+
+def get_button_analytics(now=None) -> dict:
+    """Tap aggregates: totals all-time / today / last 7 IST days, and
+    one row per custom button (zero-tap buttons included, showing 0),
+    ranked by total taps desc. `now` is an aware datetime (UTC now by
+    default) — tests pass a fixed one. Each row also carries its last
+    5 tappers, newest first."""
+    now_utc = now or datetime.now(timezone.utc)
+    if now_utc.tzinfo is None:
+        now_utc = now_utc.replace(tzinfo=timezone.utc)
+    today_start, week_start = _ist_window_bounds(now_utc)
+    events = _fetch_button_events()
+    total_all = len(events)
+    total_today = sum(1 for e in events if e[3] >= today_start)
+    total_7d = sum(1 for e in events if e[3] >= week_start)
+    by_button: dict[int, dict] = {}
+    for bid, uid, uname, clicked_at in events:
+        row = by_button.setdefault(
+            bid,
+            {
+                "total": 0,
+                "today": 0,
+                "last7": 0,
+                "users": set(),
+                "last": None,
+                "recent": [],
+            },
+        )
+        row["total"] += 1
+        if clicked_at >= today_start:
+            row["today"] += 1
+        if clicked_at >= week_start:
+            row["last7"] += 1
+        row["users"].add(uid)
+        if row["last"] is None or clicked_at > row["last"]:
+            row["last"] = clicked_at
+        row["recent"].append(
+            {"user_id": int(uid), "user_name": str(uname or ""), "clicked_at": str(clicked_at)}
+        )
+    buttons = []
+    for btn in list_custom_buttons():
+        bid = btn["id"]
+        stats = by_button.get(bid)
+        recent = (
+            sorted(stats["recent"], key=lambda t: t["clicked_at"], reverse=True)[:5]
+            if stats
+            else []
+        )
+        buttons.append(
+            {
+                "id": bid,
+                "name": btn["name"],
+                "total": stats["total"] if stats else 0,
+                "today": stats["today"] if stats else 0,
+                "last7": stats["last7"] if stats else 0,
+                "unique_users": len(stats["users"]) if stats else 0,
+                "last_tapped_at": stats["last"] if stats else None,
+                "recent": recent,
+            }
+        )
+    buttons.sort(key=lambda r: (-r["total"], r["name"]))
+    return {
+        "total_all": total_all,
+        "total_today": total_today,
+        "total_7d": total_7d,
+        "buttons": buttons,
+    }
+
+
+def build_button_analytics_payload(now=None) -> tuple[str, list]:
+    """Admin Button Analytics: totals + top buttons ranked by taps.
+    Every custom button shows, even with zero taps (0, not a blank)."""
+    data = get_button_analytics(now)
+    text = (
+        f"{admin_header('📊 BUTTON ANALYTICS', 'TAPS · TOP BUTTONS')}\n\n"
+        + admin_section(
+            "📊 OVERVIEW",
+            [
+                f"Total — `{data['total_all']}`",
+                f"Aaj — `{data['total_today']}`",
+                f"Last 7 din — `{data['total_7d']}`",
+            ],
+        )
+    )
+    if data["total_all"] == 0:
+        text += "\n\n" + admin_empty("Abhi koi button tap nahi hua hai.")
+    btns = []
+    rows = data["buttons"]
+    if rows:
+        lines = []
+        for i, r in enumerate(rows[:10], start=1):
+            lines.append(
+                f"{i}. **{r['name']}** — `{r['total']}` taps · "
+                f"Aaj `{r['today']}` · 7 din `{r['last7']}` · `{r['unique_users']}` users"
+            )
+            btns.append(
+                [
+                    ibtn(
+                        f"{r['name']} • {r['total']} taps",
+                        data=f"adm_btn_analytics_{r['id']}".encode(),
+                        icon=PREMIUM_EMOJI["chart"],
+                    )
+                ]
+            )
+        text += "\n\n**🏆 TOP BUTTONS**\n" + "\n".join(lines)
+        if len(rows) > 10:
+            text += f"\n\n*+{len(rows) - 10} aur buttons hain.*"
+    btns.append(HOME_BACK_ROW)
+    return text, btns
+
+
+def build_button_click_detail_payload(btn_id: int, now=None) -> tuple[str, list]:
+    """One button's analytics detail: totals, unique users, last tap
+    and the last 5 tappers (admin-only: names/IDs never leave here)."""
+    data = get_button_analytics(now)
+    row = next((r for r in data["buttons"] if r["id"] == btn_id), None)
+    if row is None:
+        return "⚠️ *Button nahi mila.*", [HOME_BACK_ROW]
+    last = (
+        format_window_ist(row["last_tapped_at"])
+        if row["last_tapped_at"]
+        else "—"
+    )
+    text = (
+        f"{admin_header('📊 BUTTON DETAIL', row['name'].upper())}\n\n"
+        + admin_section(
+            "📊 TAPS",
+            [
+                f"Button — `{row['name']}`",
+                f"Total — `{row['total']}`",
+                f"Aaj — `{row['today']}`",
+                f"Last 7 din — `{row['last7']}`",
+                f"Unique users — `{row['unique_users']}`",
+                f"Last tap — `{last}`",
+            ],
+        )
+    )
+    if row["recent"]:
+        lines = []
+        for t in row["recent"]:
+            who = (
+                f"[{t['user_name']}](tg://user?id={t['user_id']})"
+                if t["user_name"]
+                else f"`{t['user_id']}`"
+            )
+            lines.append(
+                f"• {who} — `{t['user_id']}` · "
+                f"`{format_window_ist(t['clicked_at'])}`"
+            )
+        text += "\n\n**👥 Last tappers:**\n" + "\n".join(lines)
+    else:
+        text += "\n\n" + admin_empty("Is button pe abhi koi tap nahi hua hai.")
+    btns = [
+        [
+            ibtn(
+                "Button Analytics",
+                data=b"adm_open_btn_analytics",
+                icon=PREMIUM_EMOJI["chart"],
+            )
+        ],
+        HOME_BACK_ROW,
+    ]
+    return text, btns
+
+
+def build_button_analytics_digest(now=None) -> str | None:
+    """Yesterday's (IST calendar day) button digest, or None when
+    there were zero taps yesterday — the loop then sends nothing."""
+    now_utc = now or datetime.now(timezone.utc)
+    if now_utc.tzinfo is None:
+        now_utc = now_utc.replace(tzinfo=timezone.utc)
+    ist_now = now_utc.astimezone(IST)
+    yday = ist_now.date() - timedelta(days=1)
+    y_start = _utc_iso(
+        datetime(yday.year, yday.month, yday.day, tzinfo=IST).astimezone(timezone.utc)
+    )
+    y_end = _utc_iso(
+        datetime(
+            ist_now.year, ist_now.month, ist_now.day, tzinfo=IST
+        ).astimezone(timezone.utc)
+    )
+    events = [e for e in _fetch_button_events() if y_start <= e[3] < y_end]
+    if not events:
+        return None
+    names = {b["id"]: b["name"] for b in list_custom_buttons()}
+    counts: dict[int, int] = {}
+    for bid, _uid, _uname, _when in events:
+        counts[bid] = counts.get(bid, 0) + 1
+    top = sorted(counts.items(), key=lambda kv: (-kv[1], names.get(kv[0], "")))[:3]
+    top_txt = " · ".join(
+        f"`{names.get(bid, f'Deleted button #{bid}')} ({n})`" for bid, n in top
+    )
+    earliest: dict[int, str] = {}
+    for bid, _uid, _uname, clicked_at in _fetch_button_events():
+        if bid not in earliest or clicked_at < earliest[bid]:
+            earliest[bid] = clicked_at
+    first_ever = sorted(
+        names.get(bid, f"Deleted button #{bid}")
+        for bid in counts
+        if earliest.get(bid, "") >= y_start
+    )
+    rows = [
+        f"Total — `{len(events)}`",
+        f"Top — {top_txt}",
+    ]
+    if first_ever:
+        rows.append(f"🆕 Pehli baar tap: {', '.join(first_ever)}")
+    day_txt = datetime(yday.year, yday.month, yday.day).strftime("%d %b %Y")
+    return (
+        f"{admin_header('📊 BUTTON DIGEST', 'KAL · ' + day_txt)}\n\n"
+        + admin_section("📊 KAL KE TAPS", rows)
+    )
+
+
+def should_send_button_digest(now_ist: datetime, last_sent: str) -> bool:
+    """True once a day, from 09:00 IST, unless a digest was already
+    sent today (IST date) — so a mid-day restart never double-sends."""
+    today = now_ist.strftime("%Y-%m-%d")
+    return now_ist.hour >= 9 and last_sent != today
+
+
+def list_button_click_events(days: int = _BUTTON_ANALYTICS_BACKUP_DAYS) -> list[dict]:
+    """Tap events for backups, oldest first, capped to the last
+    `days` days — the events table grows forever, the backup must not."""
+    cutoff = _utc_iso(datetime.now(timezone.utc) - timedelta(days=days))
+    try:
+        with sqlite3.connect(str(DB_PATH)) as conn:
+            rows = conn.execute(
+                "SELECT button_id, user_id, user_name, clicked_at "
+                "FROM button_click_events WHERE clicked_at >= ? ORDER BY id",
+                (cutoff,),
+            ).fetchall()
+    except Exception:
+        return []
+    return [
+        {
+            "button_id": int(bid),
+            "user_id": int(uid),
+            "user_name": str(uname or ""),
+            "clicked_at": str(when),
+        }
+        for bid, uid, uname, when in rows
+    ]
 
 
 def set_button_window(btn_id: int, live_from, live_until) -> bool:
@@ -3634,6 +3959,9 @@ def get_admin_inline_hub():
             ibtn("Live Analytics", data=b"adm_refresh_stats", style="primary", icon=PREMIUM_EMOJI["chart"]),
             ibtn("Broadcast Hub", data=b"adm_open_bc", style="success", icon=PREMIUM_EMOJI["megaphone"]),
         ],
+        [
+            ibtn("Button Analytics", data=b"adm_open_btn_analytics", icon=PREMIUM_EMOJI["chart"]),
+        ],
         # 🎨 Content
         [
             ibtn("Theme Studio", data=b"adm_open_theme", icon=PREMIUM_EMOJI["palette"]),
@@ -3684,7 +4012,7 @@ def build_admin_home_text() -> str:
         + admin_section(
             "🧭 CONSOLE",
             [
-                "📊 **Analytics** — Live Analytics · Broadcast Hub",
+                "📊 **Analytics** — Live Analytics · Broadcast Hub · Button Analytics",
                 "🎨 **Content** — Theme · Menu & Banner · Buttons",
                 "🎧 **Support** — Tickets · Auto-Replies · Force Join",
                 "⚙️ **System** — Maintenance · User Preview",
@@ -4253,6 +4581,19 @@ async def custom_button_tap(event):
         )
     await event.answer()
     increment_button_clicks(btn_id)
+    # Analytics: record the tap event (button, user, time) as well
+    # as the total counter. Never breaks the tap — the record is
+    # best-effort and the sender name is only used in the admin-only
+    # detail view.
+    sender_name = ""
+    _get_sender = getattr(event, "get_sender", None)
+    if callable(_get_sender):
+        try:
+            _sender = await _get_sender()
+            sender_name = getattr(_sender, "first_name", "") or ""
+        except Exception:
+            sender_name = ""
+    record_button_tap(btn_id, event.sender_id, sender_name)
     # Same rendering path as the creation preview, per message: the
     # button's stored entities (the admin's original premium emojis)
     # + the 261-map for plain Unicode emojis, originals winning on
@@ -5343,6 +5684,22 @@ async def admin_callback_router(event):
             await edit_premium(event, msg, buttons=btns)
         except Exception:
             pass
+        return
+
+    if data == "adm_open_btn_analytics":
+        await event.answer()
+        text, btns = build_button_analytics_payload()
+        await edit_premium(event, text, buttons=btns)
+        return
+
+    if data.startswith("adm_btn_analytics_"):
+        try:
+            btn_id = int(data.replace("adm_btn_analytics_", ""))
+        except ValueError:
+            return await event.answer("❌ Bad button.", alert=True)
+        await event.answer()
+        text, btns = build_button_click_detail_payload(btn_id)
+        await edit_premium(event, text, buttons=btns)
         return
 
     if data.startswith("adm_theme_"):
@@ -7153,6 +7510,36 @@ def restore_from_dict(data: dict):
                         )
                 except (KeyError, TypeError, ValueError):
                     continue
+        # Button click events: only touch them when the backup has
+        # them — old backups pre-date analytics and must keep live
+        # events. Events restore even when their button is gone from
+        # the backup (the analytics screen labels those rows).
+        restored_events = data.get("button_click_events")
+        if restored_events is not None:
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS button_click_events ("
+                "id INTEGER PRIMARY KEY AUTOINCREMENT, button_id INTEGER NOT NULL, "
+                "user_id INTEGER NOT NULL, user_name TEXT NOT NULL DEFAULT '', "
+                "clicked_at TEXT NOT NULL)"
+            )
+            conn.execute("DELETE FROM button_click_events")
+            for ev in restored_events:
+                if not isinstance(ev, dict):
+                    continue
+                try:
+                    conn.execute(
+                        "INSERT INTO button_click_events "
+                        "(button_id, user_id, user_name, clicked_at) "
+                        "VALUES (?,?,?,?)",
+                        (
+                            int(ev["button_id"]),
+                            int(ev["user_id"]),
+                            str(ev.get("user_name") or ""),
+                            str(ev.get("clicked_at") or ""),
+                        ),
+                    )
+                except (KeyError, TypeError, ValueError):
+                    continue
         for admin_id in db_admins:
             conn.execute(
                 "INSERT OR IGNORE INTO admins (user_id) VALUES (?)", (admin_id,)
@@ -7336,6 +7723,31 @@ async def seamless_chat_handler(event):
 
 
 # ------------------ AUTO BACKUP (EVERY 6 HOURS & SEND TO ADMINS) ------------------
+async def daily_button_analytics_digest():
+    """Once a day (~09:00 IST) send the admins yesterday's button
+    digest. The sent day (IST date) is stored in settings, so a
+    restart mid-day never double-sends, and a zero-tap day sends
+    nothing but still marks the day done. Checks every 10 minutes."""
+    while True:
+        try:
+            now_ist = datetime.now(IST)
+            last_sent = get_setting("button_digest_last_sent", "")
+            if should_send_button_digest(now_ist, last_sent):
+                digest = build_button_analytics_digest()
+                set_setting(
+                    "button_digest_last_sent", now_ist.strftime("%Y-%m-%d")
+                )
+                if digest:
+                    for admin_id in ADMIN_IDS:
+                        try:
+                            await send_premium(admin_id, digest)
+                        except Exception:
+                            pass
+        except Exception as e:
+            logger.error(f"Button digest error: {e}")
+        await asyncio.sleep(600)
+
+
 async def periodic_backup():
     while True:
         await asyncio.sleep(6 * 3600)
@@ -7387,6 +7799,7 @@ async def main():
     load_from_db()
     await start_web()
     asyncio.create_task(periodic_backup())
+    asyncio.create_task(daily_button_analytics_digest())
     logger.info(
         f"ProBot-X v4.0 Luxury Edition (@{bot_username_cache}) is online..."
     )

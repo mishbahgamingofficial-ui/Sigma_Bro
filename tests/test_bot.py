@@ -3060,6 +3060,7 @@ class TestAdminDesignSystem(unittest.TestCase):
             sorted(datas),
             sorted([
                 b"adm_refresh_stats", b"adm_open_bc",
+                b"adm_open_btn_analytics",
                 b"adm_open_theme", b"adm_open_mb",
                 b"adm_open_cb", b"adm_cb_create",
                 b"adm_open_tickets", b"adm_open_ar",
@@ -3070,12 +3071,13 @@ class TestAdminDesignSystem(unittest.TestCase):
         labels = [[b.text for b in row] for row in hub]
         # Section order: Analytics, Content, Support, System.
         self.assertEqual(labels[0], ["Live Analytics", "Broadcast Hub"])
-        self.assertEqual(labels[1], ["Theme Studio", "Menu & Banner"])
-        self.assertEqual(labels[2], ["Manage Buttons", "Create Button"])
-        self.assertEqual(labels[3], ["Tickets", "Auto-Replies"])
-        self.assertEqual(labels[4], ["Force Join", "User Preview"])
-        self.assertEqual(len(labels[5]), 1)
-        self.assertTrue(labels[5][0].startswith("Maintenance:"))
+        self.assertEqual(labels[1], ["Button Analytics"])
+        self.assertEqual(labels[2], ["Theme Studio", "Menu & Banner"])
+        self.assertEqual(labels[3], ["Manage Buttons", "Create Button"])
+        self.assertEqual(labels[4], ["Tickets", "Auto-Replies"])
+        self.assertEqual(labels[5], ["Force Join", "User Preview"])
+        self.assertEqual(len(labels[6]), 1)
+        self.assertTrue(labels[6][0].startswith("Maintenance:"))
 
     def test_home_text_has_live_card_and_section_map(self):
         text = bot.build_admin_home_text()
@@ -3186,6 +3188,7 @@ class TestAdminDesignSystem(unittest.TestCase):
 
     def test_no_admin_payload_uses_old_boxes(self):
         ticket, _ = bot.create_ticket(999)
+        bid = bot.create_custom_button("B", "Hello", "blue", 111)
         texts = [
             bot.build_admin_home_text(),
             bot.build_stats_payload()[0],
@@ -3199,6 +3202,8 @@ class TestAdminDesignSystem(unittest.TestCase):
             bot.build_intercept_caption("A", 999, False, False, "hi", ticket),
             bot.build_custom_buttons_payload()[0],
             bot.preview_custom_button_multi("N", "blue", [("x", [])])[0],
+            bot.build_button_analytics_payload()[0],
+            bot.build_button_click_detail_payload(bid)[0],
         ]
         for text in texts:
             self.assertNoOldBoxes(text, "admin payload sweep")
@@ -4641,3 +4646,259 @@ class TestBroadcastAudience(_TempDbTestCase):
             bot.animations_enabled = old_anim
         sent_to = [e for (e, _t, _k) in fake_client.sent]
         self.assertEqual(sorted(sent_to), [2001, 2002, 2003, 2004, 2005])
+
+class TestButtonAnalytics(_TempDbTestCase):
+    """Button analytics (2026-11-07): every tap is recorded as an
+    event (button, user, IST-day windows); the admin Button Analytics
+    screen ranks buttons; a once-a-day digest goes to the admins.
+    Reproduce-first: these fail on the old code (no events table, no
+    record/analytics/digest helpers)."""
+
+    NOW = None  # set in setUp: 2026-11-08 12:00 UTC = 17:30 IST
+
+    def setUp(self):
+        super().setUp()
+        from datetime import datetime, timezone
+
+        self.NOW = datetime(2026, 11, 8, 12, 0, tzinfo=timezone.utc)
+
+    def _make_button(self, name="B", **kw):
+        return bot.create_custom_button(name, "Hello", "blue", 111, **kw)
+
+    def _seed_tap(self, btn_id, user_id, when, name=""):
+        from datetime import datetime, timezone
+
+        if isinstance(when, str):
+            when = datetime.strptime(when, "%Y-%m-%dT%H:%M:%SZ").replace(
+                tzinfo=timezone.utc
+            )
+        return bot.record_button_tap(btn_id, user_id, name, when)
+
+    def _events(self):
+        with sqlite3.connect(self._tmp_db) as conn:
+            return conn.execute(
+                "SELECT button_id, user_id, user_name, clicked_at "
+                "FROM button_click_events ORDER BY id"
+            ).fetchall()
+
+    async def test_tap_records_event_and_keeps_total_counter(self):
+        bid = self._make_button()
+        await self._tap(bid)
+        await self._tap(bid, sender_id=555)
+        events = self._events()
+        self.assertEqual(len(events), 2)
+        self.assertEqual(events[0][0], bid)
+        self.assertEqual(events[0][1], 999)
+        self.assertEqual(events[1][1], 555)
+        self.assertTrue(events[0][3].endswith("Z"))
+        self.assertEqual(bot.custom_buttons[bid]["clicks"], 2)
+
+    async def test_expired_tap_records_nothing(self):
+        bid = self._make_button(
+            live_until="2026-11-01T00:00:00Z",
+        )
+        ev = await self._tap(bid)
+        answers = [c[1] for c in ev.calls if c[0] == "answer"]
+        self.assertTrue(any("expire ho gaya" in (a or "") for a in answers))
+        self.assertEqual(bot.custom_buttons[bid]["clicks"], 0)
+        self.assertEqual(self._events(), [])
+
+    async def test_future_tap_records_nothing(self):
+        bid = self._make_button(
+            live_from="2027-01-01T00:00:00Z",
+        )
+        ev = await self._tap(bid)
+        answers = [c[1] for c in ev.calls if c[0] == "answer"]
+        self.assertTrue(any("abhi live nahi hua" in (a or "") for a in answers))
+        self.assertEqual(bot.custom_buttons[bid]["clicks"], 0)
+        self.assertEqual(self._events(), [])
+
+    def test_analytics_ranking_and_ist_windows(self):
+        a = self._make_button("A")
+        b = self._make_button("B")
+        c = self._make_button("C")
+        # A: 2 taps today (IST 2026-11-08), 1 tap 8 days ago (outside 7d).
+        self._seed_tap(a, 101, "2026-11-08T10:00:00Z", "Rahul")
+        self._seed_tap(a, 102, "2026-11-08T11:00:00Z", "Asha")
+        self._seed_tap(a, 101, "2026-10-30T10:00:00Z", "Rahul")
+        # B: 1 tap today.
+        self._seed_tap(b, 103, "2026-11-08T09:00:00Z", "Vik")
+        data = bot.get_button_analytics(self.NOW)
+        self.assertEqual(data["total_all"], 4)
+        self.assertEqual(data["total_today"], 3)
+        self.assertEqual(data["total_7d"], 3)
+        rows = data["buttons"]
+        self.assertEqual([r["id"] for r in rows], [a, b, c])
+        self.assertEqual(rows[0]["total"], 3)
+        self.assertEqual(rows[0]["today"], 2)
+        self.assertEqual(rows[0]["last7"], 2)
+        self.assertEqual(rows[0]["unique_users"], 2)
+        self.assertEqual(rows[0]["last_tapped_at"], "2026-11-08T11:00:00Z")
+        self.assertEqual(rows[1]["total"], 1)
+        self.assertEqual(rows[1]["today"], 1)
+        self.assertEqual(rows[1]["unique_users"], 1)
+        # A button with zero taps shows 0, not a blank.
+        self.assertEqual(rows[2]["total"], 0)
+        self.assertEqual(rows[2]["today"], 0)
+        self.assertEqual(rows[2]["last7"], 0)
+        self.assertEqual(rows[2]["unique_users"], 0)
+        self.assertIsNone(rows[2]["last_tapped_at"])
+
+    def test_analytics_detail_recent_tappers_newest_first(self):
+        a = self._make_button("A")
+        self._seed_tap(a, 101, "2026-11-07T10:00:00Z", "Rahul")
+        self._seed_tap(a, 101, "2026-11-08T10:00:00Z", "Rahul")
+        self._seed_tap(a, 102, "2026-11-08T11:00:00Z", "Asha")
+        data = bot.get_button_analytics(self.NOW)
+        row = [r for r in data["buttons"] if r["id"] == a][0]
+        self.assertEqual(
+            [(t["user_id"], t["user_name"]) for t in row["recent"]],
+            [(102, "Asha"), (101, "Rahul"), (101, "Rahul")],
+        )
+        text, _btns = bot.build_button_click_detail_payload(a, self.NOW)
+        self.assertIn("Asha", text)
+        self.assertIn("Rahul", text)
+        self.assertIn("`102`", text)
+        self.assertIn("Total — `3`", text)
+
+    def test_analytics_detail_zero_tap_button(self):
+        a = self._make_button("A")
+        text, _btns = bot.build_button_click_detail_payload(a, self.NOW)
+        self.assertIn("Total — `0`", text)
+        self.assertIn("koi tap nahi", text)
+
+    def test_analytics_payload_empty_state_and_rows(self):
+        a = self._make_button("A")
+        self._seed_tap(a, 101, "2026-11-08T10:00:00Z", "Rahul")
+        b = self._make_button("B")
+        text, btns = bot.build_button_analytics_payload(self.NOW)
+        self.assertIn("BUTTON ANALYTICS", text)
+        self.assertIn("Total — `1`", text)
+        self.assertIn("Aaj — `1`", text)
+        self.assertIn("A", text)
+        self.assertIn("B", text)
+        self.assertTrue(
+            any(
+                bb.type.data == f"adm_btn_analytics_{a}".encode()
+                for row in btns
+                for bb in row
+            )
+        )
+        # No taps at all: Hinglish empty state, buttons still show 0.
+        with sqlite3.connect(self._tmp_db) as conn:
+            conn.execute("DELETE FROM button_click_events")
+        text, _btns = bot.build_button_analytics_payload(self.NOW)
+        self.assertIn("koi button tap nahi", text)
+        self.assertIn("`0`", text)
+
+    def test_digest_yesterday_numbers_and_first_ever(self):
+        a = self._make_button("A")
+        b = self._make_button("B")
+        c = self._make_button("C")
+        d = self._make_button("D")
+        # Yesterday (IST 2026-11-07): A x2, B x1, D x1. C tapped 3 days ago.
+        self._seed_tap(a, 101, "2026-11-07T10:00:00Z", "Rahul")
+        self._seed_tap(a, 102, "2026-11-07T12:00:00Z", "Asha")
+        self._seed_tap(b, 103, "2026-11-07T11:00:00Z", "Vik")
+        self._seed_tap(c, 104, "2026-11-05T10:00:00Z", "Neha")
+        self._seed_tap(d, 105, "2026-11-07T13:00:00Z", "Om")
+        self._seed_tap(d, 105, "2026-10-28T10:00:00Z", "Om")
+        text = bot.build_button_analytics_digest(self.NOW)
+        self.assertIsNotNone(text)
+        self.assertIn("Total — `4`", text)
+        self.assertIn("A", text)
+        self.assertIn("B", text)
+        # First-ever taps yesterday: A and B only (D tapped before).
+        self.assertIn("🆕 Pehli baar tap: A, B", text)
+        self.assertNotIn("D, ", text.split("Pehli baar tap:")[1])
+
+    def test_digest_none_on_zero_tap_day(self):
+        a = self._make_button("A")
+        self._seed_tap(a, 101, "2026-11-05T10:00:00Z", "Rahul")
+        self.assertIsNone(bot.build_button_analytics_digest(self.NOW))
+
+    def test_should_send_digest_timing(self):
+        from datetime import datetime
+
+        ist = bot.IST
+        # Before 09:00 IST — no.
+        self.assertFalse(
+            bot.should_send_button_digest(
+                datetime(2026, 11, 8, 8, 59, tzinfo=ist), ""
+            )
+        )
+        # 09:00 IST, never sent — yes.
+        self.assertTrue(
+            bot.should_send_button_digest(
+                datetime(2026, 11, 8, 9, 0, tzinfo=ist), ""
+            )
+        )
+        # Already sent today — no (no duplicate after a restart).
+        self.assertFalse(
+            bot.should_send_button_digest(
+                datetime(2026, 11, 8, 15, 0, tzinfo=ist), "2026-11-08"
+            )
+        )
+        # Sent yesterday only — yes.
+        self.assertTrue(
+            bot.should_send_button_digest(
+                datetime(2026, 11, 8, 23, 0, tzinfo=ist), "2026-11-07"
+            )
+        )
+
+    def test_backup_round_trips_events(self):
+        a = self._make_button("A")
+        self._seed_tap(a, 101, "2026-11-08T10:00:00Z", "Rahul")
+        self._seed_tap(a, 102, "2026-11-08T11:00:00Z", "Asha")
+        data = bot.build_backup_data()
+        self.assertIn("button_click_events", data)
+        self.assertEqual(len(data["button_click_events"]), 2)
+        data = json.loads(json.dumps(data))
+        with sqlite3.connect(self._tmp_db) as conn:
+            conn.execute("DELETE FROM button_click_events")
+        bot.restore_from_dict(data)
+        events = self._events()
+        self.assertEqual(len(events), 2)
+        self.assertEqual(events[0][1], 101)
+        self.assertEqual(events[0][2], "Rahul")
+        self.assertEqual(events[1][1], 102)
+
+    def test_backup_caps_events_to_90_days(self):
+        from datetime import datetime, timedelta, timezone
+
+        a = self._make_button("A")
+        now_real = datetime.now(timezone.utc)
+        self._seed_tap(a, 101, now_real - timedelta(days=100), "Old")
+        self._seed_tap(a, 102, now_real - timedelta(days=1), "New")
+        data = bot.build_backup_data()
+        self.assertEqual(len(data["button_click_events"]), 1)
+        self.assertEqual(data["button_click_events"][0]["user_id"], 102)
+
+    def test_old_backup_without_events_keeps_live_ones(self):
+        a = self._make_button("A")
+        self._seed_tap(a, 101, "2026-11-08T10:00:00Z", "Rahul")
+        self._seed_tap(a, 102, "2026-11-08T11:00:00Z", "Asha")
+        data = bot.build_backup_data()
+        del data["button_click_events"]
+        bot.restore_from_dict(data)
+        self.assertEqual(len(self._events()), 2)
+
+    def test_hub_has_button_analytics(self):
+        hub = bot.get_admin_inline_hub()
+        datas = [b.type.data for row in hub for b in row]
+        self.assertIn(b"adm_open_btn_analytics", datas)
+
+    async def test_router_opens_analytics_and_detail(self):
+        a = self._make_button("A")
+        self._seed_tap(a, 101, "2026-11-08T10:00:00Z", "Rahul")
+        ev = await self._drive_router(b"adm_open_btn_analytics")
+        edits = [c for c in ev.calls if c[0] == "edit"]
+        self.assertTrue(edits)
+        self.assertIn("BUTTON ANALYTICS", edits[-1][1])
+        ev = await self._drive_router(
+            f"adm_btn_analytics_{a}".encode()
+        )
+        edits = [c for c in ev.calls if c[0] == "edit"]
+        self.assertTrue(edits)
+        self.assertIn("A", edits[-1][1])
+        self.assertIn("Total", edits[-1][1])
