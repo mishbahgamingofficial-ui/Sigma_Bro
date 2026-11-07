@@ -162,6 +162,27 @@ different pack's version of the emoji) or showed plain Unicode when
 the character was not in the map at all. The creation preview renders
 on the same path as the tap, so preview and tap can no longer diverge.
 
+**Premium-emoji fixes, live screenshots 2026-11-07 1:44–1:47 PM.**
+Two artifacts survived the fix above and are fixed here. (a) BUTTON
+NAME LOCKED echoed the name through the map only, so a 🌟 (missing
+from the map despite a verified ID in the 24 resolved sets) showed as
+a normal emoji, and a 👑 showed the map's pack instead of the
+admin's. The map now also covers 🌟 😁 ✔️ (verified emoji_H_M IDs,
+75 entries total), and the LOCKED message — plus the "Button ban
+gaya!" echoes — re-apply the admin's original name entities, so the
+echo shows exactly the emoji the admin sent. (b) A tap showed
+"So hello 😁+✔️": Telegram delivers some custom emojis (the
+black-check badge) with a '+' in front of the underlying character,
+and the sender's client renders the badge over the '+', so the admin
+never sees it — but the stored text re-sent as-is exposed a literal
+'+'. Creation now extends the badge entity over an immediately
+preceding uncovered '+' (and the tap does the same for buttons
+created before this fix), so the tap shows what the admin saw. The
+creation → storage → tap path itself was verified faithful for every
+entity shape (back-to-back custom emojis, entity covering "+✔️",
+entity on "+" itself, reversed order, /createbutton rebasing) — the
+bot never inserted the '+', and no offset arithmetic was changed.
+
 ## Deploy on Render
 
 1. Push to this repo, then in Render (new account) create a **Web Service**

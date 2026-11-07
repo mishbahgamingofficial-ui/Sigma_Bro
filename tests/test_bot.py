@@ -332,6 +332,28 @@ class TestPremiumEmojis(unittest.TestCase):
             ],
         )
 
+    def test_glowing_star_grin_check_mark_render_premium(self):
+        # Live bug 2026-11-07 (screenshots 1:44-1:47 PM): 🌟/😁/✔️ had
+        # verified IDs in the 24 resolved sets but were missing from
+        # the map, so BUTTON NAME LOCKED showed a normal 🌟 for
+        # "Mishri 🌟" and a tap showed a plain ✔️. All three now map
+        # to the emoji_H_M pack (same pack as the crown).
+        ents = bot.premium_entities_for("🌟 😁 ✔️")
+        self.assertEqual(
+            [(e.offset, e.length, e.document_id) for e in ents],
+            [
+                (0, 2, 6053312054985498098),  # 🌟
+                (3, 2, 6055522532918828000),  # 😁
+                (6, 2, 6055387696715537977),  # ✔️
+            ],
+        )
+        # ✔ without the variation selector matches too (length 1).
+        ents = bot.premium_entities_for("✔ ok")
+        self.assertEqual(
+            [(e.offset, e.length, e.document_id) for e in ents],
+            [(0, 1, 6055387696715537977)],
+        )
+
     def test_render_premium_keeps_markdown(self):
         plain, ents = bot.render_premium("👑 **DIAMOND VIP** and `code`")
         self.assertEqual(plain, "👑 DIAMOND VIP and code")
@@ -475,6 +497,12 @@ class TestButtonStyleSystem(unittest.TestCase):
         "bronze": 5453902265922376865,
         "brain": 5226639745106330551,
         "broom": 5039751080808809534,
+        # Added 2026-11-07 (live screenshot bug): verified IDs from the
+        # 24 resolved sets that were never in the map — 🌟/😁/✔️ rendered
+        # plain Unicode until now.
+        "glowing_star": 6053312054985498098,
+        "grin": 6055522532918828000,
+        "check_mark": 6055387696715537977,
     }
 
     def test_style_map(self):
@@ -910,9 +938,12 @@ class TestCustomButtons(unittest.TestCase):
         self.assertEqual(plain, "👑 VIP Hello")
 
     def test_premium_map_unchanged(self):
-        # The 72 verified premium emojis must be exactly as before:
-        # same size, same content — this change adds nothing to it.
-        self.assertEqual(len(bot.PREMIUM_EMOJI), 72)
+        # The verified premium emojis: 72 from before, plus the 3 the
+        # 2026-11-07 screenshot bug proved were missing (🌟 😁 ✔️ —
+        # verified IDs from the 24 resolved sets, same emoji_H_M pack
+        # as the crown). Same size, same content otherwise — nothing
+        # else was added, and no ID was changed.
+        self.assertEqual(len(bot.PREMIUM_EMOJI), 75)
         self.assertEqual(
             bot.PREMIUM_EMOJI,
             {
@@ -1315,6 +1346,207 @@ class TestPremiumEmojiPreservation(unittest.TestCase):
         starts = bot.pipe_part_starts(arg)
         self.assertEqual(arg[starts[0] : starts[0] + 7], "🔥 Offer")
         self.assertEqual(arg[starts[1] : starts[1] + 10], "🔥 Big sale")
+
+    # --- 2026-11-07 live screenshots, 1:44-1:47 PM (after a143e4f) ---
+    def test_locked_message_renders_admins_glowing_star(self):
+        # Screenshot 1: admin names a button "Mishri 🌟" (premium star
+        # from the admin's pack); BUTTON NAME LOCKED showed a NORMAL
+        # 🌟. Two causes, both fixed here: 🌟 was missing from the
+        # premium map, and the echo never re-applied the admin's
+        # original entity (map-only rendering).
+        star_doc = 6053312054985498098  # emoji_H_M 🌟 (verified)
+        name = "Mishri 🌟"
+        ev = _fake_admin_event(name, [_custom_entity(7, 2, star_doc)])
+        name_ents = bot.extract_entities_for_text(ev, name)
+        msg = (
+            f"{bot.ui_header('BUTTON NAME LOCKED', f'NAME: {name}')}\n\n"
+            "👉 **Step 2/3: Ab wo MESSAGE TEXT bhejo jo user ko button tap karne par dikhega:**"
+        )
+        plain, ents = bot.render_premium_with_name(msg, name, name_ents)
+        self.assertIn(name, plain)
+        star_off = (
+            bot._utf16_len(plain[: plain.find(name)])
+            + bot._utf16_len(name)
+            - 2
+        )
+        custom = [
+            (e.offset, e.length, e.document_id)
+            for e in ents
+            if type(e).__name__ == "MessageEntityCustomEmoji"
+        ]
+        self.assertIn((star_off, 2, star_doc), custom)
+        # The map alone now covers a plain 🌟 too.
+        _, map_ents = bot.render_premium(msg)
+        self.assertIn(
+            star_doc,
+            [
+                e.document_id
+                for e in map_ents
+                if type(e).__name__ == "MessageEntityCustomEmoji"
+            ],
+        )
+
+    def test_locked_message_uses_admins_own_crown_pack(self):
+        # Screenshot 2: admin names a button "Hello 👑" with a premium
+        # crown from THEIR pack; LOCKED showed the map's crown (in a
+        # still frame, indistinguishable from plain), not the admin's.
+        # The echo must carry the admin's document ID, not the map's.
+        admin_crown = 7777777777777777777
+        name = "Hello 👑"
+        ev = _fake_admin_event(name, [_custom_entity(6, 2, admin_crown)])
+        name_ents = bot.extract_entities_for_text(ev, name)
+        msg = (
+            f"{bot.ui_header('BUTTON NAME LOCKED', f'NAME: {name}')}\n\n"
+            "👉 **Step 2/3: ...**"
+        )
+        plain, ents = bot.render_premium_with_name(msg, name, name_ents)
+        crown_off = (
+            bot._utf16_len(plain[: plain.find(name)])
+            + bot._utf16_len(name)
+            - 2
+        )
+        custom = [
+            (e.offset, e.length, e.document_id)
+            for e in ents
+            if type(e).__name__ == "MessageEntityCustomEmoji"
+        ]
+        self.assertIn((crown_off, 2, admin_crown), custom)
+        self.assertNotIn(
+            (crown_off, 2, bot.PREMIUM_EMOJI["crown"]), custom
+        )
+
+    def test_render_premium_with_name_keeps_bold(self):
+        # The "Button ban gaya!" echo bolds the name; the admin's
+        # custom emoji must land inside the bold span without
+        # dropping the bold entity.
+        admin_crown = 7777777777777777777
+        name = "Hello 👑"
+        name_ents = [_custom_entity(6, 2, admin_crown)]
+        plain, ents = bot.render_premium_with_name(
+            f"✅ **Button ban gaya!** `#1` **{name}** (green)",
+            name,
+            [bot.entity_to_dict(e) for e in name_ents],
+        )
+        self.assertEqual(plain, "✅ Button ban gaya! #1 Hello 👑 (green)")
+        by_type = {}
+        for e in ents:
+            by_type.setdefault(type(e).__name__, []).append(e)
+        bold = [(e.offset, e.length) for e in by_type["MessageEntityBold"]]
+        self.assertIn((22, 8), bold)
+        custom = [
+            (e.offset, e.length, e.document_id)
+            for e in by_type["MessageEntityCustomEmoji"]
+        ]
+        self.assertIn((28, 2, admin_crown), custom)
+        self.assertNotIn((28, 2, bot.PREMIUM_EMOJI["crown"]), custom)
+
+    def test_render_premium_with_name_falls_back(self):
+        # Name not in the text, or no entities: plain render_premium.
+        msg = "👑 Hello"
+        self.assertEqual(
+            bot.render_premium_with_name(msg, "Nope", [_custom_entity(0, 2, 123)]),
+            bot.render_premium(msg),
+        )
+        self.assertEqual(
+            bot.render_premium_with_name(msg, "Hello", None),
+            bot.render_premium(msg),
+        )
+
+    def test_black_check_tap_shows_no_literal_plus(self):
+        # Screenshots 2-3, 2026-11-07 1:47 PM: admin sends "So hello
+        # 😁" + a black-check custom emoji; Telegram delivers it with
+        # a '+' in front of the check ("So hello 😁+✔️", badge entity
+        # only on "✔️"). The admin's own client renders the badge
+        # over the '+', so they never see it — but the tap re-sent the
+        # stored text as-is and exposed a literal "+✔️". Creation
+        # must cover the '+' with the badge entity, so the tap shows
+        # what the admin saw. Full chain: creation -> storage -> tap.
+        grin_doc = 6055522532918828000   # emoji_H_M 😁
+        badge_doc = 6055387696715537977  # emoji_H_M ✔️ (black-check)
+        raw = "So hello 😁+✔️"
+        ev = _fake_admin_event(
+            raw,
+            [_custom_entity(9, 2, grin_doc), _custom_entity(12, 2, badge_doc)],
+        )
+        plain, stored = bot.prepare_button_text(
+            raw, bot.extract_entities_for_text(ev, raw)
+        )
+        self.assertEqual(plain, raw)
+        # Stored: the badge entity now covers "+✔️" (offset 11, len 3).
+        stored_custom = [
+            (d["offset"], d["length"], d["document_id"])
+            for d in stored
+            if d["type"] == "MessageEntityCustomEmoji"
+        ]
+        self.assertEqual(
+            stored_custom, [(9, 2, grin_doc), (11, 3, badge_doc)]
+        )
+        btn_id = bot.create_custom_button(
+            "Hello 👑", plain, "green", 111, entities=stored
+        )
+        btn = bot.custom_buttons[btn_id]
+        tap_text, tap_ents = bot.render_button_message(
+            btn["text"], btn["entities"]
+        )
+        self.assertEqual(tap_text, raw)
+        # No '+' in the tap text is left uncovered by a custom emoji.
+        covered = set()
+        for e in tap_ents:
+            if type(e).__name__ == "MessageEntityCustomEmoji":
+                covered.update(range(e.offset, e.offset + e.length))
+        for i, ch in enumerate(tap_text):
+            if ch == "+":
+                self.assertIn(bot._utf16_len(tap_text[:i]), covered)
+        tap_custom = [
+            (e.offset, e.length, e.document_id)
+            for e in tap_ents
+            if type(e).__name__ == "MessageEntityCustomEmoji"
+        ]
+        self.assertEqual(tap_custom, [(9, 2, grin_doc), (11, 3, badge_doc)])
+
+    def test_legacy_button_taps_clean(self):
+        # A button created BEFORE this fix stored the badge entity
+        # only on "✔️" (offset 12, length 2) with the literal '+' in
+        # the text. The tap must still hide the '+' — no re-creation
+        # needed for old buttons.
+        grin_doc = 6055522532918828000
+        badge_doc = 6055387696715537977
+        legacy_entities = [
+            {"type": "MessageEntityCustomEmoji", "offset": 9, "length": 2, "document_id": grin_doc},
+            {"type": "MessageEntityCustomEmoji", "offset": 12, "length": 2, "document_id": badge_doc},
+        ]
+        btn_id = bot.create_custom_button(
+            "Hello 👑", "So hello 😁+✔️", "green", 111, entities=legacy_entities
+        )
+        btn = bot.custom_buttons[btn_id]
+        tap_text, tap_ents = bot.render_button_message(
+            btn["text"], btn["entities"]
+        )
+        self.assertEqual(tap_text, "So hello 😁+✔️")
+        tap_custom = [
+            (e.offset, e.length, e.document_id)
+            for e in tap_ents
+            if type(e).__name__ == "MessageEntityCustomEmoji"
+        ]
+        self.assertEqual(tap_custom, [(9, 2, grin_doc), (11, 3, badge_doc)])
+
+    def test_plus_not_before_emoji_is_untouched(self):
+        # The '+' rule only fires immediately before a custom emoji.
+        # A '+' elsewhere (or with no entity at all) survives exactly
+        # as the admin typed it.
+        badge = {
+            "type": "MessageEntityCustomEmoji",
+            "offset": 6,
+            "length": 2,
+            "document_id": 6055387696715537977,
+        }
+        plain, stored = bot.prepare_button_text("a + b ✔️", [badge])
+        self.assertEqual(plain, "a + b ✔️")
+        self.assertEqual(
+            [(d["offset"], d["length"]) for d in stored],
+            [(6, 2)],
+        )
+        self.assertEqual(bot.prepare_button_text("2+2=4", []), ("2+2=4", []))
 
 
 class TestExactUserFlow(unittest.IsolatedAsyncioTestCase):

@@ -171,6 +171,13 @@ PREMIUM_EMOJI: dict[str, int] = {
     "bronze": 5453902265922376865,     # 🥉 NewsEmoji (animated)
     "brain": 5226639745106330551,      # 🧠 GameEmoji (animated)
     "broom": 5039751080808809534,      # 🧹 Udif7rr7_by_fStikBot (animated)
+    # --- Added 2026-11-07 (live screenshot bug): these three had verified
+    # IDs in the 24 resolved sets (tests/emoji_sets.json) but were never
+    # added to the map, so 🌟/😁/✔️ rendered as plain Unicode everywhere
+    # (BUTTON NAME LOCKED showed a normal 🌟 for "Mishri 🌟").
+    "glowing_star": 6053312054985498098,  # 🌟 emoji_H_M_by_TgEmodziBot
+    "grin": 6055522532918828000,          # 😁 emoji_H_M_by_TgEmodziBot
+    "check_mark": 6055387696715537977,    # ✔️ emoji_H_M_by_TgEmodziBot
 }
 
 # Unicode placeholder (base character, without any variation selector)
@@ -182,6 +189,7 @@ PREMIUM_PLACEHOLDERS: dict[str, str] = {
     "📊": "chart",
     "💎": "diamond",
     "✅": "check",
+    "✔": "check_mark",
     "🎯": "target",
     "📈": "chart_up",
     "⚡": "lightning",
@@ -190,6 +198,7 @@ PREMIUM_PLACEHOLDERS: dict[str, str] = {
     "🌐": "globe",
     "👇": "point_down",
     "⭐": "star",
+    "🌟": "glowing_star",
     "✍": "write",
     "❌": "cross",
     "ℹ": "info",
@@ -250,6 +259,7 @@ PREMIUM_PLACEHOLDERS: dict[str, str] = {
     "🥉": "bronze",
     "🧠": "brain",
     "🧹": "broom",
+    "😁": "grin",
 }
 
 
@@ -560,11 +570,57 @@ def _remap_entities_through_markdown(raw_text: str, raw_entities: list) -> tuple
     return plain, merged
 
 
+def _cover_leading_plus(text: str, entities: list) -> list:
+    """Extend a MessageEntityCustomEmoji left by one UTF-16 unit when
+    the character immediately before it is an uncovered '+'.
+
+    Telegram inserts some custom emojis (e.g. the black-check badge)
+    with a '+' in front of the underlying character; the sender's own
+    client renders the badge over the '+', so the sender never sees
+    it — but a re-send with the entity only on the underlying
+    character exposes a literal '+' (live bug 2026-11-07: tap showed
+    'So hello 😁+✔️' while the admin's own message showed no '+').
+    Covering the '+' reproduces exactly what the sender saw. A '+'
+    that is itself covered by another entity is left alone, and a '+'
+    anywhere else is untouched. Trade-off, stated plainly: a '+'
+    deliberately typed immediately before a custom emoji will also be
+    hidden under that emoji — the same way the sender's client shows
+    it — because the two cases are indistinguishable on the wire."""
+    if not text or not entities:
+        return entities
+    covered = [
+        (int(d["offset"]), int(d["offset"]) + int(d["length"]))
+        for d in entities
+    ]
+    out = []
+    for d in entities:
+        nd = dict(d)
+        if d.get("type") == "MessageEntityCustomEmoji":
+            off = int(d["offset"])
+            if off > 0:
+                ci = _utf16_to_char_index(text, off)
+                # '+' is one UTF-16 unit, so the char before the
+                # entity sits at UTF-16 offset off - 1.
+                if ci > 0 and text[ci - 1] == "+":
+                    plus_off = off - 1
+                    if not any(s <= plus_off < e for s, e in covered):
+                        nd["offset"] = plus_off
+                        nd["length"] = int(d["length"]) + 1
+        out.append(nd)
+    return out
+
+
 def prepare_button_text(raw_text: str, raw_entities: list | None) -> tuple[str, list]:
     """What a custom button stores: the markdown-parsed plain text plus
     the admin's original entities remapped into it. Call this once, at
-    creation time, with the entities exactly as the admin sent them."""
-    return _remap_entities_through_markdown(raw_text, raw_entities or [])
+    creation time, with the entities exactly as the admin sent them.
+    A custom emoji preceded by an uncovered '+' has its entity
+    extended over the '+' (see _cover_leading_plus), so the tap shows
+    what the admin saw instead of a literal '+'."""
+    plain, entities = _remap_entities_through_markdown(
+        raw_text, raw_entities or []
+    )
+    return plain, _cover_leading_plus(plain, entities)
 
 
 def _entities_overlap(a: dict, b) -> bool:
@@ -576,9 +632,12 @@ def _entities_overlap(a: dict, b) -> bool:
 def render_button_message(text: str, stored_entities: list | None) -> tuple[str, list]:
     """Render a stored custom-button message for sending: the stored
     (admin's original) entities first, then premium_entities_for for
-    any plain Unicode emoji in the 72-map — stored entities win on any
-    overlap, so an admin's own pack is never replaced by ours."""
-    stored = list(stored_entities or [])
+    any plain Unicode emoji in the premium map — stored entities win on
+    any overlap, so an admin's own pack is never replaced by ours.
+    Stored entities are normalised with _cover_leading_plus first, so
+    buttons created before that fix (badge entity only on '✔️', with
+    a literal '+' in front of it) also tap clean."""
+    stored = _cover_leading_plus(text, list(stored_entities or []))
     entities = [e for e in (entity_from_dict(d) for d in stored) if e is not None]
     for extra in premium_entities_for(text):
         if not any(_entities_overlap(d, extra) for d in stored):
@@ -594,6 +653,50 @@ def button_icon_from_entities(entities: list | None) -> int | None:
         if d.get("type") == "MessageEntityCustomEmoji" and d.get("document_id"):
             return int(d["document_id"])
     return None
+
+
+def render_premium_with_name(
+    text: str, name: str, name_entities: list | None
+) -> tuple[str, list]:
+    """render_premium, plus the admin's ORIGINAL entities for `name`
+    (a substring of the rendered text, e.g. the button name echoed in
+    BUTTON NAME LOCKED) re-applied on top — originals win on overlap.
+
+    render_premium alone maps by Unicode, so a 🌟 (or any premium
+    emoji not in the map) renders as plain Unicode in the echo, and a
+    mapped 👑 renders as our pack instead of the admin's own pack
+    (live bug 2026-11-07: BUTTON NAME LOCKED showed a normal 🌟/👑).
+    Only overlapping MessageEntityCustomEmoji entities are replaced;
+    bold/code/etc. stay, because Telegram renders a custom emoji
+    inside a bold span fine. Falls back to plain render_premium when
+    the name is not found (e.g. markdown changed it) or has no
+    entities."""
+    plain, entities = render_premium(text)
+    if not name or not name_entities:
+        return plain, entities
+    idx = plain.find(name)
+    if idx < 0:
+        return plain, entities
+    shift = _utf16_len(plain[:idx])
+    merged = list(entities)
+    for d in name_entities:
+        if d.get("type") != "MessageEntityCustomEmoji":
+            continue
+        nd = dict(d)
+        nd["offset"] = int(nd["offset"]) + shift
+        merged = [
+            e
+            for e in merged
+            if not (
+                type(e).__name__ == "MessageEntityCustomEmoji"
+                and _entities_overlap(nd, e)
+            )
+        ]
+        e = entity_from_dict(nd)
+        if e is not None:
+            merged.append(e)
+    merged.sort(key=lambda e: (e.offset, e.length))
+    return plain, merged
 
 
 def preview_custom_button(name: str, colour: str, text: str, entities: list | None) -> tuple[str, list]:
@@ -2970,10 +3073,14 @@ async def admin_callback_router(event):
             return
         await event.answer("✅ Button created!", alert=True)
         text, btns = build_custom_buttons_payload()
-        await edit_premium(event, 
+        # Echo the name with the admin's OWN premium emoji, same as
+        # BUTTON NAME LOCKED — not the map's version of it.
+        done_plain, done_ents = render_premium_with_name(
             f"✅ **Button ban gaya!** `#{btn_id}` **{state['name']}** (`{state.get('style', 'blue')}`)\n\n{text}",
-            buttons=btns,
+            state["name"],
+            state.get("name_entities"),
         )
+        await event.edit(done_plain, formatting_entities=done_ents, buttons=btns)
         return
 
     if data == "adm_cb_cancel":
@@ -3903,15 +4010,20 @@ async def handle_admin_chat_state(event):
         state["name"] = raw_txt
         # The button's icon is the admin's OWN premium emoji from the
         # name (first custom-emoji entity); None = default label icon.
-        state["name_icon"] = button_icon_from_entities(
-            extract_entities_for_text(event, raw_txt)
-        )
+        # Keep the full entity list too: BUTTON NAME LOCKED echoes the
+        # name, and render_premium alone would render a 🌟 (or any
+        # emoji not in the map) as plain Unicode, and a mapped 👑 as
+        # our pack instead of the admin's own pack.
+        state["name_entities"] = extract_entities_for_text(event, raw_txt)
+        state["name_icon"] = button_icon_from_entities(state["name_entities"])
         state["step"] = "cb_step_text"
-        await reply_premium(event, 
+        locked_plain, locked_ents = render_premium_with_name(
             f"{ui_header('BUTTON NAME LOCKED', f'NAME: {raw_txt}')}\n\n"
             "👉 **Step 2/3: Ab wo MESSAGE TEXT bhejo jo user ko button tap karne par dikhega:**",
-            buttons=CANCEL_BTN,
+            raw_txt,
+            state["name_entities"],
         )
+        await event.reply(locked_plain, formatting_entities=locked_ents, buttons=CANCEL_BTN)
 
     # CB-2. Custom Button: Message text (shown when tapped)
     elif step == "cb_step_text":
@@ -4223,9 +4335,14 @@ async def create_button_slash(event):
         )
     except ValueError as e:
         return await reply_premium(event, str(e))
-    await reply_premium(event, 
-        f"✅ **Button ban gaya!** `#{btn_id}` **{name}** (`{style}`) — user ke menu me dikhega."
+    # Echo the name with the admin's OWN premium emoji, same as
+    # BUTTON NAME LOCKED — not the map's version of it.
+    done_plain, done_ents = render_premium_with_name(
+        f"✅ **Button ban gaya!** `#{btn_id}` **{name}** (`{style}`) — user ke menu me dikhega.",
+        name,
+        name_entities,
     )
+    await event.reply(done_plain, formatting_entities=done_ents)
 
 
 @client.on(events.NewMessage(pattern=r"^/listbuttons$"))
