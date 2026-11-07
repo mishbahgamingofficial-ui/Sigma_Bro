@@ -1,0 +1,23 @@
+services:
+  - type: web
+    name: sigma-bro
+    env: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: python bot.py
+    healthCheckPath: /health
+    envVars:
+      - key: PYTHON_VERSION
+        value: "3.12.0"
+      - key: API_ID
+        sync: false
+      - key: API_HASH
+        sync: false
+      - key: BOT_TOKEN
+        sync: false
+      - key: ADMIN_IDS
+        sync: false
+      - key: SESSION_STRING
+        sync: false
+      - key: DASHBOARD_TOKEN
+        sync: false

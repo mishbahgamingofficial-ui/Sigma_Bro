@@ -3,6 +3,9 @@ import re
 import time
 import json
 import asyncio
+import functools
+import hashlib
+import hmac
 import logging
 import sqlite3
 from datetime import datetime, timedelta
@@ -43,6 +46,7 @@ API_HASH = os.environ.get("API_HASH", "")
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "")
 PORT = int(os.environ.get("PORT", 10000))
 SESSION_STRING = os.environ.get("SESSION_STRING", "")
+DASHBOARD_TOKEN = os.environ.get("DASHBOARD_TOKEN", "")
 
 START_TIME = time.time()
 
@@ -68,7 +72,6 @@ banned_users: set[int] = set()
 user_join_dates: dict[int, str] = {}
 user_meta: dict[int, dict] = {}  # {uid: {"referred_by": int, "referrals": int, "last_seen": str, "vip": int}}
 saved_messages: dict[int, dict] = {}
-button_forwards: dict[str, list] = {}
 
 welcome_enabled = True
 animations_enabled = True
@@ -81,7 +84,7 @@ user_menu_text = "👇"
 support_username = "@SAHILOFFICIAL_0"
 force_channels: list[str] = []  # Supports multiple channels!
 banner_config = {"msg_id": 0, "chat_id": 0}
-click_stats = {"prediction": 0, "hack": 0, "support": 0, "vip_profile": 0}
+click_stats = {"support": 0, "vip_profile": 0}
 anim_style = "royal_gold"  # royal_gold | cyberpunk | matrix | quantum | stealth
 
 recently_welcomed: set[int] = set()
@@ -93,7 +96,7 @@ rate_limit_bucket: dict[int, list[float]] = {}  # Anti-flood tracking
 
 ADMIN_KB_LABELS = {
     "📊 stats", "⚙️ status", "📢 broadcast", "✉️ send message",
-    "🔘 set button", "🗑 clear button", "🔢 set sequence", "🖼️ menu & banner",
+    "🔢 set sequence", "🖼️ menu & banner",
     "🔒 force join", "🤖 auto-replies", "👑 manage admins", "🔇 toggle welcome",
     "📁 backup", "🔄 restore", "🧹 cleanup", "🔍 find user", "🛠 maintenance",
     "🎬 anim theme", "panel", "menu", "admin"
@@ -135,119 +138,6 @@ def make_bar(pct: int, length: int = 10, style: str = "modern") -> str:
     return "█" * filled + "░" * (length - filled)
 
 
-# ------------------ MULTI-THEME LUXURY ANIMATION PRESETS ------------------
-ANIM_THEMES = {
-    "royal_gold": {
-        "hack": [
-            (
-                "╭━━━✦ **👑 ROYAL VIP VAULT** ✦━━━╮\n"
-                "┆ 🔐 `Authenticating VIP Passkey...`\n"
-                "┆ `▰▰▱▱▱▱▱▱▱▱ 18%`\n"
-                "╰━━━━━━━━━━━━━━━━━━━━━━━╯",
-                0.32,
-            ),
-            (
-                "╭━━━✦ **👑 ROYAL VIP VAULT** ✦━━━╮\n"
-                "┆ 🛰 `Establishing Encrypted Uplink...`\n"
-                "┆ `▰▰▰▰▰▱▱▱▱▱ 52%`\n"
-                "╰━━━━━━━━━━━━━━━━━━━━━━━╯",
-                0.32,
-            ),
-            (
-                "╭━━━✦ **👑 ROYAL VIP VAULT** ✦━━━╮\n"
-                "┆ 💎 `Unsealing Number Hack Archive...`\n"
-                "┆ `▰▰▰▰▰▰▰▰▱▱ 86%`\n"
-                "╰━━━━━━━━━━━━━━━━━━━━━━━╯",
-                0.32,
-            ),
-            (
-                "╭━━━✦ **👑 ROYAL VIP VAULT** ✦━━━╮\n"
-                "┆ ✨ **VIP PACKAGE UNLOCKED (100%)**\n"
-                "┆ `▰▰▰▰▰▰▰▰▰▰ 100%` 🚀\n"
-                "╰━━━━━━━━━━━━━━━━━━━━━━━╯",
-                0.35,
-            ),
-        ],
-        "prediction": [
-            (
-                "╭━━━✦ **📈 LUXURY AI ORACLE** ✦━━━╮\n"
-                "┆ 🧠 `Syncing Live Market Liquidity...`\n"
-                "┆ `▰▰▱▱▱▱▱▱▱▱ 22%`\n"
-                "╰━━━━━━━━━━━━━━━━━━━━━━━╯",
-                0.32,
-            ),
-            (
-                "╭━━━✦ **📈 LUXURY AI ORACLE** ✦━━━╮\n"
-                "┆ 📊 `Scanning 10,000+ Colour Cycles...`\n"
-                "┆ `▰▰▰▰▰▰▱▱▱▱ 64%`\n"
-                "╰━━━━━━━━━━━━━━━━━━━━━━━╯",
-                0.32,
-            ),
-            (
-                "╭━━━✦ **📈 LUXURY AI ORACLE** ✦━━━╮\n"
-                "┆ 🎯 `Locking 99.6% Precision Signal...`\n"
-                "┆ `▰▰▰▰▰▰▰▰▰▱ 94%`\n"
-                "╰━━━━━━━━━━━━━━━━━━━━━━━╯",
-                0.32,
-            ),
-            (
-                "╭━━━✦ **📈 LUXURY AI ORACLE** ✦━━━╮\n"
-                "┆ 💸 **GOLDEN SIGNAL READY (100%)**\n"
-                "┆ `▰▰▰▰▰▰▰▰▰▰ 100%` ✨\n"
-                "╰━━━━━━━━━━━━━━━━━━━━━━━╯",
-                0.35,
-            ),
-        ],
-    },
-    "cyberpunk": {
-        "hack": [
-            ("⚡ `[ROOT] Connecting to Dark-Node Proxy Server...`\n`[█░░░░░░░░░] 12%`", 0.32),
-            ("🌐 `[BYPASS] Injecting packet spoofing into firewall...`\n`[███░░░░░░░] 34%`", 0.32),
-            ("🔐 `[CRACK] Bypassing SHA-256 Security Matrix...`\n`[█████░░░░░] 58%`", 0.32),
-            ("🧬 `[DECRYPT] Unlocking VIP Number Hack Payload...`\n`[████████░░] 84%`", 0.32),
-            ("📂 `[VERIFIED] Checksum matched! Extracting files...`\n`[██████████] 100%`", 0.32),
-            ("✅ **SUCCESS:** Package extracted securely. Sending now... 🚀", 0.35),
-        ],
-        "prediction": [
-            ("🤖 `[QUANTUM-AI] Booting Neural Prediction Engine v5.0...`\n`[█░░░░░░░░░] 15%`", 0.32),
-            ("📊 `[MARKET-SCAN] Fetching live colour trading history...`\n`[████░░░░░░] 42%`", 0.32),
-            ("🧠 `[DEEP-LEARN] Analyzing 10,000+ winning patterns...`\n`[███████░░░] 71%`", 0.32),
-            ("🔍 `[ACCURACY] Filtering 99.4% high-probability trend...`\n`[█████████░] 93%`", 0.32),
-            ("🎯 `[SIGNAL LOCKED] High-Win Colour Prediction Ready!`\n`[██████████] 100%`", 0.32),
-            ("🎯 **SIGNAL READY:** Forwarding prediction details... 💸", 0.35),
-        ],
-    },
-    "matrix": {
-        "hack": [
-            ("🟢 `01001101 [MATRIX-NODE] Entering Mainframe...`\n`[▓▓░░░░░░░░] 18%`", 0.32),
-            ("🟢 `10110010 [DECODE] Tracing encrypted TCP stream...`\n`[▓▓▓▓░░░░░░] 44%`", 0.32),
-            ("🟢 `01110101 [OVERFLOW] Overriding kernel permissions...`\n`[▓▓▓▓▓▓▓░░░] 76%`", 0.32),
-            ("🟢 `11111111 [ACCESS GRANTED] Dumping VIP Hack Files...`\n`[▓▓▓▓▓▓▓▓▓▓] 100%`", 0.32),
-            ("🔓 **MATRIX UNLOCKED:** Delivering payload... ⚡", 0.35),
-        ],
-        "prediction": [
-            ("🟢 `00101101 [ORACLE-AI] Synchronizing Matrix Seed...`\n`[▓▓░░░░░░░░] 20%`", 0.32),
-            ("🟢 `11010110 [PATTERN] Computing RNG hash sequence...`\n`[▓▓▓▓▓░░░░░] 55%`", 0.32),
-            ("🟢 `01011100 [PREDICT] Next colour outcome isolated...`\n`[▓▓▓▓▓▓▓▓▓░] 92%`", 0.32),
-            ("💎 **ORACLE LOCKED:** Sending VIP Colour Signal... 🚀", 0.35),
-        ],
-    },
-    "quantum": {
-        "hack": [
-            ("⚛️ `[Q-CORE] Initializing 128-Qubit Entanglement...`\n`[▰▱▱▱▱▱▱▱▱▱] 14%`", 0.32),
-            ("🛸 `[TUNNEL] Quantum tunneling past server auth...`\n`[▰▰▰▰▱▱▱▱▱▱] 46%`", 0.32),
-            ("💠 `[SUPERPOSITION] Collapsing key possibilities...`\n`[▰▰▰▰▰▰▰▰▱▱] 82%`", 0.32),
-            ("✨ `[SINGULARITY] VIP Hack Package Materialized!`\n`[▰▰▰▰▰▰▰▰▰▰] 100%`", 0.35),
-        ],
-        "prediction": [
-            ("🌌 `[NEBULA-AI] Calibrating temporal market sensors...`\n`[▰▰▱▱▱▱▱▱▱▱] 22%`", 0.32),
-            ("⚡ `[SYNAPSE] Simulating 1,000,000 trade timelines...`\n`[▰▰▰▰▰▰▱▱▱▱] 64%`", 0.32),
-            ("🔮 `[CONVERGENCE] 99.8% Probability Vector Locked!`\n`[▰▰▰▰▰▰▰▰▰▰] 100%`", 0.35),
-        ],
-    },
-}
-
-
 def get_uptime():
     seconds = int(time.time() - START_TIME)
     days, seconds = divmod(seconds, 86400)
@@ -274,10 +164,16 @@ def check_rate_limit(uid: int, max_events: int = 7, window: float = 4.0) -> bool
     if uid in ADMIN_IDS:
         return False
     now = time.time()
-    history = rate_limit_bucket.get(uid, [])
-    history = [t for t in history if now - t < window]
+    history = [t for t in rate_limit_bucket.get(uid, []) if now - t < window]
     history.append(now)
     rate_limit_bucket[uid] = history
+    # Prune stale buckets so the dict cannot grow forever as new
+    # users arrive (previously entries were never removed).
+    if len(rate_limit_bucket) > 1000:
+        for old_uid in [
+            u for u, h in rate_limit_bucket.items() if not h or now - h[-1] >= window
+        ]:
+            rate_limit_bucket.pop(old_uid, None)
     return len(history) > max_events
 
 
@@ -340,11 +236,6 @@ def init_db():
                 key TEXT PRIMARY KEY,
                 value TEXT
             );
-            CREATE TABLE IF NOT EXISTS button_msgs (
-                btn_key TEXT,
-                msg_id INTEGER NOT NULL,
-                from_chat INTEGER NOT NULL
-            );
             CREATE TABLE IF NOT EXISTS auto_replies (
                 keyword TEXT PRIMARY KEY,
                 response TEXT
@@ -354,6 +245,13 @@ def init_db():
             );
             CREATE TABLE IF NOT EXISTS banned (
                 user_id INTEGER PRIMARY KEY
+            );
+            CREATE TABLE IF NOT EXISTS uid_submissions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                telegram_id INTEGER NOT NULL,
+                uid TEXT NOT NULL,
+                status TEXT DEFAULT 'pending',
+                created_at TEXT NOT NULL
             );
             """
         )
@@ -372,11 +270,10 @@ def init_db():
                     conn.execute(f"ALTER TABLE users ADD COLUMN {col_name} {col_def}")
                 except Exception:
                     pass
-        return conn
 
 
 def load_from_db():
-    global tracked_users, blocked_users, banned_users, user_join_dates, user_meta, saved_messages, button_forwards
+    global tracked_users, blocked_users, banned_users, user_join_dates, user_meta, saved_messages
     global welcome_enabled, animations_enabled, maintenance_mode, user_menu_text, support_username
     global force_channels, banner_config, click_stats, anim_style, auto_replies, ADMIN_IDS
 
@@ -417,13 +314,6 @@ def load_from_db():
                 "from_chat": fchat,
             }
 
-        cur.execute("SELECT btn_key, msg_id, from_chat FROM button_msgs")
-        button_forwards.clear()
-        for key, mid, fchat in cur.fetchall():
-            if key not in button_forwards:
-                button_forwards[key] = []
-            button_forwards[key].append({"msg_id": mid, "from_chat": fchat})
-
         cur.execute("SELECT key, value FROM settings")
         for k, v in cur.fetchall():
             if k == "welcome_enabled":
@@ -461,7 +351,16 @@ def load_from_db():
             elif k == "click_stats":
                 try:
                     loaded_stats = json.loads(v)
-                    click_stats.update(loaded_stats)
+                    # Only keep keys this version still tracks; old
+                    # hack/prediction counters from pre-removal backups
+                    # are dropped instead of resurrecting dead modules.
+                    click_stats.update(
+                        {
+                            key: val
+                            for key, val in loaded_stats.items()
+                            if key in click_stats
+                        }
+                    )
                 except Exception:
                     pass
 
@@ -514,19 +413,6 @@ def save_message_step(step: int, data: dict):
         )
 
 
-def add_button_config(key: str, msg_id: int, from_chat: int):
-    with sqlite3.connect(str(DB_PATH)) as conn:
-        conn.execute(
-            "INSERT INTO button_msgs (btn_key, msg_id, from_chat) VALUES (?,?,?)",
-            (key, msg_id, from_chat),
-        )
-
-
-def delete_button_config(key: str):
-    with sqlite3.connect(str(DB_PATH)) as conn:
-        conn.execute("DELETE FROM button_msgs WHERE btn_key=?", (key,))
-
-
 def set_setting(key: str, value: str):
     with sqlite3.connect(str(DB_PATH)) as conn:
         conn.execute(
@@ -539,16 +425,6 @@ def increment_click(key: str):
     set_setting("click_stats", json.dumps(click_stats))
 
 
-def get_chat_id(reply_msg, event):
-    if hasattr(reply_msg, "chat_id") and reply_msg.chat_id:
-        return reply_msg.chat_id
-    elif hasattr(reply_msg, "peer_id"):
-        pid = reply_msg.peer_id
-        if isinstance(pid, PeerUser):
-            return pid.user_id
-        elif isinstance(pid, PeerChannel):
-            return pid.channel_id
-    return event.chat_id
 
 
 def get_growth_metrics():
@@ -569,15 +445,34 @@ client = TelegramClient(
 
 
 # ------------------ GLASSMORPHISM LUXURY WEB DASHBOARD & API ------------------
+def dashboard_authorized(request) -> bool:
+    """True only when a correct DASHBOARD_TOKEN is supplied."""
+    if not DASHBOARD_TOKEN:
+        return False
+    supplied = request.query.get("token", "") or request.headers.get(
+        "X-Dashboard-Token", ""
+    )
+    return bool(supplied) and hmac.compare_digest(supplied, DASHBOARD_TOKEN)
+
+
 async def web_handler(request):
+    if not DASHBOARD_TOKEN:
+        return web.Response(
+            text="Dashboard disabled: set the DASHBOARD_TOKEN env var.",
+            status=503,
+        )
+    if not dashboard_authorized(request):
+        return web.Response(
+            text="Unauthorized: a valid dashboard token is required.",
+            status=401,
+        )
     total_u = len(tracked_users)
     active_users = total_u - len(blocked_users)
     reach_pct = int((active_users / max(1, total_u)) * 100) if total_u else 100
     j_today, j_yest, vip_cnt = get_growth_metrics()
     total_clicks = sum(click_stats.values())
-    hack_c = click_stats.get("hack", 0)
-    pred_c = click_stats.get("prediction", 0)
     sup_c = click_stats.get("support", 0)
+    vip_c = click_stats.get("vip_profile", 0)
     status_label = "MAINTENANCE" if maintenance_mode else "OPERATIONAL"
     status_color = "#f59e0b" if maintenance_mode else "#10b981"
 
@@ -719,7 +614,7 @@ async def web_handler(request):
       <div class="kpi">
         <div class="kpi-label">MODULE CLICKS</div>
         <div class="kpi-val">{total_clicks}</div>
-        <div class="kpi-sub">⚡ {hack_c} | 📊 {pred_c} | 🎧 {sup_c}</div>
+        <div class="kpi-sub">🎧 {sup_c} support | 💎 {vip_c} VIP views</div>
       </div>
     </div>
 
@@ -742,23 +637,140 @@ async def web_handler(request):
 
 
 async def health_json_handler(request):
-    return web.json_response(
-        {
-            "status": "maintenance" if maintenance_mode else "online",
-            "uptime": get_uptime(),
-            "total_users": len(tracked_users),
-            "active_users": len(tracked_users) - len(blocked_users),
-            "blocked_users": len(blocked_users),
-            "banned_users": len(banned_users),
-            "theme": anim_style,
-            "clicks": click_stats,
-        }
+    # Minimal on purpose: Render's health check needs a 200, nobody
+    # needs user/admin/click counts from a public endpoint.
+    return web.json_response({"status": "ok", "uptime": get_uptime()})
+
+
+def validate_init_data(init_data: str, bot_token: str):
+    """Validate Telegram WebApp initData (HMAC-SHA256, Bot API spec).
+
+    Returns the parsed ``user`` dict on success, else None.
+    """
+    if not init_data or not bot_token:
+        return None
+    try:
+        from urllib.parse import parse_qsl
+
+        pairs = dict(parse_qsl(init_data, keep_blank_values=True))
+        received_hash = pairs.pop("hash", None)
+        if not received_hash:
+            return None
+        auth_date = int(pairs.get("auth_date", "0"))
+        if auth_date <= 0 or time.time() - auth_date > 86400:
+            return None
+        data_check = "\n".join(f"{k}={pairs[k]}" for k in sorted(pairs))
+        secret = hashlib.sha256(bot_token.encode()).digest()
+        expected = hmac.new(
+            secret, data_check.encode(), hashlib.sha256
+        ).hexdigest()
+        if not hmac.compare_digest(expected, received_hash):
+            return None
+        user = json.loads(pairs.get("user", "{}"))
+        if not isinstance(user, dict) or "id" not in user:
+            return None
+        return user
+    except Exception:
+        return None
+
+
+VERIFY_PAGE_HTML = """<!DOCTYPE html>
+<html lang="en"><head><meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Sigma_Bro — Verify UID</title>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<style>body{font-family:sans-serif;background:#0A0B0D;color:#F3F4F6;
+margin:0;padding:24px}input{width:100%;padding:12px;margin:12px 0;
+background:#0E1014;color:#F3F4F6;border:1px solid #2A2E39;border-radius:6px}
+button{width:100%;padding:12px;background:#10B981;color:#04130D;border:0;
+border-radius:6px;font-weight:700}#msg{margin-top:14px}</style></head>
+<body><h2>Verify your UID</h2>
+<p>Enter the UID from your registered account. It goes straight to the admins.</p>
+<input id="uid" placeholder="Enter your UID" maxlength="20">
+<button id="go">Submit UID</button><div id="msg"></div>
+<script>
+const tg = window.Telegram && window.Telegram.WebApp ? window.Telegram.WebApp : null;
+document.getElementById('go').onclick = async () => {
+  const msg = document.getElementById('msg');
+  if (!tg || !tg.initData) { msg.textContent = 'Please open this page from inside Telegram.'; return; }
+  const uid = document.getElementById('uid').value.trim();
+  msg.textContent = 'Submitting...';
+  const r = await fetch('/api/submit-uid', {method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({uid: uid, initData: tg.initData})});
+  const d = await r.json();
+  msg.textContent = d.ok ? (d.status === 'already_submitted'
+    ? 'Already submitted — an admin will check it.'
+    : 'Submitted! An admin will check your UID shortly.')
+    : ('Error: ' + (d.error || 'failed'));
+};
+</script></body></html>"""
+
+
+async def verify_page_handler(request):
+    return web.Response(text=VERIFY_PAGE_HTML, content_type="text/html")
+
+
+async def submit_uid_handler(request):
+    try:
+        payload = await request.json()
+    except Exception:
+        return web.json_response(
+            {"ok": False, "error": "Invalid JSON."}, status=400
+        )
+    uid = str(payload.get("uid", "")).strip().upper()
+    if not re.fullmatch(r"(?:UID-)?[A-Z0-9]{6,20}", uid):
+        return web.json_response(
+            {"ok": False, "error": "Invalid UID format."}, status=400
+        )
+    user = validate_init_data(str(payload.get("initData", "")), BOT_TOKEN)
+    if user is None:
+        return web.json_response(
+            {"ok": False, "error": "Telegram validation failed."}, status=401
+        )
+    tg_id = int(user["id"])
+    with sqlite3.connect(str(DB_PATH)) as conn:
+        cur = conn.cursor()
+        cur.execute(
+            "SELECT id FROM uid_submissions WHERE telegram_id=? AND uid=? "
+            "AND status='pending' AND created_at > datetime('now', '-1 hour')",
+            (tg_id, uid),
+        )
+        if cur.fetchone():
+            return web.json_response({"ok": True, "status": "already_submitted"})
+        cur.execute(
+            "INSERT INTO uid_submissions (telegram_id, uid, status, created_at) "
+            "VALUES (?, ?, 'pending', datetime('now'))",
+            (tg_id, uid),
+        )
+    display = f"@{user['username']}" if user.get("username") else (
+        user.get("first_name") or "User"
     )
+    text = (
+        f"{ui_header('NEW UID SUBMISSION', 'VERIFY PANEL')}\n\n"
+        f"👤 **From:** [{display}](tg://user?id={tg_id})\n"
+        f"🆔 **Telegram ID:** `{tg_id}`\n"
+        f"🔑 **UID:** `{uid}`\n\n"
+        "👉 *Check this UID and reply to the user.*"
+    )
+    for admin_id in ADMIN_IDS:
+        try:
+            await client.send_message(admin_id, text)
+        except Exception:
+            pass
+    return web.json_response({"ok": True, "status": "submitted"})
 
 
 async def start_web():
     app = web.Application()
-    app.add_routes([web.get("/", web_handler), web.get("/health", health_json_handler)])
+    app.add_routes(
+        [
+            web.get("/", web_handler),
+            web.get("/health", health_json_handler),
+            web.get("/verify", verify_page_handler),
+            web.post("/api/submit-uid", submit_uid_handler),
+        ]
+    )
     runner = web.AppRunner(app)
     await runner.setup()
     site = web.TCPSite(runner, "0.0.0.0", PORT)
@@ -768,11 +780,12 @@ async def start_web():
 
 # ------------------ DECORATORS & KEYBOARDS ------------------
 def admin_only(func):
+    @functools.wraps(func)
     async def wrapper(event):
         if event.sender_id not in ADMIN_IDS:
             await event.reply("🚫 `[Access Denied] Luxury Admin clearance required.`")
             return
-        await func(event)
+        return await func(event)
 
     return wrapper
 
@@ -781,7 +794,6 @@ def get_admin_keyboard():
     return [
         [Button.text("📊 Stats", resize=True), Button.text("⚙️ Status", resize=True)],
         [Button.text("📢 Broadcast", resize=True), Button.text("✉️ Send Message", resize=True)],
-        [Button.text("🔘 Set Button", resize=True), Button.text("🗑 Clear Button", resize=True)],
         [Button.text("🔢 Set Sequence", resize=True), Button.text("🖼️ Menu & Banner", resize=True)],
         [Button.text("🔒 Force Join", resize=True), Button.text("🤖 Auto-Replies", resize=True)],
         [Button.text("👑 Manage Admins", resize=True), Button.text("🔍 Find User", resize=True)],
@@ -845,7 +857,10 @@ async def get_unjoined_channels(uid: int) -> list[str]:
         except UserNotParticipantError:
             missing.append(clean_ch)
         except Exception as e:
+            # Fail closed: an unknown error (bot not admin in the
+            # channel, bad config, ...) must not silently pass the gate.
             logger.warning(f"Force join check error (@{clean_ch}): {e}")
+            missing.append(clean_ch)
     return missing
 
 
@@ -854,10 +869,10 @@ async def is_user_joined(uid: int) -> bool:
     return len(missing) == 0
 
 
-async def send_force_join_prompt(event, key: str):
+async def send_force_join_prompt(event):
     missing = await get_unjoined_channels(event.sender_id)
     if not missing:
-        return await send_button_forward(event, key)
+        return
 
     btns = []
     status_lines = []
@@ -877,7 +892,7 @@ async def send_force_join_prompt(event, key: str):
             )
 
     btns.append(
-        [Button.inline("🔓 Verify & Unlock VIP Access", data=f"usr_verify_{key}".encode())]
+        [Button.inline("🔓 Verify & Unlock VIP Access", data=b"usr_verify")]
     )
     joined_count = len(force_channels) - len(missing)
     pct = int((joined_count / max(1, len(force_channels))) * 100)
@@ -893,21 +908,20 @@ async def send_force_join_prompt(event, key: str):
     await event.reply(msg_text, buttons=btns)
 
 
-@client.on(events.CallbackQuery(pattern=b"^usr_verify_(hack|prediction)$"))
+@client.on(events.CallbackQuery(pattern=b"^usr_verify$"))
 async def user_verify_force_join(event):
-    key = event.pattern_match.group(1).decode("utf-8")
     missing = await get_unjoined_channels(event.sender_id)
     if missing:
         return await event.answer(
             f"⚠️ Verification Failed! Please join the remaining {len(missing)} VIP channel(s) first.",
             alert=True,
         )
-    await event.answer("✨ VIP Clearance Verified! Unlocking package...")
+    await event.answer("✨ VIP Clearance Verified!")
     try:
         await event.delete()
     except Exception:
         pass
-    await send_button_forward(event, key, is_callback=True)
+    await send_user_menu(event.sender_id)
 
 
 # ------------------ ADMIN ALERTS (WITH 1-CLICK LUXURY BUTTONS) ------------------
@@ -961,10 +975,10 @@ async def remove_welcome_cooldown(uid):
 
 
 async def send_user_menu(entity):
-    # 🔥 EXACT 3 REPLY KEYBOARD BUTTONS PRESERVED AS REQUESTED 🔥
+    # Forward system removed (2026-11-07): the Hack / Colour Trading
+    # buttons are gone — they only forwarded admin-configured files.
+    # The menu is now just Contact Support; VIP lives under /vip.
     btns = [
-        [Button.text("⚡️ I Want Number HACK", resize=True)],
-        [Button.text("📊 How To Start COLOUR TRADING", resize=True)],
         [Button.text("🎧 Contact Support", resize=True)],
     ]
     try:
@@ -994,14 +1008,17 @@ async def send_welcome_sequence(user, ref_id: int = 0):
     recently_welcomed.add(uid)
 
     if getattr(user, "is_bot", False):
+        asyncio.create_task(remove_welcome_cooldown(uid))
         return
 
     try:
         full_user = await client.get_input_entity(uid)
         if not isinstance(full_user, InputPeerUser):
+            asyncio.create_task(remove_welcome_cooldown(uid))
             return
         access_hash = full_user.access_hash
     except Exception:
+        asyncio.create_task(remove_welcome_cooldown(uid))
         return
 
     is_new_user = uid not in tracked_users
@@ -1111,7 +1128,7 @@ async def start(event):
     if maintenance_mode and event.sender_id not in ADMIN_IDS:
         return await event.reply(
             f"{ui_header('VIP SYSTEM UPGRADE', 'SCHEDULED MAINTENANCE')}\n\n"
-            "⚡ Our core servers and AI prediction nodes are currently undergoing a scheduled luxury upgrade.\n"
+            "⚡ Our core servers are currently undergoing a scheduled upgrade.\n"
             "⏳ *Please check back in a few minutes!*"
         )
 
@@ -1164,7 +1181,43 @@ async def start(event):
         user = await event.get_sender()
         if user:
             await send_welcome_sequence(user, ref_id=ref_id)
-            await send_user_menu(user)
+            # The force-join gate used to live only behind the removed
+            # Hack/Prediction buttons; enforce it here instead so the
+            # configured channels still mean something.
+            if force_channels and not await is_user_joined(event.sender_id):
+                await send_force_join_prompt(event)
+            else:
+                await send_user_menu(user)
+            await event.reply("ℹ️ Type /help anytime to see all commands.")
+
+
+@client.on(events.NewMessage(pattern=r"(?i)^/help$"))
+async def help_cmd(event):
+    if event.sender_id in banned_users:
+        return
+    if event.sender_id in ADMIN_IDS:
+        text = (
+            f"{ui_header('HELP — ADMIN', 'COMMANDS')}\n\n"
+            "👑 **Admin:** /stats, /status, /broadcast, /send <uid> <text>, "
+            "/setmsg<n> <text>, /addadmin <uid>, /deladmin <uid>, /listadmins, "
+            "/setreply <keyword> | <reply>, /delreply <keyword>, /listreplies, "
+            "/restore, /cancel, /del, /togglewelcome, /cleanup, /backup\n"
+            "👤 **User:** /start, /help, /vip, /profile, /myid, /invite\n\n"
+            "💡 *Use the bottom keyboard or the Admin Panel buttons for most actions.*"
+        )
+    else:
+        text = (
+            f"{ui_header('HELP', 'COMMANDS')}\n\n"
+            "👤 **Commands:**\n"
+            "• /start — open the menu\n"
+            "• /vip — your VIP card & referral link\n"
+            "• /profile — same as /vip\n"
+            "• /myid — your VIP card (includes your Telegram ID)\n"
+            "• /invite — your referral link\n"
+            "• /help — this list\n\n"
+            "🎧 *Need help? Tap 🎧 Contact Support on your keyboard.*"
+        )
+    await event.reply(text)
 
 
 def build_vip_lounge_card(uid: int) -> tuple[str, list]:
@@ -1178,7 +1231,7 @@ def build_vip_lounge_card(uid: int) -> tuple[str, list]:
     pct = min(100, int((refs / 5) * 100))
 
     share_text = quote(
-        "🔥 Join this VIP Hack & Colour Trading Prediction Bot for instant winning signals!"
+        "🔥 Join this VIP bot for member updates, support and VIP perks!"
     )
     share_url = f"https://t.me/share/url?url={quote(ref_link)}&text={share_text}"
 
@@ -1258,42 +1311,6 @@ async def usr_vip_back_cb(event):
 # ------------------ USER KEYBOARD BUTTON HANDLERS & ANIMATIONS ------------------
 @client.on(
     events.NewMessage(
-        func=lambda e: e.is_private and e.text and "number hack" in e.text.lower()
-    )
-)
-async def hack_button_handler(event):
-    if event.sender_id in banned_users or check_rate_limit(event.sender_id):
-        return
-    if maintenance_mode and event.sender_id not in ADMIN_IDS:
-        return await event.reply(
-            "🛠 **System is currently undergoing VIP Maintenance. Please try again shortly!**"
-        )
-    increment_click("hack")
-    if not await is_user_joined(event.sender_id):
-        return await send_force_join_prompt(event, "hack")
-    await send_button_forward(event, "hack")
-
-
-@client.on(
-    events.NewMessage(
-        func=lambda e: e.is_private and e.text and "colour trading" in e.text.lower()
-    )
-)
-async def prediction_button_handler(event):
-    if event.sender_id in banned_users or check_rate_limit(event.sender_id):
-        return
-    if maintenance_mode and event.sender_id not in ADMIN_IDS:
-        return await event.reply(
-            "🛠 **System is currently undergoing VIP Maintenance. Please try again shortly!**"
-        )
-    increment_click("prediction")
-    if not await is_user_joined(event.sender_id):
-        return await send_force_join_prompt(event, "prediction")
-    await send_button_forward(event, "prediction")
-
-
-@client.on(
-    events.NewMessage(
         func=lambda e: e.is_private and e.text and "contact support" in e.text.lower()
     )
 )
@@ -1310,7 +1327,7 @@ async def contact_admin_handler(event):
     sup_frames = [
         (
             "╭━━━✦ **🎧 VIP CONCIERGE** ✦━━━╮\n"
-            "┆ 🔐 `Opening 256-Bit Encrypted Line...`\n"
+            "┆ 📡 `Opening Support Line...`\n"
             "┆ `▰▰▰▱▱▱▱▱▱▱ 32%`\n"
             "╰━━━━━━━━━━━━━━━━━━━━━━━╯",
             0.3,
@@ -1324,7 +1341,7 @@ async def contact_admin_handler(event):
         ),
         (
             "╭━━━✦ **🎧 VIP CONCIERGE** ✦━━━╮\n"
-            "┆ 🟢 `Secure Tunnel Connected (100%)`\n"
+            "┆ 🟢 `Support Line Connected (100%)`\n"
             "┆ `▰▰▰▰▰▰▰▰▰▰ 100%`\n"
             "╰━━━━━━━━━━━━━━━━━━━━━━━╯",
             0.28,
@@ -1341,7 +1358,7 @@ async def contact_admin_handler(event):
         [Button.inline("🔒 Close Support Session", data=b"usr_end_support")],
     ]
     await event.reply(
-        f"{ui_header('VIP CONCIERGE DESK', 'LIVE 2-WAY ENCRYPTED CHAT')}\n\n"
+        f"{ui_header('VIP CONCIERGE DESK', 'LIVE SUPPORT CHAT')}\n\n"
         f"👤 **Direct Admin Handle:** {support_username}\n"
         f"🟢 **Line Status:** `CONNECTED & READY`\n"
         f"{ui_divider()}\n"
@@ -1364,80 +1381,12 @@ async def user_end_support_cb(event):
         pass
 
 
-async def send_button_forward(event, key, is_callback: bool = False):
-    uid = event.sender_id
-    config_list = button_forwards.get(key)
-
-    if not config_list:
-        msg_txt = (
-            f"{ui_header('MODULE STANDBY', 'VIP VAULT NOTICE')}\n\n"
-            "⚠️ *This VIP package is currently being updated by the administrator. Please check back shortly!*"
-        )
-        if is_callback:
-            await event.respond(msg_txt)
-        else:
-            await event.reply(msg_txt)
-        return
-
-    theme_pack = ANIM_THEMES.get(anim_style, ANIM_THEMES["royal_gold"])
-    if key in theme_pack:
-        status_msg = await play_animation(
-            event, theme_pack[key], use_reply=not is_callback
-        )
-    else:
-        status_msg = await (
-            event.respond("⏳ `Preparing VIP package...`")
-            if is_callback
-            else event.reply("⏳ `Preparing VIP package...`")
-        )
-
-    try:
-        sent_count = 0
-        for config in config_list:
-            admin_id = config["from_chat"]
-            admin_hash = tracked_users.get(admin_id, 0)
-            from_peer = (
-                InputPeerUser(admin_id, admin_hash)
-                if (admin_id > 0 and admin_hash)
-                else admin_id
-            )
-            try:
-                await client.forward_messages(uid, config["msg_id"], from_peer)
-                sent_count += 1
-            except Exception as inner_e:
-                logger.warning(
-                    f"Could not forward msg {config['msg_id']} for {uid}: {inner_e}"
-                )
-            await asyncio.sleep(0.3)
-
-        if sent_count == 0:
-            await status_msg.edit(
-                "❌ `[Error] Configured VIP files are unavailable or deleted.`"
-            )
-        else:
-            await asyncio.sleep(0.6)
-            await status_msg.delete()
-
-    except UserIsBlockedError:
-        blocked_users.add(uid)
-        save_user(uid, tracked_users.get(uid, 0), blocked=True)
-    except FloodWaitError as e:
-        await status_msg.edit(
-            f"⏳ High server traffic! Please wait `{e.seconds}` seconds."
-        )
-    except Exception as e:
-        logger.error(f"Button {key} error for {uid}: {e}")
-        await status_msg.edit("❌ An unexpected error occurred. Please try again.")
-
-
 # =====================================================================
 # 👑 ZERO-SLASH LUXURY ADMIN KEYBOARD & INLINE HUB HANDLERS
 # =====================================================================
 
 
 def build_stats_payload() -> tuple[str, list]:
-    hack_msgs = len(button_forwards.get("hack", []))
-    pred_msgs = len(button_forwards.get("prediction", []))
     total_u = len(tracked_users)
     active_count = total_u - len(blocked_users)
     health_pct = int((active_count / max(1, total_u)) * 100) if total_u else 100
@@ -1465,8 +1414,6 @@ def build_stats_payload() -> tuple[str, list]:
         f"┃ 🚫 **Blocked:** `{len(blocked_users)}` • **Banned:** `{len(banned_users)}`\n"
         f"┗━━━━━━━━━━━━━━━━━━━━━━━━━━┛\n\n"
         f"┏━━━ **🎯 MODULE ENGAGEMENT ({total_clicks})** ━━━┓\n"
-        f"┃ ⚡ **Number Hack:** `{click_stats.get('hack', 0)}` clicks\n"
-        f"┃ 📊 **Colour Trading:** `{click_stats.get('prediction', 0)}` clicks\n"
         f"┃ 🎧 **Support Desk:** `{click_stats.get('support', 0)}` sessions\n"
         f"┃ 💎 **VIP Lounge:** `{click_stats.get('vip_profile', 0)}` views\n"
         f"┗━━━━━━━━━━━━━━━━━━━━━━━━━━┛\n\n"
@@ -1475,7 +1422,6 @@ def build_stats_payload() -> tuple[str, list]:
         f"┃ 🎬 **Theme:** `{anim_style.upper()}`\n"
         f"┃ 🛠 **Maint Mode:** `{'🔴 ON' if maintenance_mode else '🟢 OFF'}`\n"
         f"┃ 🖼️ **Banner:** `{banner_status}` • 🔒 **Force:** `{force_status}`\n"
-        f"┃ 📁 **Vault:** Hack (`{hack_msgs}`) • Trading (`{pred_msgs}`)\n"
         f"┗━━━━━━━━━━━━━━━━━━━━━━━━━━┛"
     )
     return msg, btns
@@ -1565,11 +1511,11 @@ def build_theme_studio_payload() -> tuple[str, list]:
         f"🎨 **Active Motion Theme:** `{anim_style.upper()}`\n"
         f"{ui_divider()}\n"
         f"• **👑 Royal Gold:** Framed luxury cards with `▰▱` gold progress bars.\n"
-        f"• **⚡ Cyberpunk:** High-tech terminal decryption & progress blocks.\n"
-        f"• **🟢 Matrix Code:** Binary stream & mainframe override visuals.\n"
-        f"• **⚛️ Quantum AI:** Entanglement & neural convergence FX.\n"
-        f"• **👻 Stealth:** Zero delay — instant package forwarding.\n\n"
-        f"👇 *Select a preset to apply globally across all user buttons:*"
+        f"• **⚡ Cyberpunk:** High-tech terminal visuals & progress blocks.\n"
+        f"• **🟢 Matrix Code:** Binary stream visuals.\n"
+        f"• **⚛️ Quantum AI:** Entanglement FX.\n"
+        f"• **👻 Stealth:** Zero delay — instant, no animation.\n\n"
+        f"👇 *Select a preset to apply globally:*"
     )
     return text, btns
 
@@ -1627,6 +1573,8 @@ async def cleanup_btn(event):
     removed = len(blocked_users)
     for uid in list(blocked_users):
         tracked_users.pop(uid, None)
+        user_meta.pop(uid, None)
+        user_join_dates.pop(uid, None)
     blocked_users.clear()
     await c_msg.edit(
         f"{ui_header('DATABASE OPTIMIZED', 'SQLITE VACUUM COMPLETE')}\n\n"
@@ -1654,7 +1602,6 @@ async def backup_btn(event):
         "join_dates": user_join_dates,
         "user_meta": {str(k): v for k, v in user_meta.items()},
         "messages": {str(k): v for k, v in saved_messages.items()},
-        "button_forwards": button_forwards,
         "welcome": welcome_enabled,
         "animations_enabled": animations_enabled,
         "maintenance_mode": maintenance_mode,
@@ -1674,15 +1621,20 @@ async def backup_btn(event):
         await b_msg.delete()
     except Exception:
         pass
-    await client.send_file(
-        event.chat_id,
-        file,
-        caption=(
-            f"📁 **PROBOT-X MASTER BACKUP**\n"
-            f"👥 **Total Peers:** `{len(tracked_users)}` | ⏱ **Uptime:** `{get_uptime()}`"
-        ),
-    )
-    os.remove(file)
+    try:
+        await client.send_file(
+            event.chat_id,
+            file,
+            caption=(
+                f"📁 **PROBOT-X MASTER BACKUP**\n"
+                f"👥 **Total Peers:** `{len(tracked_users)}` | ⏱ **Uptime:** `{get_uptime()}`"
+            ),
+        )
+    except Exception as e:
+        await event.reply(f"❌ **Backup failed:** `{e}`")
+    finally:
+        if os.path.exists(file):
+            os.remove(file)
 
 
 # --- 🔍 FIND USER (VIP DOSSIER) ---
@@ -1733,7 +1685,7 @@ async def broadcast_menu_btn(event):
 async def send_dm_btn(event):
     admin_id = event.sender_id
     prompt = await event.reply(
-        f"{ui_header('DIRECT VIP MESSAGING', '1-ON-1 ENCRYPTED DISPATCH')}\n\n"
+        f"{ui_header('DIRECT VIP MESSAGING', '1-ON-1 DIRECT MESSAGE')}\n\n"
         "👉 **Type and send the target user's Numeric UID:**",
         buttons=CANCEL_BTN,
     )
@@ -1744,53 +1696,7 @@ async def send_dm_btn(event):
     }
 
 
-# --- 3. INTERACTIVE SET BUTTON MENU ---
-@client.on(events.NewMessage(pattern=r"^🔘 Set Button$"))
-@admin_only
-async def set_button_menu_btn(event):
-    admin_chat_state.pop(event.sender_id, None)
-    hack_cnt = len(button_forwards.get("hack", []))
-    pred_cnt = len(button_forwards.get("prediction", []))
-    btns = [
-        [
-            Button.inline("⚡ Replace Hack", data=b"adm_sbtn_rep_hack"),
-            Button.inline(f"➕ Append Hack ({hack_cnt})", data=b"adm_sbtn_add_hack"),
-        ],
-        [
-            Button.inline("📊 Replace Trading", data=b"adm_sbtn_rep_prediction"),
-            Button.inline(
-                f"➕ Append Trading ({pred_cnt})", data=b"adm_sbtn_add_prediction"
-            ),
-        ],
-        HOME_BACK_ROW,
-    ]
-    await event.reply(
-        f"{ui_header('VIP VAULT MANAGER', 'BUTTON PAYLOAD CONFIGURATOR')}\n\n"
-        "• **Replace:** Wipes existing files and sets a new primary file.\n"
-        "• **Append (+):** Adds an extra file/message to the sequence.\n\n"
-        "👇 *Select a button vault to configure:*",
-        buttons=btns,
-    )
-
-
-# --- 4. INTERACTIVE CLEAR BUTTON MENU ---
-@client.on(events.NewMessage(pattern=r"^🗑 Clear Button$"))
-@admin_only
-async def clear_button_menu_btn(event):
-    admin_chat_state.pop(event.sender_id, None)
-    btns = [
-        [Button.inline("🗑 Purge Number Hack Vault", data=b"adm_cbtn_hack")],
-        [Button.inline("🗑 Purge Colour Trading Vault", data=b"adm_cbtn_prediction")],
-        HOME_BACK_ROW,
-    ]
-    await event.reply(
-        f"{ui_header('PURGE VAULT FILES', 'MODULE RESET UTILITY')}\n\n"
-        "👇 *Select which button vault you want to wipe clean:*",
-        buttons=btns,
-    )
-
-
-# --- 5. INTERACTIVE WELCOME SEQUENCE MENU ---
+# --- 3. INTERACTIVE WELCOME SEQUENCE MENU ---
 @client.on(events.NewMessage(pattern=r"^🔢 Set Sequence$"))
 @admin_only
 async def sequence_menu_btn(event):
@@ -1824,7 +1730,7 @@ async def sequence_menu_btn(event):
     )
 
 
-# --- 6. INTERACTIVE MENU & BANNER CUSTOMIZER ---
+# --- 4. INTERACTIVE MENU & BANNER CUSTOMIZER ---
 def build_menu_banner_payload() -> tuple[str, list]:
     b_stat = "🟢 Active" if banner_config.get("msg_id") else "🔴 Not Set"
     anim_stat = f"🟢 {anim_style.upper()}" if animations_enabled else "🔴 OFF"
@@ -1862,7 +1768,7 @@ async def menu_banner_btn(event):
     await event.reply(text, buttons=btns)
 
 
-# --- 7. INTERACTIVE MULTI-FORCE JOIN MENU ---
+# --- 5. INTERACTIVE MULTI-FORCE JOIN MENU ---
 def build_force_join_payload() -> tuple[str, list]:
     f_stat = (
         ", ".join(f"@{c}" for c in force_channels) if force_channels else "🔴 Disabled"
@@ -1890,7 +1796,7 @@ async def force_join_menu_btn(event):
     await event.reply(text, buttons=btns)
 
 
-# --- 8. INTERACTIVE AUTO-REPLIES MENU ---
+# --- 6. INTERACTIVE AUTO-REPLIES MENU ---
 def build_auto_replies_payload() -> tuple[str, list]:
     btns = [
         [Button.inline("➕ Create Auto-Reply Rule", data=b"adm_ar_add")],
@@ -1916,7 +1822,7 @@ async def auto_replies_menu_btn(event):
     await event.reply(text, buttons=btns)
 
 
-# --- 9. INTERACTIVE ADMIN & SECURITY MENU ---
+# --- 7. INTERACTIVE ADMIN & SECURITY MENU ---
 @client.on(events.NewMessage(pattern=r"^👑 Manage Admins$"))
 @admin_only
 async def manage_admins_menu_btn(event):
@@ -1947,7 +1853,7 @@ async def manage_admins_menu_btn(event):
     )
 
 
-# --- 10. INTERACTIVE RESTORE MENU ---
+# --- 8. INTERACTIVE RESTORE MENU ---
 @client.on(events.NewMessage(pattern=r"^🔄 Restore$"))
 @admin_only
 async def restore_menu_btn(event):
@@ -2165,13 +2071,19 @@ async def admin_callback_router(event):
         return
 
     if data.startswith("adm_dossier_"):
-        target_uid = int(data.split("_")[-1])
+        try:
+            target_uid = int(data.split("_")[-1])
+        except ValueError:
+            return await event.answer("❌ Bad callback data.", alert=True)
         await event.answer("Opening VIP Dossier...")
         await render_user_dossier(event, target_uid, is_edit=False)
         return
 
     if data.startswith("adm_togglevip_"):
-        target_uid = int(data.split("_")[-1])
+        try:
+            target_uid = int(data.split("_")[-1])
+        except ValueError:
+            return await event.answer("❌ Bad callback data.", alert=True)
         meta = user_meta.setdefault(
             target_uid,
             {"referred_by": 0, "referrals": 0, "last_seen": "Unknown", "vip": 0},
@@ -2189,7 +2101,10 @@ async def admin_callback_router(event):
         return
 
     if data.startswith("adm_quickdm_"):
-        target_uid = int(data.split("_")[-1])
+        try:
+            target_uid = int(data.split("_")[-1])
+        except ValueError:
+            return await event.answer("❌ Bad callback data.", alert=True)
         await event.answer()
         prompt = await event.respond(
             f"{ui_header('DIRECT VIP DISPATCH', f'TARGET UID: {target_uid}')}\n\n"
@@ -2204,7 +2119,10 @@ async def admin_callback_router(event):
         return
 
     if data.startswith("adm_quickban_"):
-        target_uid = int(data.split("_")[-1])
+        try:
+            target_uid = int(data.split("_")[-1])
+        except ValueError:
+            return await event.answer("❌ Bad callback data.", alert=True)
         if target_uid in ADMIN_IDS:
             return await event.answer("❌ Cannot ban an Admin!", alert=True)
         banned_users.add(target_uid)
@@ -2262,35 +2180,6 @@ async def admin_callback_router(event):
             buttons=CANCEL_BTN,
         )
         admin_chat_state[admin_id] = {"step": "broadcast_sched_time"}
-        return
-
-    if data.startswith("adm_sbtn_"):
-        parts = data.split("_")
-        mode = parts[2]
-        btn_key = parts[3]
-        await event.answer()
-        action_label = "Replace Vault" if mode == "rep" else "Append to Vault"
-        await event.edit(
-            f"{ui_header(f'CONFIGURE {btn_key.upper()}', action_label.upper())}\n\n"
-            f"👉 **Send the Message, File, Photo, or Video to attach to the `{btn_key}` button:**",
-            buttons=CANCEL_BTN,
-        )
-        admin_chat_state[admin_id] = {
-            "step": "set_btn_file",
-            "mode": mode,
-            "btn_key": btn_key,
-        }
-        return
-
-    if data.startswith("adm_cbtn_"):
-        btn_key = data.split("_")[-1]
-        button_forwards.pop(btn_key, None)
-        delete_button_config(btn_key)
-        await event.answer(f"🗑 {btn_key.upper()} vault purged!", alert=True)
-        await event.edit(
-            f"🗑 **All files in the `{btn_key.upper()}` vault have been wiped clean!**",
-            buttons=[HOME_BACK_ROW],
-        )
         return
 
     if data.startswith("adm_seq_set_"):
@@ -2481,7 +2370,10 @@ async def admin_callback_router(event):
         return
 
     if data.startswith("adm_secdelid_"):
-        target_aid = int(data.split("_")[-1])
+        try:
+            target_aid = int(data.split("_")[-1])
+        except ValueError:
+            return await event.answer("❌ Bad callback data.", alert=True)
         if target_aid in ROOT_ADMINS:
             return await event.answer("❌ Cannot remove Root Admin!", alert=True)
         if target_aid in ADMIN_IDS:
@@ -2534,7 +2426,10 @@ async def admin_callback_router(event):
         return
 
     if data.startswith("adm_secunbanid_"):
-        target_uid = int(data.split("_")[-1])
+        try:
+            target_uid = int(data.split("_")[-1])
+        except ValueError:
+            return await event.answer("❌ Bad callback data.", alert=True)
         banned_users.discard(target_uid)
         with sqlite3.connect(str(DB_PATH)) as conn:
             conn.execute("DELETE FROM banned WHERE user_id=?", (target_uid,))
@@ -2588,6 +2483,7 @@ async def execute_broadcast(
     if not tracked_users:
         return await event.reply("❌ No tracked users in database.")
 
+    broadcast_cancel_flag = False
     if delay_minutes > 0:
         sched_msg = await event.reply(
             f"{ui_header('BROADCAST QUEUED', 'TIMER COUNTDOWN ACTIVE')}\n\n"
@@ -2601,7 +2497,6 @@ async def execute_broadcast(
         except Exception:
             pass
 
-    broadcast_cancel_flag = False
     total_targets = len(tracked_users)
     stop_btn = [[Button.inline("🛑 Abort Transmission", data=b"adm_bc_stop")]]
 
@@ -2736,7 +2631,9 @@ async def handle_admin_chat_state(event):
     if raw_txt.lower() in ADMIN_KB_LABELS or raw_txt.startswith("/"):
         return
 
-    state = admin_chat_state[admin_id]
+    state = admin_chat_state.get(admin_id)
+    if state is None:
+        return
     step = state.get("step")
 
     # 0. Inspect User ID
@@ -2824,38 +2721,7 @@ async def handle_admin_chat_state(event):
             execute_broadcast(event, should_pin, delay_minutes=delay_min)
         )
 
-    # 4. Set / Add Module Button File
-    elif step == "set_btn_file":
-        mode = state["mode"]
-        btn_key = state["btn_key"]
-        admin_chat_state.pop(admin_id, None)
-        if mode == "rep":
-            delete_button_config(btn_key)
-            button_forwards[btn_key] = []
-        if btn_key not in button_forwards:
-            button_forwards[btn_key] = []
-        add_button_config(btn_key, event.id, event.chat_id)
-        button_forwards[btn_key].append(
-            {"msg_id": event.id, "from_chat": event.chat_id}
-        )
-        total_f = len(button_forwards[btn_key])
-        more_btn = [
-            [
-                Button.inline(
-                    f"➕ Append Another File to {btn_key.upper()}",
-                    data=f"adm_sbtn_add_{btn_key}".encode(),
-                )
-            ],
-            HOME_BACK_ROW,
-        ]
-        await event.reply(
-            f"{ui_header('VAULT UPDATED', f'{btn_key.upper()} MODULE')}\n\n"
-            f"✅ **Payload stored successfully!**\n"
-            f"📁 **Total Active Files in Vault:** `{total_f}`",
-            buttons=more_btn,
-        )
-
-    # 5. Set Welcome Sequence Step
+    # 4. Set Welcome Sequence Step
     elif step == "set_seq_step":
         seq_step = state["seq_step"]
         admin_chat_state.pop(admin_id, None)
@@ -2870,7 +2736,7 @@ async def handle_admin_chat_state(event):
             buttons=[HOME_BACK_ROW],
         )
 
-    # 6. Edit User Menu Text
+    # 5. Edit User Menu Text
     elif step == "set_menu_text":
         if not raw_txt:
             return await event.reply(
@@ -2884,7 +2750,7 @@ async def handle_admin_chat_state(event):
             buttons=[HOME_BACK_ROW],
         )
 
-    # 7. Set Menu Banner Media
+    # 6. Set Menu Banner Media
     elif step == "set_banner_media":
         if not event.media:
             return await event.reply(
@@ -2899,7 +2765,7 @@ async def handle_admin_chat_state(event):
             buttons=[HOME_BACK_ROW],
         )
 
-    # 8. Set Support Username
+    # 7. Set Support Username
     elif step == "set_support_id":
         if not raw_txt:
             return await event.reply(
@@ -2913,7 +2779,7 @@ async def handle_admin_chat_state(event):
             buttons=[HOME_BACK_ROW],
         )
 
-    # 9. Set Force Join Channel(s)
+    # 8. Set Force Join Channel(s)
     elif step == "set_force_ch":
         if not raw_txt:
             return await event.reply(
@@ -2936,7 +2802,7 @@ async def handle_admin_chat_state(event):
             buttons=[HOME_BACK_ROW],
         )
 
-    # 10. Auto-Reply Step 1 (Keyword)
+    # 9. Auto-Reply Step 1 (Keyword)
     elif step == "ar_step_keyword":
         if not raw_txt:
             return await event.reply(
@@ -2951,7 +2817,7 @@ async def handle_admin_chat_state(event):
             buttons=CANCEL_BTN,
         )
 
-    # 11. Auto-Reply Step 2 (Response)
+    # 10. Auto-Reply Step 2 (Response)
     elif step == "ar_step_response":
         if not raw_txt:
             return await event.reply(
@@ -2970,7 +2836,7 @@ async def handle_admin_chat_state(event):
             buttons=[HOME_BACK_ROW],
         )
 
-    # 12. Security: Add Admin
+    # 11. Security: Add Admin
     elif step == "sec_add_admin":
         if not raw_txt.isdigit():
             return await event.reply(
@@ -2988,7 +2854,7 @@ async def handle_admin_chat_state(event):
             f"👑 **New Admin Promoted:** `{new_aid}`", buttons=[HOME_BACK_ROW]
         )
 
-    # 13. Security: Ban User
+    # 12. Security: Ban User
     elif step == "sec_ban_user":
         if not raw_txt.isdigit():
             return await event.reply(
@@ -3007,7 +2873,7 @@ async def handle_admin_chat_state(event):
             f"🚫 **User `{b_uid}` has been BANNED!**", buttons=[HOME_BACK_ROW]
         )
 
-    # 14. Security: Unban User
+    # 13. Security: Unban User
     elif step == "sec_unban_user":
         if not raw_txt.isdigit():
             return await event.reply(
@@ -3022,9 +2888,9 @@ async def handle_admin_chat_state(event):
             f"✅ **User `{ub_uid}` has been UNBANNED!**", buttons=[HOME_BACK_ROW]
         )
 
-    # 15. Restore via JSON Upload
+    # 14. Restore via JSON Upload
     elif step == "restore_upload_json":
-        if not event.file or not event.file.name.endswith(".json"):
+        if not event.file or not (event.file.name or "").endswith(".json"):
             return await event.reply(
                 "❌ Please upload a valid `.json` backup file:", buttons=CANCEL_BTN
             )
@@ -3105,7 +2971,8 @@ async def send_dm_manual(event):
     target_uid = int(event.pattern_match.group(1))
     text_msg = event.pattern_match.group(2)
     try:
-        peer = InputPeerUser(target_uid, tracked_users.get(target_uid, 0))
+        _hash = tracked_users.get(target_uid, 0)
+        peer = InputPeerUser(target_uid, _hash) if _hash else target_uid
         if event.is_reply:
             reply_msg = await event.get_reply_message()
             await client.send_message(
@@ -3167,52 +3034,6 @@ async def setmsg_slash(event):
     saved_messages[step] = data
     save_message_step(step, data)
     await event.reply(f"✅ Sequence Step {step} save ho gaya hai.")
-
-
-@client.on(events.NewMessage(pattern=r"^/setbutton\s+(hack|prediction)$"))
-@admin_only
-async def set_button_slash(event):
-    btn_key = event.pattern_match.group(1).lower()
-    if not event.is_reply:
-        return await event.reply(
-            "❌ Please reply to the message you want to set for this button."
-        )
-    reply_msg = await event.get_reply_message()
-    chat_id = get_chat_id(reply_msg, event)
-    delete_button_config(btn_key)
-    button_forwards[btn_key] = []
-    add_button_config(btn_key, reply_msg.id, chat_id)
-    button_forwards[btn_key].append({"msg_id": reply_msg.id, "from_chat": chat_id})
-    await event.reply(f"✅ Button **'{btn_key}'** set ho gaya hai! (1 file)")
-
-
-@client.on(events.NewMessage(pattern=r"^/addbutton\s+(hack|prediction)$"))
-@admin_only
-async def add_button_slash(event):
-    btn_key = event.pattern_match.group(1).lower()
-    if not event.is_reply:
-        return await event.reply("❌ Please reply to the message.")
-    if btn_key not in button_forwards:
-        button_forwards[btn_key] = []
-    reply_msg = await event.get_reply_message()
-    chat_id = get_chat_id(reply_msg, event)
-    add_button_config(btn_key, reply_msg.id, chat_id)
-    button_forwards[btn_key].append({"msg_id": reply_msg.id, "from_chat": chat_id})
-    await event.reply(
-        f"✅ Additional file added! Total: `{len(button_forwards[btn_key])}`"
-    )
-
-
-@client.on(events.NewMessage(pattern=r"^/clearbutton\s+(hack|prediction)$"))
-@admin_only
-async def clear_button_slash(event):
-    btn_key = event.pattern_match.group(1).lower()
-    if btn_key in button_forwards:
-        del button_forwards[btn_key]
-        delete_button_config(btn_key)
-        await event.reply(f"🗑 Button **'{btn_key}'** clear kar diya gaya hai.")
-    else:
-        await event.reply("⚠️ Is button ki koi configuration nahi mili.")
 
 
 @client.on(events.NewMessage(pattern=r"^/addadmin\s+(\d+)"))
@@ -3296,7 +3117,7 @@ async def restore_slash(event):
     if not event.is_reply:
         return await event.reply("❌ Please reply to a `.json` backup file.")
     rep = await event.get_reply_message()
-    if not rep.file or not rep.file.name.endswith(".json"):
+    if not rep.file or not (rep.file.name or "").endswith(".json"):
         return await event.reply("❌ Invalid file format.")
     path = await client.download_media(rep.media)
     try:
@@ -3314,7 +3135,7 @@ async def restore_slash(event):
 
 
 def restore_from_dict(data: dict):
-    global tracked_users, blocked_users, banned_users, user_join_dates, user_meta, saved_messages, button_forwards
+    global tracked_users, blocked_users, banned_users, user_join_dates, user_meta, saved_messages
     global welcome_enabled, animations_enabled, maintenance_mode, anim_style, user_menu_text, support_username
     global force_channels, banner_config, click_stats, auto_replies, ADMIN_IDS
 
@@ -3324,7 +3145,6 @@ def restore_from_dict(data: dict):
     user_join_dates = {int(k): str(v) for k, v in data.get("join_dates", {}).items()}
     user_meta = {int(k): v for k, v in data.get("user_meta", {}).items()}
     saved_messages = {int(k): v for k, v in data.get("messages", {}).items()}
-    button_forwards = data.get("button_forwards", {})
     welcome_enabled = data.get("welcome", True)
     animations_enabled = data.get("animations_enabled", True)
     maintenance_mode = data.get("maintenance_mode", False)
@@ -3352,7 +3172,7 @@ def restore_from_dict(data: dict):
 
     banner_config = data.get("banner_config", {"msg_id": 0, "chat_id": 0})
     click_stats.update(
-        data.get("click_stats", {"prediction": 0, "hack": 0, "support": 0})
+        {k: v for k, v in data.get("click_stats", {}).items() if k in click_stats}
     )
     auto_replies = data.get("auto_replies", {})
     db_admins = data.get("db_admins", [])
@@ -3360,7 +3180,6 @@ def restore_from_dict(data: dict):
     with sqlite3.connect(str(DB_PATH)) as conn:
         conn.execute("DELETE FROM users")
         conn.execute("DELETE FROM messages")
-        conn.execute("DELETE FROM button_msgs")
         conn.execute("DELETE FROM auto_replies")
         conn.execute("DELETE FROM admins")
         conn.execute("DELETE FROM banned")
@@ -3392,21 +3211,15 @@ def restore_from_dict(data: dict):
                 "INSERT OR REPLACE INTO messages (step, msg_type, text, msg_id, from_chat) VALUES (?,?,?,?,?)",
                 (step, d.get("type"), d.get("text"), d.get("msg_id"), d.get("from_chat")),
             )
-        for key, cfg_list in button_forwards.items():
-            if isinstance(cfg_list, dict):
-                cfg_list = [cfg_list]
-            for cfg in cfg_list:
-                conn.execute(
-                    "INSERT INTO button_msgs (btn_key, msg_id, from_chat) VALUES (?,?,?)",
-                    (key, cfg["msg_id"], cfg["from_chat"]),
-                )
         for kw, resp in auto_replies.items():
             conn.execute(
                 "INSERT OR REPLACE INTO auto_replies (keyword, response) VALUES (?,?)",
                 (kw, resp),
             )
         for admin_id in db_admins:
-            conn.execute("INSERT INTO admins (user_id) VALUES (?)", (admin_id,))
+            conn.execute(
+                "INSERT OR IGNORE INTO admins (user_id) VALUES (?)", (admin_id,)
+            )
             if admin_id not in ADMIN_IDS:
                 ADMIN_IDS.append(admin_id)
 
@@ -3433,12 +3246,9 @@ async def seamless_chat_handler(event):
     # Ignore admin commands & labels
     if text.startswith("/") or text in ADMIN_KB_LABELS:
         return
-    # Ignore main user keyboard buttons
-    if (
-        "number hack" in text
-        or "colour trading" in text
-        or "contact support" in text
-    ):
+    # Ignore the main user keyboard button (forward-system buttons
+    # are gone, so only Contact Support is left to ignore here).
+    if "contact support" in text:
         return
 
     if event.sender_id not in ADMIN_IDS:
@@ -3599,7 +3409,6 @@ async def periodic_backup():
                 "join_dates": user_join_dates,
                 "user_meta": {str(k): v for k, v in user_meta.items()},
                 "messages": {str(k): v for k, v in saved_messages.items()},
-                "button_forwards": button_forwards,
                 "welcome": welcome_enabled,
                 "animations_enabled": animations_enabled,
                 "maintenance_mode": maintenance_mode,
@@ -3627,6 +3436,8 @@ async def periodic_backup():
                     logger.error(
                         f"Failed to send periodic backup to admin {admin_id}: {e}"
                     )
+            if os.path.exists(file):
+                os.remove(file)
 
             logger.info("Automatic 6-hour backup generated and sent to admins.")
         except Exception as e:
@@ -3636,6 +3447,18 @@ async def periodic_backup():
 # ------------------ MAIN ------------------
 async def main():
     global bot_username_cache
+    if (
+        not BOT_TOKEN
+        or API_ID == 0
+        or not API_HASH
+        or not ADMIN_IDS
+        or ADMIN_IDS == [0]
+    ):
+        logger.error(
+            "Missing config: set API_ID, API_HASH, BOT_TOKEN and ADMIN_IDS "
+            "env vars (see .env.example) before starting."
+        )
+        raise SystemExit(1)
     await client.start(bot_token=BOT_TOKEN)
     me = await client.get_me()
     bot_username_cache = getattr(me, "username", "") or "bot"
