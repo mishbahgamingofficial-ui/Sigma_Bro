@@ -1,0 +1,7 @@
+# Secrets / runtime data - never commit
+.env
+bot_data.db
+bot_session*
+auto_backup.json
+__pycache__/
+*.pyc
