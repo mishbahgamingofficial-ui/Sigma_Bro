@@ -217,6 +217,19 @@ on the left of "Bak" in the screenshot IS the premium emoji
 working); the label will always show the alt character (🌸). That
 part is a Telegram limit, not a bug.
 
+**Button label strips the emoji (2026-11-07, user report).** The
+label showed premium icon first, then the text, then the emoji's alt
+character as a plain emoji at the end ("Bak 🌸" — ghost icon, "Bak",
+plain 🌸). The icon already shows the premium emoji, so
+`custom_button_label()` now strips emoji characters from the
+user-menu label only: chars covered by the stored name entities,
+mapped placeholder chars, and emoji-symbol characters. "Bak 🌸" →
+"Bak", "👑 Hello 👑" → "Hello", "Mishri 🌟" → "Mishri" (icon still
+the admin's premium emoji; a name that is only an emoji keeps its
+original text so the button is never empty). The stored name is
+untouched — Manage list, previews and tap messages still show the
+full name with its premium emoji.
+
 ## Deploy on Render
 
 1. Push to this repo, then in Render (new account) create a **Web Service**

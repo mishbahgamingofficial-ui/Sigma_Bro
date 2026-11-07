@@ -1599,10 +1599,12 @@ class TestExactUserFlow(unittest.IsolatedAsyncioTestCase):
         btn_id = bot.create_custom_button(
             name, plain, "green", 111, entities=stored, icon=icon
         )
-        # The button itself carries the admin's emoji as its icon.
+        # The button itself carries the admin's emoji as its icon, and
+        # the label is the name without its emoji (the icon already
+        # shows it; the emoji char in the label would render plain).
         rows = bot.build_custom_button_rows()
         self.assertEqual(rows[0][0].style.icon, name_doc)
-        self.assertEqual(rows[0][0].text, "🔥 Offer")
+        self.assertEqual(rows[0][0].text, "Offer")
         # Tapping it shows the admin's emoji, not the map's party id.
         event = _FakeEvent()
         event.sender_id = 999
@@ -2258,3 +2260,66 @@ class TestTrailingCustomEmoji(unittest.TestCase):
         self.assertIn("name_entities_json", cols)
         bot.load_from_db()
         self.assertEqual(bot.list_custom_buttons()[0]["name_entities"], [])
+
+
+class TestCustomButtonLabel(unittest.TestCase):
+    """User-menu label: premium icon + plain text, no trailing plain emoji.
+
+    The button's premium emoji renders as its icon; any emoji character
+    left in the name would show as a NORMAL emoji after the text
+    (premium first, text, plain emoji last). The label strips it.
+    """
+
+    def setUp(self):
+        self._old_db_path = bot.DB_PATH
+        self._tmp_db = os.path.join(
+            tempfile.mkdtemp(prefix="sigma_bro_label_"), "bot_data.db"
+        )
+        bot.DB_PATH = type(bot.DB_PATH)(self._tmp_db)
+        bot.custom_buttons.clear()
+        bot.init_db()
+
+    def tearDown(self):
+        bot.DB_PATH = self._old_db_path
+        bot.custom_buttons.clear()
+
+    def test_trailing_custom_emoji_stripped_via_entities(self):
+        ents = [{"type": "MessageEntityCustomEmoji", "offset": 4, "length": 2,
+                 "document_id": 6334598469746952256}]
+        self.assertEqual(bot.custom_button_label("Bak 🌸", ents), "Bak")
+
+    def test_leading_and_trailing_custom_emoji_stripped(self):
+        ents = [
+            {"type": "MessageEntityCustomEmoji", "offset": 0, "length": 2,
+             "document_id": 6052853159204757225},
+            {"type": "MessageEntityCustomEmoji", "offset": 9, "length": 2,
+             "document_id": 6052853159204757225},
+        ]
+        self.assertEqual(bot.custom_button_label("👑 Hello 👑", ents), "Hello")
+
+    def test_mapped_emoji_stripped_without_entities(self):
+        self.assertEqual(bot.custom_button_label("Mishri 🌟", None), "Mishri")
+
+    def test_unmapped_emoji_symbol_stripped_without_entities(self):
+        self.assertEqual(bot.custom_button_label("Nuvvu 🫶", None), "Nuvvu")
+
+    def test_plain_name_unchanged(self):
+        self.assertEqual(bot.custom_button_label("Hello", []), "Hello")
+
+    def test_emoji_only_name_kept(self):
+        self.assertEqual(bot.custom_button_label("👑", None), "👑")
+
+    def test_rows_use_label_not_raw_name(self):
+        bot.custom_buttons.clear()
+        ghost = 6334598469746952256
+        bot.create_custom_button(
+            "Bak 🌸", "Nuvvu", "grey", 111,
+            icon=ghost,
+            name_entities=[{"type": "MessageEntityCustomEmoji", "offset": 4,
+                            "length": 2, "document_id": ghost}],
+        )
+        rows = bot.build_custom_button_rows()
+        self.assertEqual(rows[0][0].text, "Bak")
+        self.assertEqual(rows[0][0].style.icon, ghost)
+        # Stored name is untouched: Manage list still shows the full name.
+        self.assertEqual(bot.list_custom_buttons()[0]["name"], "Bak 🌸")

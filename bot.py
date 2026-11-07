@@ -1589,6 +1589,46 @@ def list_custom_buttons() -> list[dict]:
     return [dict({"id": i}, **b) for i, b in sorted(custom_buttons.items())]
 
 
+def custom_button_label(name: str, name_entities: list | None) -> str:
+    """User-menu label for a custom button: the name WITHOUT its emoji.
+
+    The button's premium emoji already renders as the button `icon`
+    (left of the text). Telegram inline-button text is plain Unicode,
+    so any emoji character left in the name renders as a NORMAL emoji
+    after the text: premium icon first, then the text, then a plain
+    emoji at the end. Strip exactly that: characters covered by the
+    stored name entities, plus any remaining mapped premium placeholder
+    character, plus any remaining emoji-symbol character (category So,
+    variation selector, ZWJ). Collapse the gaps and strip. If nothing
+    is left (the name was only an emoji), keep the original name so the
+    button is never empty. The stored name itself is untouched — the
+    Manage list, previews and tap messages still show the full name.
+    """
+    drop = set()
+    for d in name_entities or []:
+        if not isinstance(d, dict) or d.get("type") != "MessageEntityCustomEmoji":
+            continue
+        try:
+            start = _utf16_to_char_index(name, int(d["offset"]))
+            end = _utf16_to_char_index(name, int(d["offset"]) + int(d["length"]))
+        except (TypeError, ValueError):
+            continue
+        drop.update(range(start, end))
+    import unicodedata
+
+    kept = []
+    for i, ch in enumerate(name):
+        if i in drop:
+            continue
+        if ch in PREMIUM_PLACEHOLDERS:
+            continue
+        if unicodedata.category(ch) == "So" or ch in ("\uFE0F", "\u200D"):
+            continue
+        kept.append(ch)
+    label = " ".join("".join(kept).split())
+    return label or name
+
+
 def build_custom_button_rows() -> list:
     """Inline MESSAGE buttons for the user menu — one per custom
     button, in creation order, each in its admin-chosen colour.
@@ -1598,7 +1638,7 @@ def build_custom_button_rows() -> list:
         rows.append(
             [
                 ibtn(
-                    btn["name"],
+                    custom_button_label(btn["name"], btn.get("name_entities")),
                     data=f"usr_btn_{btn['id']}".encode(),
                     style=BUTTON_STYLE_BY_COLOUR[btn["style"]],
                     # The admin's own premium emoji from the button
