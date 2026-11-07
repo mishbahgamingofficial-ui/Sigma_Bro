@@ -122,6 +122,31 @@ with no premium version in any of the 24 resolved sets (⚙️ 🎬 🆔 💾
 📁 📅 📋 📡 📨 📭 🔁 🔹 🕒 🕵 🪪 ✖️) stay Unicode in message text —
 no ID is ever invented.
 
+## Custom message buttons (2026-11-07)
+
+The old Contact Support reply-keyboard button is gone — the user menu
+has no reply keyboard at all anymore. Instead, admins create **custom
+message buttons**: inline buttons that show a stored message when a
+user taps them. Nothing is forwarded and there is no URL or web app —
+tapping a button replies to that user with the message the admin wrote
+for it, rendered with the premium emojis (see above).
+
+**How an admin creates one — conversational flow:** Admin Panel →
+**Manage Buttons** → **Create Button**, then send (1) the button NAME
+(1–30 characters, unique — this is the label users see), (2) the
+MESSAGE TEXT shown when tapped, (3) the COLOUR — tap 🔵 Blue, 🟢 Green,
+🔴 Red or ⚪ Grey (real Telegram inline-button colours, chosen per
+button), then Confirm on the preview. **Slash commands:** `/createbutton
+<name> | <message text>` (colour defaults to blue, add `| green|red|grey`
+at the end), `/listbuttons`, `/delbutton <id or name>`. Delete from the
+Manage Buttons list too (🗑 per row, with confirm). There is no edit —
+delete the button and create it again. Buttons are stored in the
+`custom_buttons` table in SQLite and included in Backup/Restore (old
+backups without them still restore fine). Users without any custom
+button just see the menu prompt text; **support still works without
+any button** — a user just sends a message to the bot and it is
+relayed straight to the admins.
+
 ## Deploy on Render
 
 1. Push to this repo, then in Render (new account) create a **Web Service**

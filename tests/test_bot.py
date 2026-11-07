@@ -528,6 +528,11 @@ class TestButtonStyleSystem(unittest.TestCase):
             src,
         ):
             label = m.group(1)
+            # Style-picker labels are the exception: the coloured dot
+            # IS the colour choice the admin taps (2026-11-07).
+            if label in {"🔵 Blue", "🟢 Green", "🔴 Red", "⚪ Grey"}:
+                found += 1
+                continue
             for dot in self.DOTS:
                 self.assertNotIn(dot, label, f"dot emoji in button label: {label!r}")
             found += 1
@@ -579,11 +584,11 @@ class TestButtonStyleSystem(unittest.TestCase):
             self.assertTrue(words and words[0].isalpha(), label)
 
     def test_keyboard_labels_dispatch(self):
-        # Every reply-keyboard label (admin keyboard + Contact Support)
-        # must still dispatch: its lowercased form is in
-        # ADMIN_KB_LABELS and some NewMessage pattern in bot.py matches
-        # the exact tapped text (Contact Support is matched by a
-        # substring check instead of a pattern).
+        # Every reply-keyboard label (admin keyboard) must still
+        # dispatch: its lowercased form is in ADMIN_KB_LABELS and
+        # some NewMessage pattern in bot.py matches the exact tapped
+        # text. Contact Support was removed 2026-11-07, so it is
+        # no longer a label at all.
         import re
 
         with open(os.path.join(REPO_ROOT, "bot.py"), encoding="utf-8") as f:
@@ -591,12 +596,9 @@ class TestButtonStyleSystem(unittest.TestCase):
         patterns = re.findall(r'''pattern=r"([^"]*)"''', src)
         labels = [
             btn.button.text for row in bot.get_admin_keyboard() for btn in row
-        ] + ["🎧 Contact Support"]
+        ]
         for label in labels:
             self.assertIn(label.lower(), bot.ADMIN_KB_LABELS, label)
-            if "contact support" in label.lower():
-                self.assertIn('"contact support" in', src)
-                continue
             matched = any(
                 re.search(p, label) for p in patterns
             )
@@ -613,7 +615,9 @@ class TestButtonStyleSystem(unittest.TestCase):
         # admin-chat-state guard would swallow keyboard taps as input.
         self.assertIn("👑 manage admins", bot.ADMIN_KB_LABELS)
         self.assertIn("📊 stats", bot.ADMIN_KB_LABELS)
-        self.assertIn("🎧 contact support", bot.ADMIN_KB_LABELS)
+        # Contact Support was removed 2026-11-07 (no button, no label).
+        self.assertNotIn("🎧 contact support", bot.ADMIN_KB_LABELS)
+        self.assertNotIn("contact support", bot.ADMIN_KB_LABELS)
 
     def test_inline_hub_buttons_have_valid_styles_and_real_icons(self):
         for row in bot.get_admin_inline_hub():
@@ -676,12 +680,19 @@ class TestButtonStyleSystem(unittest.TestCase):
                     count += 1
         self.assertGreater(count, 15)
         # Source check: every ibtn(/ubtn( call site carries one icon=
-        # (excluding the two helper definitions themselves).
+        # (excluding the two helper definitions themselves, and the
+        # four colour-picker buttons — their coloured-dot label IS the
+        # choice, an extra icon would be redundant).
         import re
 
         with open(os.path.join(REPO_ROOT, "bot.py"), encoding="utf-8") as f:
             src = f.read()
-        calls = len(re.findall(r"(?<!def )[ui]btn\(", src))
+        calls = 0
+        for m in re.finditer(r"(?<!def )[ui]btn\(", src):
+            line_no = src[: m.start()].count("\n")
+            if "adm_cb_style_" in src.split("\n")[line_no]:
+                continue
+            calls += 1
         icons = len(re.findall(r"icon=PREMIUM_EMOJI\[", src))
         self.assertEqual(icons, calls, "every inline/URL button needs one icon")
 
@@ -759,3 +770,312 @@ class TestWebButtonPalette(unittest.IsolatedAsyncioTestCase):
         self.assertIn('href="/verify"', resp.text)
         self.assertIn('href="/health"', resp.text)
         self.assertIn(":hover", resp.text)
+
+
+class TestCustomButtons(unittest.TestCase):
+    """Admin-created custom MESSAGE buttons (2026-11-07).
+
+    Each test gets a fresh temp DB so create/list/delete run against
+    real SQLite, like the bot does at runtime.
+    """
+
+    def setUp(self):
+        self._old_db_path = bot.DB_PATH
+        self._tmp_db = os.path.join(
+            tempfile.mkdtemp(prefix="sigma_bro_btn_"), "bot_data.db"
+        )
+        bot.DB_PATH = type(bot.DB_PATH)(self._tmp_db)
+        bot.init_db()
+        bot.custom_buttons.clear()
+        self._saved_tracked = dict(bot.tracked_users)
+        self._saved_meta = dict(bot.user_meta)
+
+    def tearDown(self):
+        bot.custom_buttons.clear()
+        bot.tracked_users.clear()
+        bot.tracked_users.update(self._saved_tracked)
+        bot.user_meta.clear()
+        bot.user_meta.update(self._saved_meta)
+        bot.DB_PATH = self._old_db_path
+        try:
+            os.remove(self._tmp_db)
+        except OSError:
+            pass
+
+    def test_table_created_by_init_db(self):
+        with sqlite3.connect(str(bot.DB_PATH)) as conn:
+            tables = {
+                r[0]
+                for r in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'"
+                )
+            }
+        self.assertIn("custom_buttons", tables)
+        self.assertNotIn("button_msgs", tables)
+
+    def test_create_list_delete_round_trip(self):
+        btn_id = bot.create_custom_button("Info", "Hello there", "green", 111)
+        self.assertIsInstance(btn_id, int)
+        self.assertEqual(
+            bot.list_custom_buttons(),
+            [
+                {
+                    "id": btn_id,
+                    "name": "Info",
+                    "text": "Hello there",
+                    "style": "green",
+                    "created_by": 111,
+                    "created_at": bot.custom_buttons[btn_id]["created_at"],
+                }
+            ],
+        )
+        # Survives a reload from the DB.
+        bot.custom_buttons.clear()
+        bot.load_from_db()
+        self.assertEqual(len(bot.custom_buttons), 1)
+        self.assertEqual(bot.custom_buttons[btn_id]["name"], "Info")
+        self.assertTrue(bot.delete_custom_button(btn_id))
+        self.assertEqual(bot.custom_buttons, {})
+        self.assertFalse(bot.delete_custom_button(btn_id))
+
+    def test_name_uniqueness_case_insensitive(self):
+        bot.create_custom_button("Info", "one", "blue", 111)
+        with self.assertRaises(ValueError):
+            bot.create_custom_button("info", "two", "red", 111)
+        with self.assertRaises(ValueError):
+            bot.create_custom_button("INFO", "three", "grey", 111)
+
+    def test_name_and_text_validation(self):
+        with self.assertRaises(ValueError):
+            bot.create_custom_button("", "text", "blue", 111)
+        with self.assertRaises(ValueError):
+            bot.create_custom_button("x" * 31, "text", "blue", 111)
+        with self.assertRaises(ValueError):
+            bot.create_custom_button("Ok", "", "blue", 111)
+        with self.assertRaises(ValueError):
+            bot.create_custom_button("Ok", "x" * 4001, "blue", 111)
+        with self.assertRaises(ValueError):
+            bot.create_custom_button("Ok", "text", "purple", 111)
+
+    def test_parse_createbutton_args(self):
+        self.assertEqual(
+            bot.parse_createbutton_args("Info | Hello there"),
+            ("Info", "Hello there", "blue"),
+        )
+        self.assertEqual(
+            bot.parse_createbutton_args("Info | Hello | red"),
+            ("Info", "Hello", "red"),
+        )
+        self.assertEqual(
+            bot.parse_createbutton_args("Info | Hello | GREY"),
+            ("Info", "Hello", "grey"),
+        )
+        for bad in ["", "OnlyName", "Name |", " | text", "N | t | pink", "N | t | blue | extra"]:
+            with self.assertRaises(ValueError, msg=bad):
+                bot.parse_createbutton_args(bad)
+
+    def test_two_buttons_keep_own_styles(self):
+        first = bot.create_custom_button("Blue One", "b", "blue", 111)
+        second = bot.create_custom_button("Red One", "r", "red", 111)
+        listed = bot.list_custom_buttons()
+        self.assertEqual([b["style"] for b in listed], ["blue", "red"])
+        rows = bot.build_custom_button_rows()
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(rows[0][0].text, "Blue One")
+        self.assertEqual(rows[1][0].text, "Red One")
+        self.assertTrue(rows[0][0].style.bg_primary)
+        self.assertTrue(rows[1][0].style.bg_danger)
+        self.assertEqual(rows[0][0].type.data, f"usr_btn_{first}".encode())
+        self.assertEqual(rows[1][0].type.data, f"usr_btn_{second}".encode())
+
+    def test_rows_are_callback_message_buttons_only(self):
+        from telethon.tl.types import InlineButtonTypeCallback
+
+        bot.create_custom_button("Info", "Hello", "green", 111)
+        rows = bot.build_custom_button_rows()
+        self.assertEqual(len(rows), 1)
+        inner = rows[0][0]
+        # Callback button only: its type is the callback type — no
+        # URL, no web app, nothing else attached.
+        self.assertIsInstance(inner.type, InlineButtonTypeCallback)
+        self.assertEqual(inner.type.data, f"usr_btn_{bot.list_custom_buttons()[0]['id']}".encode())
+        self.assertIsNotNone(inner.style.bg_success)
+
+    def test_button_text_renders_premium_entities(self):
+        plain, ents = bot.render_premium("👑 VIP Hello")
+        kinds = [type(e).__name__ for e in ents]
+        self.assertIn("MessageEntityCustomEmoji", kinds)
+        self.assertEqual(plain, "👑 VIP Hello")
+
+    def test_premium_map_unchanged(self):
+        # The 72 verified premium emojis must be exactly as before:
+        # same size, same content — this change adds nothing to it.
+        self.assertEqual(len(bot.PREMIUM_EMOJI), 72)
+        self.assertEqual(
+            bot.PREMIUM_EMOJI,
+            {
+                **TestButtonStyleSystem.VERIFIED_PREMIUM_IDS,
+                **TestButtonStyleSystem.NEW_PREMIUM_IDS,
+            },
+        )
+
+
+class TestCustomButtonTap(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self._old_db_path = bot.DB_PATH
+        self._tmp_db = os.path.join(
+            tempfile.mkdtemp(prefix="sigma_bro_btn_"), "bot_data.db"
+        )
+        bot.DB_PATH = type(bot.DB_PATH)(self._tmp_db)
+        bot.init_db()
+        bot.custom_buttons.clear()
+
+    def tearDown(self):
+        bot.custom_buttons.clear()
+        bot.DB_PATH = self._old_db_path
+        try:
+            os.remove(self._tmp_db)
+        except OSError:
+            pass
+
+    async def test_tap_returns_exact_stored_text(self):
+        import re
+
+        btn_id = bot.create_custom_button(
+            "👑 VIP Info", "👑 Welcome to the VIP lounge!", "blue", 111
+        )
+        event = _FakeEvent()
+        event.sender_id = 999
+        event.pattern_match = re.match(
+            rb"^usr_btn_(\d+)$", f"usr_btn_{btn_id}".encode()
+        )
+
+        async def _answer(text=None, **kwargs):
+            event.calls.append(("answer", text, kwargs))
+
+        event.answer = _answer
+        await bot.custom_button_tap(event)
+        responds = [c for c in event.calls if c[0] == "respond"]
+        self.assertEqual(len(responds), 1)
+        self.assertEqual(responds[0][1], "👑 Welcome to the VIP lounge!")
+        kinds = [
+            type(e).__name__
+            for e in responds[0][2].get("formatting_entities", [])
+        ]
+        self.assertIn("MessageEntityCustomEmoji", kinds)
+
+    async def test_tap_missing_button_answers_error(self):
+        import re
+
+        event = _FakeEvent()
+        event.sender_id = 999
+        event.pattern_match = re.match(rb"^usr_btn_(\d+)$", b"usr_btn_12345")
+
+        async def _answer(text=None, **kwargs):
+            event.calls.append(("answer", text, kwargs))
+
+        event.answer = _answer
+        await bot.custom_button_tap(event)
+        self.assertEqual(
+            [c for c in event.calls if c[0] == "respond"], []
+        )
+        self.assertTrue(
+            any(c[0] == "answer" and c[1] for c in event.calls)
+        )
+
+
+class TestContactSupportRemoved(unittest.TestCase):
+    def setUp(self):
+        self._old_db_path = bot.DB_PATH
+        self._tmp_db = os.path.join(
+            tempfile.mkdtemp(prefix="sigma_bro_btn_"), "bot_data.db"
+        )
+        bot.DB_PATH = type(bot.DB_PATH)(self._tmp_db)
+        bot.init_db()
+        bot.custom_buttons.clear()
+
+    def tearDown(self):
+        bot.custom_buttons.clear()
+        bot.DB_PATH = self._old_db_path
+        try:
+            os.remove(self._tmp_db)
+        except OSError:
+            pass
+
+    def test_no_contact_support_button_anywhere(self):
+        with open(os.path.join(REPO_ROOT, "bot.py"), encoding="utf-8") as f:
+            src = f.read()
+        self.assertNotIn('"Contact Support"', src)
+        self.assertNotIn("Button.text(\"🎧 Contact Support\"", src)
+        self.assertNotIn("contact_admin_handler", src)
+        # The phrase may only survive in comments explaining the removal.
+        for line in src.split("\n"):
+            if "contact support" in line.lower():
+                self.assertTrue(
+                    line.strip().startswith("#"), f"non-comment ref: {line!r}"
+                )
+
+    def test_send_user_menu_has_no_reply_keyboard(self):
+        with open(os.path.join(REPO_ROOT, "bot.py"), encoding="utf-8") as f:
+            src = f.read()
+        start = src.index("async def send_user_menu")
+        end = src.index("async def send_welcome_sequence")
+        body = src[start:end]
+        self.assertNotIn("Button.text", body)
+        self.assertNotIn("Contact Support", body)
+        self.assertIn("build_custom_button_rows", body)
+
+    def test_backup_restore_round_trip_with_buttons(self):
+        bot.init_db()
+        bot.create_custom_button("Info", "Hello", "green", 111)
+        data = {
+            "tracked": {},
+            "blocked": [],
+            "banned": [],
+            "join_dates": {},
+            "user_meta": {},
+            "messages": {},
+            "welcome": True,
+            "animations_enabled": True,
+            "maintenance_mode": False,
+            "anim_style": "royal_gold",
+            "user_menu_text": "👇",
+            "support_username": "@X",
+            "force_channel": "[]",
+            "banner_config": {"msg_id": 0, "chat_id": 0},
+            "click_stats": {},
+            "auto_replies": {},
+            "db_admins": [],
+            "custom_buttons": bot.list_custom_buttons(),
+        }
+        bot.custom_buttons.clear()
+        bot.restore_from_dict(data)
+        self.assertEqual(len(bot.custom_buttons), 1)
+        btn = bot.list_custom_buttons()[0]
+        self.assertEqual((btn["name"], btn["text"], btn["style"]), ("Info", "Hello", "green"))
+
+    def test_old_backup_without_buttons_restores_fine(self):
+        bot.init_db()
+        bot.create_custom_button("Live One", "keep me", "blue", 111)
+        old_backup = {
+            "tracked": {},
+            "blocked": [],
+            "banned": [],
+            "join_dates": {},
+            "user_meta": {},
+            "messages": {},
+            "welcome": True,
+            "animations_enabled": True,
+            "maintenance_mode": False,
+            "anim_style": "royal_gold",
+            "user_menu_text": "👇",
+            "support_username": "@X",
+            "force_channel": "[]",
+            "banner_config": {"msg_id": 0, "chat_id": 0},
+            "click_stats": {},
+            "auto_replies": {},
+            "db_admins": [],
+        }
+        bot.restore_from_dict(old_backup)  # must not raise, must not wipe buttons
+        self.assertEqual(len(bot.custom_buttons), 1)
+        self.assertEqual(bot.list_custom_buttons()[0]["name"], "Live One")

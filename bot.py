@@ -412,6 +412,17 @@ recently_welcomed: set[int] = set()
 user_chat_state: dict[int, bool] = {}
 admin_chat_state: dict[int, dict] = {}
 auto_replies: dict[str, str] = {}
+custom_buttons: dict[int, dict] = {}  # {id: {"name","text","style","created_by","created_at"}}
+# Per-button colours, chosen by the admin at creation time.
+# Telegram inline style names: blue -> primary, green -> success,
+# red -> danger, grey -> None (the default grey button).
+BUTTON_STYLE_BY_COLOUR: dict[str, str | None] = {
+    "blue": "primary",
+    "green": "success",
+    "red": "danger",
+    "grey": None,
+}
+VALID_COLOUR_NAMES = ("blue", "green", "red", "grey")
 admin_msg_map: dict[tuple, list] = {}
 rate_limit_bucket: dict[int, list[float]] = {}  # Anti-flood tracking
 
@@ -429,7 +440,7 @@ ADMIN_KB_LABELS = {
     "🔗 force join", "💬 auto-replies", "👑 manage admins",
     "👋 toggle welcome",
     "💾 backup", "🔄 restore", "🧹 cleanup", "🔍 find user",
-    "🛠️ maintenance", "🎨 anim theme", "🎧 contact support",
+    "🛠️ maintenance", "🎨 anim theme",
 }
 
 HOME_BACK_ROW = [
@@ -583,6 +594,14 @@ def init_db():
                 status TEXT DEFAULT 'pending',
                 created_at TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS custom_buttons (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT UNIQUE NOT NULL,
+                text TEXT NOT NULL,
+                style TEXT NOT NULL DEFAULT 'blue',
+                created_by INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL
+            );
             """
         )
         cur = conn.cursor()
@@ -606,6 +625,7 @@ def load_from_db():
     global tracked_users, blocked_users, banned_users, user_join_dates, user_meta, saved_messages
     global welcome_enabled, animations_enabled, maintenance_mode, user_menu_text, support_username
     global force_channels, banner_config, click_stats, anim_style, auto_replies, ADMIN_IDS
+    global custom_buttons
 
     with sqlite3.connect(str(DB_PATH)) as conn:
         cur = conn.cursor()
@@ -698,6 +718,19 @@ def load_from_db():
         for kw, resp in cur.fetchall():
             auto_replies[kw] = resp
 
+        cur.execute(
+            "SELECT id, name, text, style, created_by, created_at FROM custom_buttons ORDER BY id"
+        )
+        custom_buttons.clear()
+        for bid, name, text, style, created_by, created_at in cur.fetchall():
+            custom_buttons[bid] = {
+                "name": name,
+                "text": text,
+                "style": style if style in VALID_COLOUR_NAMES else "blue",
+                "created_by": created_by,
+                "created_at": created_at,
+            }
+
     logger.info(
         f"Loaded {len(tracked_users)} users, {len(auto_replies)} auto-replies, {len(ADMIN_IDS)} admins."
     )
@@ -753,6 +786,172 @@ def set_setting(key: str, value: str):
 def increment_click(key: str):
     click_stats[key] = click_stats.get(key, 0) + 1
     set_setting("click_stats", json.dumps(click_stats))
+
+
+# ------------------ CUSTOM MESSAGE BUTTONS ------------------
+# NEW system (2026-11-07): admin-created inline MESSAGE buttons.
+# Tapping one shows that button's own stored text to the user —
+# nothing is forwarded, no URL, no web app. This is NOT the removed
+# forward system: the message text lives in the custom_buttons table,
+# written by the admin at creation time. Button names keep any emoji
+# the admin typed (premium or Unicode) — names are never stripped.
+def validate_button_colour(colour: str | None) -> str | None:
+    """Normalised colour name ('blue'/'green'/'red'/'grey') or None."""
+    if colour is None:
+        return None
+    cleaned = str(colour).strip().lower()
+    return cleaned if cleaned in VALID_COLOUR_NAMES else None
+
+
+def parse_createbutton_args(arg_text: str) -> tuple[str, str, str]:
+    """Parse `/createbutton <name> | <message text> [| colour]`.
+
+    Colour defaults to 'blue'. Raises ValueError with a user-facing
+    message on bad input."""
+    parts = [p.strip() for p in (arg_text or "").split("|")]
+    if len(parts) < 2 or not parts[0] or not parts[1]:
+        raise ValueError(
+            "❌ Format: `/createbutton <name> | <message text>` — "
+            "optional `| blue|green|red|grey` at the end."
+        )
+    name, text = parts[0], parts[1]
+    if len(name) > 30:
+        raise ValueError("❌ Button name 30 characters se zyada nahi ho sakta.")
+    if len(text) > 4000:
+        raise ValueError("❌ Message text 4000 characters se zyada nahi ho sakta.")
+    style = "blue"
+    if len(parts) >= 3 and parts[2]:
+        style = validate_button_colour(parts[2])
+        if style is None:
+            raise ValueError(
+                "❌ Colour sirf ye ho sakta hai: blue, green, red, grey."
+            )
+    if len(parts) > 3:
+        raise ValueError(
+            "❌ Format: `/createbutton <name> | <message text> | <colour>`."
+        )
+    return name, text, style
+
+
+def create_custom_button(name: str, text: str, style: str, created_by: int) -> int:
+    """Save a new custom button. Returns its id.
+
+    Raises ValueError on a bad/duplicate name or bad colour."""
+    name = (name or "").strip()
+    text = (text or "").strip()
+    style = validate_button_colour(style)
+    if not name or len(name) > 30:
+        raise ValueError("❌ Button name 1–30 characters ka hona chahiye.")
+    if not text or len(text) > 4000:
+        raise ValueError("❌ Message text khaali nahi ho sakta (max 4000 chars).")
+    if style is None:
+        raise ValueError("❌ Colour sirf ye ho sakta hai: blue, green, red, grey.")
+    if any(b["name"].lower() == name.lower() for b in custom_buttons.values()):
+        raise ValueError(f"❌ Button `{name}` pehle se hai — koi aur naam do.")
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
+    try:
+        with sqlite3.connect(str(DB_PATH)) as conn:
+            cur = conn.execute(
+                "INSERT INTO custom_buttons (name, text, style, created_by, created_at) "
+                "VALUES (?,?,?,?,?)",
+                (name, text, style, created_by, now_str),
+            )
+            btn_id = cur.lastrowid
+    except sqlite3.IntegrityError:
+        raise ValueError(f"❌ Button `{name}` pehle se hai — koi aur naam do.")
+    custom_buttons[btn_id] = {
+        "name": name,
+        "text": text,
+        "style": style,
+        "created_by": created_by,
+        "created_at": now_str,
+    }
+    return btn_id
+
+
+def delete_custom_button(btn_id: int) -> bool:
+    """Delete a custom button by id. Returns True if one existed."""
+    if btn_id not in custom_buttons:
+        return False
+    with sqlite3.connect(str(DB_PATH)) as conn:
+        conn.execute("DELETE FROM custom_buttons WHERE id=?", (btn_id,))
+    del custom_buttons[btn_id]
+    return True
+
+
+def resolve_custom_button(ref: str) -> int | None:
+    """Resolve an id or a name (case-insensitive) to a button id."""
+    ref = (ref or "").strip()
+    if ref.lstrip("-").isdigit() and int(ref) in custom_buttons:
+        return int(ref)
+    for btn_id, btn in custom_buttons.items():
+        if btn["name"].lower() == ref.lower():
+            return btn_id
+    return None
+
+
+def list_custom_buttons() -> list[dict]:
+    """All custom buttons in creation order."""
+    return [dict({"id": i}, **b) for i, b in sorted(custom_buttons.items())]
+
+
+def build_custom_button_rows() -> list:
+    """Inline MESSAGE buttons for the user menu — one per custom
+    button, in creation order, each in its admin-chosen colour.
+    Callback buttons only: no url, no web app, no forwarding."""
+    rows = []
+    for btn in list_custom_buttons():
+        rows.append(
+            [
+                ibtn(
+                    btn["name"],
+                    data=f"usr_btn_{btn['id']}".encode(),
+                    style=BUTTON_STYLE_BY_COLOUR[btn["style"]],
+                    icon=PREMIUM_EMOJI["label"],
+                )
+            ]
+        )
+    return rows
+
+
+def build_custom_buttons_payload() -> tuple[str, list]:
+    """Admin Manage Buttons screen: list + create + delete per row."""
+    btns = [
+        [
+            ibtn("Create Button", data=b"adm_cb_create", style="success", icon=PREMIUM_EMOJI["plus"]),
+            ibtn("Refresh", data=b"adm_open_cb", icon=PREMIUM_EMOJI["refresh"]),
+        ]
+    ]
+    for btn in list_custom_buttons():
+        btns.append(
+            [
+                ibtn(
+                    f"🗑 {btn['name']}",
+                    data=f"adm_cb_del_{btn['id']}".encode(),
+                    style="danger",
+                    icon=PREMIUM_EMOJI["trash"],
+                )
+            ]
+        )
+    lines = []
+    if not custom_buttons:
+        lines.append("📭 *Abhi koi custom button nahi hai.*")
+    else:
+        for btn in list_custom_buttons():
+            preview = btn["text"].replace("\n", " ")[:40]
+            lines.append(
+                f"• `#{btn['id']}` **{btn['name']}** — `{btn['style']}`\n"
+                f"  _{preview}{'…' if len(btn['text']) > 40 else ''}_"
+            )
+    text = (
+        f"{ui_header('CUSTOM MESSAGE BUTTONS', 'ADMIN-CREATED MENU BUTTONS')}\n\n"
+        f"🔘 **Total Buttons:** `{len(custom_buttons)}`\n\n"
+        + "\n".join(lines)
+        + "\n\n👇 *Create par tap karo — naam, message text aur colour do — "
+        "ya kisi button ko delete karne ke liye uske 🗑 button par tap karo.*"
+    )
+    btns.append(HOME_BACK_ROW)
+    return text, btns
 
 
 
@@ -1191,6 +1390,10 @@ def get_admin_inline_hub():
             ibtn("Auto-Replies", data=b"adm_open_ar", icon=PREMIUM_EMOJI["chat"]),
         ],
         [
+            ibtn("Manage Buttons", data=b"adm_open_cb", style="primary", icon=PREMIUM_EMOJI["label"]),
+            ibtn("Create Button", data=b"adm_cb_create", style="success", icon=PREMIUM_EMOJI["plus"]),
+        ],
+        [
             ibtn(
                 f"Maintenance: {'ON' if maintenance_mode else 'OFF'}",
                 data=b"adm_toggle_maint_inline",
@@ -1351,12 +1554,16 @@ async def remove_welcome_cooldown(uid):
 
 
 async def send_user_menu(entity):
-    # Forward system removed (2026-11-07): the Hack / Colour Trading
-    # buttons are gone — they only forwarded admin-configured files.
-    # The menu is now just Contact Support; VIP lives under /vip.
-    btns = [
-        [Button.text("🎧 Contact Support", resize=True)],
-    ]
+    # The old support button is REMOVED (2026-11-07) — the reply
+    # keyboard is gone entirely. The menu is now INLINE message
+    # buttons: one per admin-created custom button (callback
+    # usr_btn_<id>), each showing its own stored message text when
+    # tapped. If no custom button exists yet, the menu is just the
+    # prompt text. VIP lives under /vip. Direct DM support still
+    # works — users just message the bot and the seamless relay
+    # forwards it to the admins.
+    inline = build_custom_button_rows()
+    btns = inline if inline else None
     try:
         safe_text = user_menu_text or "👇"
         if banner_config.get("msg_id") and banner_config.get("chat_id"):
@@ -1577,6 +1784,7 @@ async def help_cmd(event):
             "👑 **Admin:** /stats, /status, /broadcast, /send <uid> <text>, "
             "/setmsg<n> <text>, /addadmin <uid>, /deladmin <uid>, /listadmins, "
             "/setreply <keyword> | <reply>, /delreply <keyword>, /listreplies, "
+            "/createbutton <name> | <text>, /listbuttons, /delbutton <id/name>, "
             "/restore, /cancel, /del, /togglewelcome, /cleanup, /backup\n"
             "👤 **User:** /start, /help, /vip, /profile, /myid, /invite\n\n"
             "💡 *Use the bottom keyboard or the Admin Panel buttons for most actions.*"
@@ -1591,7 +1799,7 @@ async def help_cmd(event):
             "• /myid — your VIP card (includes your Telegram ID)\n"
             "• /invite — your referral link\n"
             "• /help — this list\n\n"
-            "🎧 *Need help? Tap Contact Support on your keyboard.*"
+            "🎧 *Need help? Just send a message here — it goes straight to the admin.*"
         )
     await reply_premium(event, text)
 
@@ -1685,65 +1893,6 @@ async def usr_vip_back_cb(event):
 
 
 # ------------------ USER KEYBOARD BUTTON HANDLERS & ANIMATIONS ------------------
-@client.on(
-    events.NewMessage(
-        func=lambda e: e.is_private and e.text and "contact support" in e.text.lower()
-    )
-)
-async def contact_admin_handler(event):
-    if (
-        event.sender_id in banned_users
-        or event.sender_id in ADMIN_IDS
-        or check_rate_limit(event.sender_id)
-    ):
-        return
-    increment_click("support")
-    user_chat_state[event.sender_id] = True
-
-    sup_frames = [
-        (
-            "╭━━━✦ **🎧 VIP CONCIERGE** ✦━━━╮\n"
-            "┆ 📡 `Opening Support Line...`\n"
-            "┆ `▰▰▰▱▱▱▱▱▱▱ 32%`\n"
-            "╰━━━━━━━━━━━━━━━━━━━━━━━╯",
-            0.3,
-        ),
-        (
-            "╭━━━✦ **🎧 VIP CONCIERGE** ✦━━━╮\n"
-            "┆ 📡 `Routing to Executive Support Desk...`\n"
-            "┆ `▰▰▰▰▰▰▰▰▱▱ 78%`\n"
-            "╰━━━━━━━━━━━━━━━━━━━━━━━╯",
-            0.3,
-        ),
-        (
-            "╭━━━✦ **🎧 VIP CONCIERGE** ✦━━━╮\n"
-            "┆ 🟢 `Support Line Connected (100%)`\n"
-            "┆ `▰▰▰▰▰▰▰▰▰▰ 100%`\n"
-            "╰━━━━━━━━━━━━━━━━━━━━━━━╯",
-            0.28,
-        ),
-    ]
-    anim_msg = await play_animation(event, sup_frames, use_reply=True)
-    try:
-        await anim_msg.delete()
-    except Exception:
-        pass
-
-    end_chat_btn = [
-        [ibtn("View My VIP Card", data=b"usr_vip_back", style="primary", icon=PREMIUM_EMOJI["diamond"])],
-        [ibtn("Close Support Session", data=b"usr_end_support", style="danger", icon=PREMIUM_EMOJI["cross"])],
-    ]
-    await reply_premium(
-        event,
-        f"{ui_header('VIP CONCIERGE DESK', 'LIVE SUPPORT CHAT')}\n\n"
-        f"👤 **Direct Admin Handle:** {support_username}\n"
-        f"🟢 **Line Status:** `CONNECTED & READY`\n"
-        f"{ui_divider()}\n"
-        f"✍️ *Aap yahan niche seedha apna message, photo ya screenshot bhej sakte hain, wo direct Admin ko deliver ho jayega!*",
-        buttons=end_chat_btn,
-    )
-
-
 @client.on(events.CallbackQuery(pattern=b"^usr_end_support$"))
 async def user_end_support_cb(event):
     user_chat_state[event.sender_id] = False
@@ -1753,10 +1902,28 @@ async def user_end_support_cb(event):
             event,
             f"{ui_header('SESSION TERMINATED', 'VIP CONCIERGE DESK')}\n\n"
             "🔒 **Your support chat session has been closed.**\n"
-            "👉 *Tap **Contact Support** on your keyboard anytime to reconnect.*"
+            "👉 *Just send a message here anytime to reconnect.*"
         )
     except Exception:
         pass
+
+
+@client.on(events.CallbackQuery(pattern=rb"^usr_btn_(\d+)$"))
+async def custom_button_tap(event):
+    """A user tapped an admin-created custom MESSAGE button: show
+    that button's stored message text to them. Callback buttons
+    only — no URL, no web app, no forwarding anywhere."""
+    if event.sender_id in banned_users:
+        return await event.answer("🚫 Access Revoked.", alert=True)
+    try:
+        btn_id = int(event.pattern_match.group(1))
+    except (ValueError, TypeError):
+        return await event.answer("❌ Bad button.", alert=True)
+    btn = custom_buttons.get(btn_id)
+    if not btn:
+        return await event.answer("❌ Ye button ab nahi hai.", alert=True)
+    await event.answer()
+    await respond_premium(event, btn["text"])
 
 
 # =====================================================================
@@ -2000,6 +2167,7 @@ async def backup_btn(event):
         "banner_config": banner_config,
         "click_stats": click_stats,
         "auto_replies": auto_replies,
+        "custom_buttons": list_custom_buttons(),
         "db_admins": db_admins,
     }
     file = "backup.json"
@@ -2414,6 +2582,117 @@ async def admin_callback_router(event):
         await event.answer()
         text, btns = build_auto_replies_payload()
         await edit_premium(event, text, buttons=btns)
+        return
+
+    # --- Custom message buttons: manage / create / delete ---
+    if data == "adm_open_cb":
+        await event.answer()
+        text, btns = build_custom_buttons_payload()
+        await edit_premium(event, text, buttons=btns)
+        return
+
+    if data == "adm_cb_create":
+        await event.answer()
+        admin_chat_state[admin_id] = {"step": "cb_step_name"}
+        await edit_premium(event, 
+            f"{ui_header('CREATE MESSAGE BUTTON', 'STEP 1/3: NAME')}\n\n"
+            "👉 **Button ka naam bhejo (1–30 characters)** — yehi naam user ko button par dikhega:",
+            buttons=CANCEL_BTN,
+        )
+        return
+
+    if data.startswith("adm_cb_style_"):
+        chosen = data.replace("adm_cb_style_", "")
+        state = admin_chat_state.get(admin_id)
+        if state is None or state.get("step") != "cb_step_style":
+            return await event.answer("❌ Pehle naam aur message text do.", alert=True)
+        if validate_button_colour(chosen) is None:
+            return await event.answer("❌ Colour: blue, green, red ya grey.", alert=True)
+        state["style"] = chosen
+        state["step"] = "cb_confirm"
+        await event.answer(f"Colour: {chosen}")
+        preview_btns = [
+            [
+                ibtn("✅ Confirm & Create", data=b"adm_cb_confirm", style="success", icon=PREMIUM_EMOJI["check"]),
+                ibtn("❌ Cancel", data=b"adm_cb_cancel", style="danger", icon=PREMIUM_EMOJI["cross"]),
+            ]
+        ]
+        await edit_premium(event, 
+            f"{ui_header('PREVIEW MESSAGE BUTTON', 'STEP 3/3: CONFIRM')}\n\n"
+            f"🔘 **Button:** `{state['name']}`\n"
+            f"🎨 **Colour:** `{chosen}`\n"
+            f"💬 **Tap karne par ye message dikhega:**\n{state['text']}",
+            buttons=preview_btns,
+        )
+        return
+
+    if data == "adm_cb_confirm":
+        state = admin_chat_state.get(admin_id)
+        if state is None or state.get("step") != "cb_confirm":
+            return await event.answer("❌ Koi button create nahi ho raha.", alert=True)
+        admin_chat_state.pop(admin_id, None)
+        try:
+            btn_id = create_custom_button(
+                state["name"], state["text"], state.get("style", "blue"), admin_id
+            )
+        except ValueError as e:
+            await event.answer(str(e), alert=True)
+            text, btns = build_custom_buttons_payload()
+            await edit_premium(event, text, buttons=btns)
+            return
+        await event.answer("✅ Button created!", alert=True)
+        text, btns = build_custom_buttons_payload()
+        await edit_premium(event, 
+            f"✅ **Button ban gaya!** `#{btn_id}` **{state['name']}** (`{state.get('style', 'blue')}`)\n\n{text}",
+            buttons=btns,
+        )
+        return
+
+    if data == "adm_cb_cancel":
+        admin_chat_state.pop(admin_id, None)
+        await event.answer("Cancelled")
+        text, btns = build_custom_buttons_payload()
+        await edit_premium(event, text, buttons=btns)
+        return
+
+    if data.startswith("adm_cb_del_"):
+        try:
+            target_id = int(data.split("_")[-1])
+        except ValueError:
+            return await event.answer("❌ Bad callback data.", alert=True)
+        btn = custom_buttons.get(target_id)
+        if not btn:
+            return await event.answer("❌ Ye button ab nahi hai.", alert=True)
+        await event.answer()
+        confirm_btns = [
+            [
+                ibtn("🗑 Yes, Delete", data=f"adm_cb_delok_{target_id}".encode(), style="danger", icon=PREMIUM_EMOJI["trash"]),
+                ibtn("Cancel", data=b"adm_open_cb", icon=PREMIUM_EMOJI["cross"]),
+            ]
+        ]
+        await edit_premium(event, 
+            f"{ui_header('DELETE BUTTON?', 'CONFIRM')}\n\n"
+            f"🔘 **Button:** `{btn['name']}`\n"
+            f"💬 _{btn['text'][:120]}_",
+            buttons=confirm_btns,
+        )
+        return
+
+    if data.startswith("adm_cb_delok_"):
+        try:
+            target_id = int(data.split("_")[-1])
+        except ValueError:
+            return await event.answer("❌ Bad callback data.", alert=True)
+        name = custom_buttons.get(target_id, {}).get("name", str(target_id))
+        if delete_custom_button(target_id):
+            await event.answer("🗑 Button deleted!", alert=True)
+        else:
+            await event.answer("❌ Ye button ab nahi hai.", alert=True)
+        text, btns = build_custom_buttons_payload()
+        await edit_premium(event, 
+            f"🗑 **Button delete ho gaya:** `{name}`\n\n{text}",
+            buttons=btns,
+        )
         return
 
     if data == "adm_toggle_maint_inline":
@@ -3281,6 +3560,76 @@ async def handle_admin_chat_state(event):
             f"✅ **User `{ub_uid}` has been UNBANNED!**", buttons=[HOME_BACK_ROW]
         )
 
+    # CB-1. Custom Button: Name (1–30 chars, unique)
+    elif step == "cb_step_name":
+        if not raw_txt or len(raw_txt) > 30:
+            return await reply_premium(event, 
+                "❌ Button name 1–30 characters ka hona chahiye. Dobara bhejo:",
+                buttons=CANCEL_BTN,
+            )
+        if any(b["name"].lower() == raw_txt.lower() for b in custom_buttons.values()):
+            return await reply_premium(event, 
+                f"❌ Button `{raw_txt}` pehle se hai — koi aur naam do:",
+                buttons=CANCEL_BTN,
+            )
+        state["name"] = raw_txt
+        state["step"] = "cb_step_text"
+        await reply_premium(event, 
+            f"{ui_header('BUTTON NAME LOCKED', f'NAME: {raw_txt}')}\n\n"
+            "👉 **Step 2/3: Ab wo MESSAGE TEXT bhejo jo user ko button tap karne par dikhega:**",
+            buttons=CANCEL_BTN,
+        )
+
+    # CB-2. Custom Button: Message text (shown when tapped)
+    elif step == "cb_step_text":
+        if not raw_txt or len(raw_txt) > 4000:
+            return await reply_premium(event, 
+                "❌ Message text khaali nahi ho sakta (max 4000 chars). Dobara bhejo:",
+                buttons=CANCEL_BTN,
+            )
+        state["text"] = raw_txt
+        state["step"] = "cb_step_style"
+        style_btns = [
+            [
+                ibtn("🔵 Blue", data=b"adm_cb_style_blue", style="primary"),
+                ibtn("🟢 Green", data=b"adm_cb_style_green", style="success"),
+            ],
+            [
+                ibtn("🔴 Red", data=b"adm_cb_style_red", style="danger"),
+                ibtn("⚪ Grey", data=b"adm_cb_style_grey"),
+            ],
+            CANCEL_BTN[0],
+        ]
+        await reply_premium(event, 
+            f"{ui_header('MESSAGE TEXT LOCKED', 'STEP 3/3: COLOUR')}\n\n"
+            "👉 **Button ka COLOUR chuno — neeche wale coloured button par tap karo, ya colour ka naam type karo (blue / green / red / grey):**",
+            buttons=style_btns,
+        )
+
+    # CB-3. Custom Button: Colour typed as text (tap is the main way)
+    elif step == "cb_step_style":
+        colour = validate_button_colour(raw_txt)
+        if colour is None:
+            return await reply_premium(event, 
+                "❌ Colour sirf ye ho sakta hai: blue, green, red, grey — ya neeche wale coloured button par tap karo:",
+                buttons=CANCEL_BTN,
+            )
+        state["style"] = colour
+        state["step"] = "cb_confirm"
+        preview_btns = [
+            [
+                ibtn("✅ Confirm & Create", data=b"adm_cb_confirm", style="success", icon=PREMIUM_EMOJI["check"]),
+                ibtn("❌ Cancel", data=b"adm_cb_cancel", style="danger", icon=PREMIUM_EMOJI["cross"]),
+            ]
+        ]
+        await reply_premium(event, 
+            f"{ui_header('PREVIEW MESSAGE BUTTON', 'STEP 3/3: CONFIRM')}\n\n"
+            f"🔘 **Button:** `{state['name']}`\n"
+            f"🎨 **Colour:** `{colour}`\n"
+            f"💬 **Tap karne par ye message dikhega:**\n{state['text']}",
+            buttons=preview_btns,
+        )
+
     # 14. Restore via JSON Upload
     elif step == "restore_upload_json":
         if not event.file or not (event.file.name or "").endswith(".json"):
@@ -3504,6 +3853,50 @@ async def list_auto_replies_slash(event):
     await reply_premium(event, msg)
 
 
+@client.on(events.NewMessage(pattern=r"^/createbutton(?:\s+(.+))?$"))
+@admin_only
+async def create_button_slash(event):
+    arg = event.pattern_match.group(1)
+    if not arg:
+        return await reply_premium(event, 
+            "❌ Format: `/createbutton <name> | <message text>` — optional `| blue|green|red|grey` at the end."
+        )
+    try:
+        name, text, style = parse_createbutton_args(arg)
+        btn_id = create_custom_button(name, text, style, event.sender_id)
+    except ValueError as e:
+        return await reply_premium(event, str(e))
+    await reply_premium(event, 
+        f"✅ **Button ban gaya!** `#{btn_id}` **{name}** (`{style}`) — user ke menu me dikhega."
+    )
+
+
+@client.on(events.NewMessage(pattern=r"^/listbuttons$"))
+@admin_only
+async def list_buttons_slash(event):
+    if not custom_buttons:
+        return await reply_premium(event, 
+            "📭 Abhi koi custom button nahi hai. `/createbutton <name> | <message text>` se banao."
+        )
+    msg = "🔘 **CUSTOM MESSAGE BUTTONS:**\n➖➖➖➖➖➖➖➖➖➖➖➖\n"
+    for btn in list_custom_buttons():
+        preview = btn["text"].replace("\n", " ")[:40]
+        msg += f"`#{btn['id']}` **{btn['name']}** (`{btn['style']}`) — {preview}\n"
+    await reply_premium(event, msg)
+
+
+@client.on(events.NewMessage(pattern=r"^/delbutton\s+(.+)$"))
+@admin_only
+async def del_button_slash(event):
+    ref = event.pattern_match.group(1).strip()
+    btn_id = resolve_custom_button(ref)
+    if btn_id is None:
+        return await reply_premium(event, f"⚠️ Button nahi mila: `{ref}`")
+    name = custom_buttons[btn_id]["name"]
+    delete_custom_button(btn_id)
+    await reply_premium(event, f"🗑 Button delete ho gaya: `{name}`")
+
+
 @client.on(events.NewMessage(pattern=r"^/restore"))
 @admin_only
 async def restore_slash(event):
@@ -3530,7 +3923,7 @@ async def restore_slash(event):
 def restore_from_dict(data: dict):
     global tracked_users, blocked_users, banned_users, user_join_dates, user_meta, saved_messages
     global welcome_enabled, animations_enabled, maintenance_mode, anim_style, user_menu_text, support_username
-    global force_channels, banner_config, click_stats, auto_replies, ADMIN_IDS
+    global force_channels, banner_config, click_stats, auto_replies, ADMIN_IDS, custom_buttons
 
     tracked_users = {int(k): int(v) for k, v in data.get("tracked", {}).items()}
     blocked_users = set(int(u) for u in data.get("blocked", []))
@@ -3569,6 +3962,10 @@ def restore_from_dict(data: dict):
     )
     auto_replies = data.get("auto_replies", {})
     db_admins = data.get("db_admins", [])
+    # Custom buttons: only touch them when the backup actually has
+    # them — old backups (pre-2026-11-07) without the key must still
+    # restore fine and must not wipe the live buttons.
+    restored_buttons = data.get("custom_buttons")
 
     with sqlite3.connect(str(DB_PATH)) as conn:
         conn.execute("DELETE FROM users")
@@ -3609,6 +4006,34 @@ def restore_from_dict(data: dict):
                 "INSERT OR REPLACE INTO auto_replies (keyword, response) VALUES (?,?)",
                 (kw, resp),
             )
+        if restored_buttons is not None:
+            conn.execute("DELETE FROM custom_buttons")
+            custom_buttons.clear()
+            for b in restored_buttons:
+                try:
+                    style = b.get("style") if isinstance(b, dict) else None
+                    if style not in VALID_COLOUR_NAMES:
+                        style = "blue"
+                    cur = conn.execute(
+                        "INSERT INTO custom_buttons (name, text, style, created_by, created_at) "
+                        "VALUES (?,?,?,?,?)",
+                        (
+                            b["name"],
+                            b["text"],
+                            style,
+                            b.get("created_by", 0),
+                            b.get("created_at", ""),
+                        ),
+                    )
+                    custom_buttons[cur.lastrowid] = {
+                        "name": b["name"],
+                        "text": b["text"],
+                        "style": style,
+                        "created_by": b.get("created_by", 0),
+                        "created_at": b.get("created_at", ""),
+                    }
+                except Exception:
+                    continue
         for admin_id in db_admins:
             conn.execute(
                 "INSERT OR IGNORE INTO admins (user_id) VALUES (?)", (admin_id,)
@@ -3636,19 +4061,20 @@ async def seamless_chat_handler(event):
 
     text = event.raw_text.strip().lower() if event.raw_text else ""
 
-    # Ignore admin commands & labels
+    # Ignore admin commands & labels.
     if text.startswith("/") or text in ADMIN_KB_LABELS:
-        return
-    # Ignore the main user keyboard button (forward-system buttons
-    # are gone, so only Contact Support is left to ignore here).
-    if "contact support" in text:
         return
 
     if event.sender_id not in ADMIN_IDS:
         if check_rate_limit(event.sender_id):
             return
         # --- USER TO ADMIN ---
-        if user_chat_state.get(event.sender_id):
+        # No Contact Support button anymore: a user's first DM opens
+        # the support session by itself, then the message is relayed.
+        if not user_chat_state.get(event.sender_id):
+            user_chat_state[event.sender_id] = True
+            increment_click("support")
+        if True:
             bot_auto_replied = False
             for kw, resp in auto_replies.items():
                 if kw in text:
@@ -3726,25 +4152,6 @@ async def seamless_chat_handler(event):
                     await feedback_msg.delete()
             except Exception:
                 pass
-        else:
-            try:
-                await event.delete()
-            except Exception:
-                pass
-            open_sup_btn = [
-                [ibtn("Open My VIP Lounge", data=b"usr_vip_back", style="primary", icon=PREMIUM_EMOJI["diamond"])]
-            ]
-            warning_msg = await respond_premium(event, 
-                f"{ui_header('CONCIERGE LOCKED', 'DIRECT CHAT NOTICE')}\n\n"
-                "🔒 **Direct messaging is currently in standby.**\n"
-                "👉 *Tap the **'Contact Support'** button on your keyboard below to open an encrypted support line!*",
-                buttons=open_sup_btn,
-            )
-            await asyncio.sleep(6)
-            try:
-                await warning_msg.delete()
-            except Exception:
-                pass
     else:
         # --- ADMIN TO USER ---
         if event.is_reply:
@@ -3814,6 +4221,7 @@ async def periodic_backup():
                 "banner_config": banner_config,
                 "click_stats": click_stats,
                 "auto_replies": auto_replies,
+                "custom_buttons": list_custom_buttons(),
                 "db_admins": db_admins,
             }
             file = "auto_backup.json"
