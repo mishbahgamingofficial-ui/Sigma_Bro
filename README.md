@@ -29,7 +29,7 @@ Env vars: `API_ID`, `API_HASH`, `BOT_TOKEN`, `ADMIN_IDS`
   only forwarded admin-configured files, so they are gone: no
   `send_button_forward`, no `button_msgs` table, no `/setbutton`,
   `/addbutton`, `/clearbutton`, no Set/Clear Button admin menu. The user
-  menu is now just 🎧 Contact Support (+ `/vip` for the VIP card).
+  menu is now just 🟢 Contact Support (+ `/vip` for the VIP card).
 - **Dashboard is now private.** `GET /` needs `DASHBOARD_TOKEN`
   (`?token=...` or `X-Dashboard-Token` header): 401 without it, 503 if the
   token isn't set at all. `GET /health` returns only
@@ -56,7 +56,46 @@ Env vars: `API_ID`, `API_HASH`, `BOT_TOKEN`, `ADMIN_IDS`
   `InputPeerUser` with a zero access hash; restore file-name checks handle
   missing names; the welcome-cooldown set can't leak on early returns;
   `main()` fails fast with a clear message when env config is missing.
-- **Tests:** `python3 -m unittest discover -s tests` — 19 tests, all passing.
+- **Tests:** `python3 -m unittest discover -s tests` — 39 tests, all passing.
+
+## Premium emojis + button colour system (2026-11-07)
+
+**How premium emojis work here.** Same approach as VerifyHub, adapted for
+Telethon: inline buttons carry a premium icon via
+`Button.inline(..., icon=<document_id>)`, and message text carries premium
+emojis via `MessageEntityCustomEmoji` in `formatting_entities=`. Every
+document ID lives in one map, `PREMIUM_EMOJI` at the top of `bot.py`,
+copied from VerifyHub (each ID was verified there with
+`getCustomEmojiStickers`); they are ints because Telethon wants a 64-bit
+document ID. The Unicode character stays in the text as the fallback, so
+if an ID ever stops rendering the message still reads fine. Helpers:
+`premium_emoji_id(name)`, `premium_entities_for(text)`,
+`render_premium(text)` (parses the bot's markdown exactly like Telethon's
+default parse mode, then adds the custom-emoji entities), plus
+`reply_premium` / `respond_premium` / `edit_premium` / `send_premium`.
+To change or add one: find the custom emoji's document ID (e.g. via
+`getCustomEmojiStickers` on its sticker set), add it to `PREMIUM_EMOJI`
+with its Unicode fallback in `PREMIUM_PLACEHOLDERS`, and it works
+everywhere that emoji appears. Never invent an ID — a fake one renders
+blank, which is worse than Unicode. Reply-keyboard buttons keep Unicode
+only: the Bot API offers custom-emoji icons for inline buttons only, and
+VerifyHub likewise kept reply keyboards plain.
+
+**Button colour system.** Telegram buttons have **no colour API** — a
+button's background colour cannot be set. Colour here comes from the
+leading emoji, and it means the same thing on every screen (`BUTTON_COLOURS`
+in `bot.py`): 🟢 go / confirm / live / send, 🔴 danger / delete / stop /
+ban, 🟡 VIP / premium / gold, 🔵 info / stats / view, 🟣 settings / theme /
+config, ⚫ admin / security, ⚪ back / home / neutral. Every Telegram
+button in the bot (user menu, admin keyboard, inline hub, VIP card, help,
+support, broadcast menus) starts with one of these dots; inline buttons
+additionally carry the premium icon where one exists. The web pages the
+bot serves (`/` dashboard and `/verify`) use real CSS colours with the
+same meaning: `.btn-primary` emerald, `.btn-gold` gold, `.btn-danger`
+red, `.btn-neutral` slate — all with hover/focus states. Button labels'
+wording, callback data and handlers are unchanged; only the leading emoji
+changed (reply-keyboard labels and their matching patterns were updated
+together so dispatch still works).
 
 ## Deploy on Render
 
