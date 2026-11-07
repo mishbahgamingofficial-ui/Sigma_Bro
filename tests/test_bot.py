@@ -856,6 +856,8 @@ class TestCustomButtons(unittest.TestCase):
                     "created_at": bot.custom_buttons[btn_id]["created_at"],
                     "icon": None,
                     "entities": [],
+                    "messages": [{"text": "Hello there", "entities": []}],
+                    "name_entities": [],
                 }
             ],
         )
@@ -888,19 +890,21 @@ class TestCustomButtons(unittest.TestCase):
             bot.create_custom_button("Ok", "text", "purple", 111)
 
     def test_parse_createbutton_args(self):
+        # Returns (name, [messages...], style): every pipe part after
+        # the name is a message, except a trailing colour word.
         self.assertEqual(
             bot.parse_createbutton_args("Info | Hello there"),
-            ("Info", "Hello there", "blue"),
+            ("Info", ["Hello there"], "blue"),
         )
         self.assertEqual(
             bot.parse_createbutton_args("Info | Hello | red"),
-            ("Info", "Hello", "red"),
+            ("Info", ["Hello"], "red"),
         )
         self.assertEqual(
             bot.parse_createbutton_args("Info | Hello | GREY"),
-            ("Info", "Hello", "grey"),
+            ("Info", ["Hello"], "grey"),
         )
-        for bad in ["", "OnlyName", "Name |", " | text", "N | t | pink", "N | t | blue | extra"]:
+        for bad in ["", "OnlyName", "Name |", " | text", "N |  | red"]:
             with self.assertRaises(ValueError, msg=bad):
                 bot.parse_createbutton_args(bad)
 
@@ -1656,3 +1660,601 @@ class TestExactUserFlow(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(
             any(c[0] == "reply" and "ban gaya" in (c[1] or "") for c in event.calls)
         )
+
+
+class TestMultiMessageButtons(unittest.TestCase):
+    """Multiple messages per custom button (2026-11-07, user request).
+
+    One button, N messages — tapping sends all of them in order.
+    Written before the implementation (reproduce-first): these fail
+    on the single-message code.
+    """
+
+    def setUp(self):
+        self._old_db_path = bot.DB_PATH
+        self._tmp_db = os.path.join(
+            tempfile.mkdtemp(prefix="sigma_bro_btn_"), "bot_data.db"
+        )
+        bot.DB_PATH = type(bot.DB_PATH)(self._tmp_db)
+        bot.init_db()
+        bot.custom_buttons.clear()
+
+    def tearDown(self):
+        bot.custom_buttons.clear()
+        bot.DB_PATH = self._old_db_path
+        try:
+            os.remove(self._tmp_db)
+        except OSError:
+            pass
+
+    def test_callback_router_keeps_its_decorator(self):
+        # The @client.on CallbackQuery decorator must sit directly
+        # above admin_callback_router — helpers inserted between the
+        # decorator and the router silently un-register the router.
+        with open(os.path.join(REPO_ROOT, "bot.py"), encoding="utf-8") as f:
+            src = f.read()
+        idx = src.index("async def admin_callback_router(event):")
+        before = src[:idx].rstrip()
+        self.assertTrue(
+            before.endswith(
+                '@client.on(events.CallbackQuery(pattern=b"^adm_"))'
+            )
+        )
+
+    def test_multi_message_storage_and_order(self):
+        btn_id = bot.create_custom_button(
+            "Multi",
+            "first",
+            "blue",
+            111,
+            messages=[("first", []), ("second", []), ("third", [])],
+        )
+        btn = bot.custom_buttons[btn_id]
+        self.assertEqual(
+            [m["text"] for m in bot.get_button_messages(btn)],
+            ["first", "second", "third"],
+        )
+        # Survives a reload from the DB, order intact.
+        bot.custom_buttons.clear()
+        bot.load_from_db()
+        btn = bot.custom_buttons[btn_id]
+        self.assertEqual(
+            [m["text"] for m in bot.get_button_messages(btn)],
+            ["first", "second", "third"],
+        )
+        with sqlite3.connect(str(bot.DB_PATH)) as conn:
+            rows = conn.execute(
+                "SELECT position, text FROM custom_button_messages "
+                "WHERE button_id=? ORDER BY position",
+                (btn_id,),
+            ).fetchall()
+        self.assertEqual(rows, [(0, "first"), (1, "second"), (2, "third")])
+
+    def test_single_message_button_still_one_message(self):
+        btn_id = bot.create_custom_button("Solo", "only", "green", 111)
+        self.assertEqual(
+            [m["text"] for m in bot.get_button_messages(bot.custom_buttons[btn_id])],
+            ["only"],
+        )
+        # And the messages table holds exactly that one row.
+        with sqlite3.connect(str(bot.DB_PATH)) as conn:
+            count = conn.execute(
+                "SELECT COUNT(*) FROM custom_button_messages WHERE button_id=?",
+                (btn_id,),
+            ).fetchone()[0]
+        self.assertEqual(count, 1)
+
+    def test_parse_createbutton_args_multi_message(self):
+        self.assertEqual(
+            bot.parse_createbutton_args("N | one | two | three | red"),
+            ("N", ["one", "two", "three"], "red"),
+        )
+        self.assertEqual(
+            bot.parse_createbutton_args("N | one | two"),
+            ("N", ["one", "two"], "blue"),
+        )
+        self.assertEqual(
+            bot.parse_createbutton_args("N | blue | green"),
+            ("N", ["blue"], "green"),
+        )
+        # A trailing word that is NOT a colour is a message, not an error.
+        self.assertEqual(
+            bot.parse_createbutton_args("N | t | pink"),
+            ("N", ["t", "pink"], "blue"),
+        )
+        for bad in ["N | one | ", "N | one | two | ", "x" * 31 + " | one"]:
+            with self.assertRaises(ValueError, msg=bad):
+                bot.parse_createbutton_args(bad)
+
+    def test_preview_shows_all_messages_numbered_in_order(self):
+        text, _ = bot.preview_custom_button_multi(
+            "Multi",
+            "blue",
+            [("first", []), ("second", []), ("third", [])],
+        )
+        self.assertLess(text.index("first"), text.index("second"))
+        self.assertLess(text.index("second"), text.index("third"))
+        self.assertIn("3", text)
+        self.assertIn("Message 1", text)
+        self.assertIn("Message 2", text)
+        self.assertIn("Message 3", text)
+
+    def test_preview_single_message_matches_old_preview(self):
+        # One message: preview is exactly the old single-message preview.
+        ev = _fake_admin_event("🔥 Sale!", [_custom_entity(0, 2, 999)])
+        plain, stored = bot.prepare_button_text(
+            "🔥 Sale!", bot.extract_entities_for_text(ev, "🔥 Sale!")
+        )
+        multi_text, multi_ents = bot.preview_custom_button_multi(
+            "Sale", "red", [(plain, stored)]
+        )
+        single_text, single_ents = bot.preview_custom_button(
+            "Sale", "red", plain, stored
+        )
+        self.assertEqual(multi_text, single_text)
+        self.assertEqual(
+            [(e.offset, e.length) for e in multi_ents],
+            [(e.offset, e.length) for e in single_ents],
+        )
+
+    def test_migration_creates_messages_table_on_old_db(self):
+        # An old-schema DB: custom_buttons as before multi-messages,
+        # NO custom_button_messages table at all. init_db must create
+        # the table and the old button must load with its single text
+        # as its only message (backward compatible).
+        old_dir = tempfile.mkdtemp(prefix="sigma_bro_old_")
+        old_db = os.path.join(old_dir, "bot_data.db")
+        with sqlite3.connect(old_db) as conn:
+            conn.execute(
+                "CREATE TABLE custom_buttons ("
+                "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                "name TEXT UNIQUE NOT NULL, text TEXT NOT NULL, "
+                "style TEXT NOT NULL DEFAULT 'blue', "
+                "created_by INTEGER NOT NULL DEFAULT 0, "
+                "created_at TEXT NOT NULL)"
+            )
+            conn.execute(
+                "INSERT INTO custom_buttons (name, text, style, created_by, created_at) "
+                "VALUES ('Old', 'legacy text', 'red', 111, '2026-11-07 10:00')"
+            )
+        bot.DB_PATH = type(bot.DB_PATH)(old_db)
+        bot.custom_buttons.clear()
+        bot.init_db()
+        with sqlite3.connect(old_db) as conn:
+            tables = {
+                r[0]
+                for r in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'"
+                )
+            }
+        self.assertIn("custom_button_messages", tables)
+        bot.load_from_db()
+        self.assertEqual(len(bot.custom_buttons), 1)
+        btn = bot.list_custom_buttons()[0]
+        self.assertEqual(btn["name"], "Old")
+        self.assertEqual(
+            [m["text"] for m in bot.get_button_messages(btn)], ["legacy text"]
+        )
+
+    def test_delete_removes_messages_too(self):
+        btn_id = bot.create_custom_button(
+            "Multi",
+            "first",
+            "blue",
+            111,
+            messages=[("first", []), ("second", [])],
+        )
+        self.assertTrue(bot.delete_custom_button(btn_id))
+        with sqlite3.connect(str(bot.DB_PATH)) as conn:
+            count = conn.execute(
+                "SELECT COUNT(*) FROM custom_button_messages"
+            ).fetchone()[0]
+        self.assertEqual(count, 0)
+        self.assertEqual(bot.custom_buttons, {})
+
+    def test_backup_restore_round_trip_with_two_messages(self):
+        ev = _fake_admin_event("🔥 Second", [_custom_entity(0, 2, 999)])
+        _, stored = bot.prepare_button_text(
+            "🔥 Second", bot.extract_entities_for_text(ev, "🔥 Second")
+        )
+        bot.create_custom_button(
+            "Multi",
+            "First",
+            "green",
+            111,
+            messages=[("First", []), ("🔥 Second", stored)],
+        )
+        data = {
+            "tracked": {},
+            "blocked": [],
+            "banned": [],
+            "join_dates": {},
+            "user_meta": {},
+            "messages": {},
+            "welcome": True,
+            "animations_enabled": True,
+            "maintenance_mode": False,
+            "anim_style": "royal_gold",
+            "user_menu_text": "👇",
+            "support_username": "@X",
+            "force_channel": "[]",
+            "banner_config": {"msg_id": 0, "chat_id": 0},
+            "click_stats": {},
+            "auto_replies": {},
+            "db_admins": [],
+            "custom_buttons": bot.list_custom_buttons(),
+        }
+        bot.custom_buttons.clear()
+        bot.restore_from_dict(data)
+        self.assertEqual(len(bot.custom_buttons), 1)
+        btn = bot.list_custom_buttons()[0]
+        msgs = bot.get_button_messages(btn)
+        self.assertEqual([m["text"] for m in msgs], ["First", "🔥 Second"])
+        self.assertEqual(msgs[1]["entities"], stored)
+        # And the restored button still taps both messages (DB reload).
+        bot.custom_buttons.clear()
+        bot.load_from_db()
+        btn = bot.list_custom_buttons()[0]
+        self.assertEqual(
+            [m["text"] for m in bot.get_button_messages(btn)],
+            ["First", "🔥 Second"],
+        )
+
+    def test_old_backup_without_messages_restores_as_single(self):
+        # Backup from before multi-messages: button dict has no
+        # "messages" key — restore must treat its text as the one message.
+        bot.create_custom_button("Old", "only text", "blue", 111)
+        btn = bot.list_custom_buttons()[0]
+        btn.pop("messages", None)
+        data = {
+            "tracked": {},
+            "blocked": [],
+            "banned": [],
+            "join_dates": {},
+            "user_meta": {},
+            "messages": {},
+            "welcome": True,
+            "animations_enabled": True,
+            "maintenance_mode": False,
+            "anim_style": "royal_gold",
+            "user_menu_text": "👇",
+            "support_username": "@X",
+            "force_channel": "[]",
+            "banner_config": {"msg_id": 0, "chat_id": 0},
+            "click_stats": {},
+            "auto_replies": {},
+            "db_admins": [],
+            "custom_buttons": [btn],
+        }
+        bot.custom_buttons.clear()
+        bot.restore_from_dict(data)
+        restored = bot.list_custom_buttons()[0]
+        self.assertEqual(
+            [m["text"] for m in bot.get_button_messages(restored)], ["only text"]
+        )
+
+
+class TestMultiMessageTap(unittest.IsolatedAsyncioTestCase):
+    """Tapping a multi-message button sends every message in order."""
+
+    def setUp(self):
+        self._old_db_path = bot.DB_PATH
+        self._tmp_db = os.path.join(
+            tempfile.mkdtemp(prefix="sigma_bro_btn_"), "bot_data.db"
+        )
+        bot.DB_PATH = type(bot.DB_PATH)(self._tmp_db)
+        bot.init_db()
+        bot.custom_buttons.clear()
+
+    def tearDown(self):
+        bot.custom_buttons.clear()
+        bot.DB_PATH = self._old_db_path
+        try:
+            os.remove(self._tmp_db)
+        except OSError:
+            pass
+
+    def _tap_event(self, btn_id):
+        import re
+
+        event = _FakeEvent()
+        event.sender_id = 999
+        event.pattern_match = re.match(
+            rb"^usr_btn_(\d+)$", f"usr_btn_{btn_id}".encode()
+        )
+
+        async def _answer(text=None, **kwargs):
+            event.calls.append(("answer", text, kwargs))
+
+        event.answer = _answer
+        return event
+
+    async def test_tap_sends_all_messages_in_order(self):
+        btn_id = bot.create_custom_button(
+            "Multi",
+            "first",
+            "blue",
+            111,
+            messages=[("first", []), ("second", []), ("third", [])],
+        )
+        event = self._tap_event(btn_id)
+        await bot.custom_button_tap(event)
+        responds = [c for c in event.calls if c[0] == "respond"]
+        self.assertEqual(
+            [r[1] for r in responds], ["first", "second", "third"]
+        )
+
+    async def test_tap_continues_after_a_failed_message(self):
+        btn_id = bot.create_custom_button(
+            "Multi",
+            "first",
+            "blue",
+            111,
+            messages=[("first", []), ("second", []), ("third", [])],
+        )
+        event = self._tap_event(btn_id)
+
+        async def _flaky_respond(text, **kwargs):
+            if text == "second":
+                raise RuntimeError("send failed")
+            event.calls.append(("respond", text, kwargs))
+            return text
+
+        event.respond = _flaky_respond
+        await bot.custom_button_tap(event)
+        responds = [c for c in event.calls if c[0] == "respond"]
+        self.assertEqual([r[1] for r in responds], ["first", "third"])
+
+    async def test_single_message_tap_sends_exactly_once(self):
+        btn_id = bot.create_custom_button("Solo", "only", "green", 111)
+        event = self._tap_event(btn_id)
+        await bot.custom_button_tap(event)
+        responds = [c for c in event.calls if c[0] == "respond"]
+        self.assertEqual(len(responds), 1)
+        self.assertEqual(responds[0][1], "only")
+
+    async def test_createbutton_slash_multi_message(self):
+        raw = "/createbutton Multi | one | two | three | red"
+        event = _FakeEvent()
+        event.sender_id = 111
+        event.raw_text = raw
+        event.message = SimpleNamespace(message=raw, entities=[])
+        import re
+
+        event.pattern_match = re.match(r"^/createbutton(?:\s+(.+))?$", raw)
+        await bot.create_button_slash(event)
+        self.assertEqual(len(bot.custom_buttons), 1)
+        btn = bot.list_custom_buttons()[0]
+        self.assertEqual(btn["style"], "red")
+        self.assertEqual(
+            [m["text"] for m in bot.get_button_messages(btn)],
+            ["one", "two", "three"],
+        )
+        # Tap sends all three, in order.
+        tap = self._tap_event(btn["id"])
+        await bot.custom_button_tap(tap)
+        responds = [c for c in tap.calls if c[0] == "respond"]
+        self.assertEqual([r[1] for r in responds], ["one", "two", "three"])
+
+
+class TestTrailingCustomEmoji(unittest.TestCase):
+    """2026-11-07 2:20 PM screenshots (AFTER the 917ae04 fix was live):
+    admin creates "Bak 👻" (ghost at the END of the name) and message
+    "Nuvvu 👻" (ghost at the END) — the Manage list showed "Bak 🌸"
+    and "_Nuvvu🫶_" (the custom emoji's plain alt characters), i.e.
+    the list never re-applied the admin's original entities.
+
+    Proven by a full-flow run with real Telethon entities: creation,
+    storage, BUTTON NAME LOCKED echo, "Button ban gaya!" echo and the
+    TAP all carry the admin's document ID already — only the Manage
+    list (and delete confirm / /listbuttons, same pattern) dropped
+    it, because they rendered through the map only. These tests lock
+    in the whole path: the list/delete-confirm ones FAIL on the old
+    code, the echo/tap ones are guards that must keep passing."""
+
+    def setUp(self):
+        self._old_db_path = bot.DB_PATH
+        self._tmp_db = os.path.join(
+            tempfile.mkdtemp(prefix="sigma_bro_btn_"), "bot_data.db"
+        )
+        bot.DB_PATH = type(bot.DB_PATH)(self._tmp_db)
+        bot.init_db()
+        bot.custom_buttons.clear()
+
+    def tearDown(self):
+        bot.custom_buttons.clear()
+        bot.DB_PATH = self._old_db_path
+        try:
+            os.remove(self._tmp_db)
+        except OSError:
+            pass
+
+    def test_trailing_emoji_in_name_and_text_round_trips(self):
+        # Ghost at the END of both name and message, admin's own pack.
+        ghost = 5555555555555555555
+        ev = _fake_admin_event("Bak 👻", [_custom_entity(4, 2, ghost)])
+        name_ents = bot.extract_entities_for_text(ev, "Bak 👻")
+        plain, stored = bot.prepare_button_text(
+            "Nuvvu 👻",
+            bot.extract_entities_for_text(
+                _fake_admin_event("Nuvvu 👻", [_custom_entity(6, 2, ghost)]),
+                "Nuvvu 👻",
+            ),
+        )
+        btn_id = bot.create_custom_button(
+            "Bak 👻",
+            plain,
+            "grey",
+            111,
+            entities=stored,
+            icon=ghost,
+            name_entities=name_ents,
+        )
+        btn = bot.custom_buttons[btn_id]
+        self.assertEqual(btn["name_entities"], name_ents)
+        text, ents = bot.render_button_message(btn["text"], btn["entities"])
+        custom = [e for e in ents if type(e).__name__ == "MessageEntityCustomEmoji"]
+        self.assertEqual([(e.offset, e.length, e.document_id) for e in custom], [(6, 2, ghost)])
+
+    def test_trailing_emoji_alt_char_round_trips(self):
+        # Same ghost, but its alt characters are 🌸 (name) and 🫶
+        # (message) — as the screenshots' list proved. The tap must
+        # still show the ghost, never the plain alt characters.
+        ghost = 5555555555555555555
+        plain, stored = bot.prepare_button_text(
+            "Nuvvu 🫶",
+            [{"type": "MessageEntityCustomEmoji", "offset": 6, "length": 2, "document_id": ghost}],
+        )
+        btn_id = bot.create_custom_button(
+            "Bak 🌸",
+            plain,
+            "grey",
+            111,
+            entities=stored,
+            icon=ghost,
+            name_entities=[{"type": "MessageEntityCustomEmoji", "offset": 4, "length": 2, "document_id": ghost}],
+        )
+        btn = bot.custom_buttons[btn_id]
+        text, ents = bot.render_button_message(btn["text"], btn["entities"])
+        custom = [e for e in ents if type(e).__name__ == "MessageEntityCustomEmoji"]
+        self.assertEqual([(e.offset, e.length, e.document_id) for e in custom], [(6, 2, ghost)])
+        self.assertEqual(text, "Nuvvu 🫶")
+
+    def test_locked_echo_shows_trailing_premium_emoji(self):
+        ghost = 5555555555555555555
+        name = "Bak 👻"
+        name_ents = [{"type": "MessageEntityCustomEmoji", "offset": 4, "length": 2, "document_id": ghost}]
+        msg = (
+            f"{bot.ui_header('BUTTON NAME LOCKED', f'NAME: {name}')}\n\n"
+            "👉 **Step 2/4: Ab wo MESSAGE TEXT bhejo:**"
+        )
+        _, ents = bot.render_premium_with_name(msg, name, name_ents)
+        custom = [(e.offset, e.length, e.document_id) for e in ents if type(e).__name__ == "MessageEntityCustomEmoji"]
+        self.assertIn((48, 2, ghost), custom)
+
+    def test_manage_list_shows_admins_premium_emoji(self):
+        # THE failing case: the Manage list must show the admin's
+        # ghost on the name AND on the message preview — not the
+        # plain alt characters 🌸/🫶.
+        ghost = 5555555555555555555
+        bot.create_custom_button(
+            "Bak 🌸",
+            "Nuvvu 🫶",
+            "grey",
+            111,
+            entities=[{"type": "MessageEntityCustomEmoji", "offset": 6, "length": 2, "document_id": ghost}],
+            icon=ghost,
+            name_entities=[{"type": "MessageEntityCustomEmoji", "offset": 4, "length": 2, "document_id": ghost}],
+        )
+        plain, ents, _btns = bot.build_custom_buttons_payload()
+        self.assertIn("Bak 🌸", plain)
+        self.assertIn("Nuvvu 🫶", plain)
+        custom = [(e.offset, e.length, e.document_id) for e in ents if type(e).__name__ == "MessageEntityCustomEmoji"]
+        # Ghost on the name (inside "Bak 🌸") and on the preview.
+        name_off = bot._utf16_len(plain[: plain.find("Bak 🌸")]) + 4
+        self.assertIn((name_off, 2, ghost), custom)
+        preview_off = bot._utf16_len(plain[: plain.find("Nuvvu 🫶")]) + 6
+        self.assertIn((preview_off, 2, ghost), custom)
+        # And NOT the map's ghost (a different pack) on either spot.
+        self.assertNotIn((name_off, 2, bot.PREMIUM_EMOJI["ghost"]), custom)
+
+    def test_manage_list_legacy_button_uses_icon(self):
+        # Button created BEFORE name_entities were stored: only `icon`
+        # survives. The list must still show the icon's emoji on the
+        # name (attached to its trailing emoji char), not plain text.
+        ghost = 5555555555555555555
+        btn_id = bot.create_custom_button("Bak 🌸", "Hi", "grey", 111, icon=ghost)
+        # Simulate the pre-fix row: wipe the stored name entities.
+        bot.custom_buttons[btn_id]["name_entities"] = []
+        plain, ents, _ = bot.build_custom_buttons_payload()
+        custom = [(e.offset, e.length, e.document_id) for e in ents if type(e).__name__ == "MessageEntityCustomEmoji"]
+        name_off = bot._utf16_len(plain[: plain.find("Bak 🌸")]) + 4
+        self.assertIn((name_off, 2, ghost), custom)
+
+    def test_delete_confirm_shows_premium_emoji(self):
+        ghost = 5555555555555555555
+        btn_id = bot.create_custom_button(
+            "Bak 🌸",
+            "Nuvvu 🫶",
+            "grey",
+            111,
+            entities=[{"type": "MessageEntityCustomEmoji", "offset": 6, "length": 2, "document_id": ghost}],
+            icon=ghost,
+            name_entities=[{"type": "MessageEntityCustomEmoji", "offset": 4, "length": 2, "document_id": ghost}],
+        )
+        btn = bot.custom_buttons[btn_id]
+        plain, ents = bot.render_text_with_button_entities(
+            f"{bot.ui_header('DELETE BUTTON?', 'CONFIRM')}\n\n"
+            f"🔘 **Button:** `{btn['name']}`\n"
+            f"💬 _{btn['text'][:120]}_",
+            btn,
+            preview=btn["text"][:120],
+        )
+        custom = [(e.offset, e.length, e.document_id) for e in ents if type(e).__name__ == "MessageEntityCustomEmoji"]
+        name_off = bot._utf16_len(plain[: plain.find("Bak 🌸")]) + 4
+        preview_off = bot._utf16_len(plain[: plain.find("Nuvvu 🫶")]) + 6
+        self.assertIn((name_off, 2, ghost), custom)
+        self.assertIn((preview_off, 2, ghost), custom)
+
+    def test_name_entities_survive_backup_restore_and_migration(self):
+        ghost = 5555555555555555555
+        bot.create_custom_button(
+            "Bak 🌸",
+            "Nuvvu 🫶",
+            "grey",
+            111,
+            entities=[{"type": "MessageEntityCustomEmoji", "offset": 6, "length": 2, "document_id": ghost}],
+            icon=ghost,
+            name_entities=[{"type": "MessageEntityCustomEmoji", "offset": 4, "length": 2, "document_id": ghost}],
+        )
+        data = {
+            "tracked": {},
+            "blocked": [],
+            "banned": [],
+            "join_dates": {},
+            "user_meta": {},
+            "messages": {},
+            "welcome": True,
+            "animations_enabled": True,
+            "maintenance_mode": False,
+            "anim_style": "royal_gold",
+            "user_menu_text": "👇",
+            "support_username": "@X",
+            "force_channel": "[]",
+            "banner_config": {"msg_id": 0, "chat_id": 0},
+            "click_stats": {},
+            "auto_replies": {},
+            "db_admins": [],
+            "custom_buttons": bot.list_custom_buttons(),
+        }
+        bot.custom_buttons.clear()
+        bot.restore_from_dict(data)
+        btn = bot.list_custom_buttons()[0]
+        self.assertEqual(
+            btn["name_entities"],
+            [{"type": "MessageEntityCustomEmoji", "offset": 4, "length": 2, "document_id": ghost}],
+        )
+        # Migration: an old-schema DB without the column gets it.
+        old_dir = tempfile.mkdtemp(prefix="sigma_bro_old2_")
+        old_db = os.path.join(old_dir, "bot_data.db")
+        with sqlite3.connect(old_db) as conn:
+            conn.execute(
+                "CREATE TABLE custom_buttons ("
+                "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                "name TEXT UNIQUE NOT NULL, text TEXT NOT NULL, "
+                "style TEXT NOT NULL DEFAULT 'blue', "
+                "created_by INTEGER NOT NULL DEFAULT 0, "
+                "created_at TEXT NOT NULL)"
+            )
+            conn.execute(
+                "INSERT INTO custom_buttons (name, text, style, created_by, created_at) "
+                "VALUES ('Old', 'legacy', 'red', 111, '2026-11-07 10:00')"
+            )
+        bot.DB_PATH = type(bot.DB_PATH)(old_db)
+        bot.custom_buttons.clear()
+        bot.init_db()
+        with sqlite3.connect(old_db) as conn:
+            cols = {r[1] for r in conn.execute("PRAGMA table_info(custom_buttons)")}
+        self.assertIn("name_entities_json", cols)
+        bot.load_from_db()
+        self.assertEqual(bot.list_custom_buttons()[0]["name_entities"], [])

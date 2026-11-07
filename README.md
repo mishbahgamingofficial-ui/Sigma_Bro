@@ -134,18 +134,28 @@ for it, rendered with the premium emojis (see above).
 **How an admin creates one — conversational flow:** Admin Panel →
 **Manage Buttons** → **Create Button**, then send (1) the button NAME
 (1–30 characters, unique — this is the label users see), (2) the
-MESSAGE TEXT shown when tapped, (3) the COLOUR — tap 🔵 Blue, 🟢 Green,
-🔴 Red or ⚪ Grey (real Telegram inline-button colours, chosen per
-button), then Confirm on the preview. **Slash commands:** `/createbutton
-<name> | <message text>` (colour defaults to blue, add `| green|red|grey`
-at the end), `/listbuttons`, `/delbutton <id or name>`. Delete from the
-Manage Buttons list too (🗑 per row, with confirm). There is no edit —
-delete the button and create it again. Buttons are stored in the
-`custom_buttons` table in SQLite and included in Backup/Restore (old
-backups without them still restore fine). Users without any custom
-button just see the menu prompt text; **support still works without
-any button** — a user just sends a message to the bot and it is
-relayed straight to the admins.
+MESSAGE TEXT shown when tapped, (3) **"Aur message add karna hai?"** —
+tap **➕ Add another** to add more messages (each one captured the
+same way, premium emojis included) or **✅ Bas, ho gaya** to finish,
+(4) the COLOUR — tap 🔵 Blue, 🟢 Green, 🔴 Red or ⚪ Grey (real
+Telegram inline-button colours, chosen per button), then Confirm on
+the preview (all messages shown numbered, in order). **Tapping the
+button sends every message, one after another, in the order set** —
+if one message fails to send, the rest still go out. **Slash
+commands:** `/createbutton <name> | <msg1> | <msg2> | ...` (colour
+defaults to blue, add `| green|red|grey` at the end — every pipe part
+after the name is a message except a trailing colour word),
+`/listbuttons`, `/delbutton <id or name>`. Delete from the Manage
+Buttons list too (🗑 per row, with confirm — deletes the button and
+all its messages). There is no edit — delete the button and create it
+again. Buttons are stored in the `custom_buttons` table plus
+`custom_button_messages` (one row per message, in order) in SQLite
+and included in Backup/Restore (old backups without them still
+restore fine, and a button made before multi-messages keeps working
+as a single-message button). The Manage list shows the message count
+per button. Users without any custom button just see the menu prompt
+text; **support still works without any button** — a user just sends
+a message to the bot and it is relayed straight to the admins.
 
 **Premium emojis in custom buttons — preserved exactly (2026-11-07
 fix).** If the admin types a premium (animated) emoji from their own
@@ -182,6 +192,30 @@ creation → storage → tap path itself was verified faithful for every
 entity shape (back-to-back custom emojis, entity covering "+✔️",
 entity on "+" itself, reversed order, /createbutton rebasing) — the
 bot never inserted the '+', and no offset arithmetic was changed.
+
+**Trailing custom emoji — Manage list showed plain alt characters
+(2026-11-07 2:20 PM screenshots).** Admin created "Bak 👻" (ghost at
+the END of the name) and message "Nuvvu 👻" — after the fix above was
+live. The tap, BUTTON NAME LOCKED echo and "Button ban gaya!" echo
+were all verified correct (full-flow run with real Telethon entities:
+the admin's document ID survives creation, storage and tap). The
+broken path was the **Manage Buttons list** (and delete confirm /
+`/listbuttons`, same pattern): it rendered button names and message
+previews through the map only, so a custom emoji whose alt character
+isn't in the map showed as plain Unicode — the list showed "Bak 🌸"
+and "_Nuvvu🫶_" while the admin had sent a ghost (🌸/🫶 are the
+ghost's alt characters). Fix: the name's original entities are now
+stored too (`name_entities_json` column, migrated on old DBs), and
+the list / delete confirm / `/listbuttons` re-apply the stored name
+and first-message entities on top of the map rendering — originals
+win on overlap. Buttons created before this fix only kept `icon`,
+so the list attaches the icon to the trailing emoji char of the
+name as a legacy repair. The /start button LABEL itself can never
+render a custom emoji in its text — Telegram inline-button text is
+plain Unicode, only `icon=` renders premium (the small ghost icon
+on the left of "Bak" in the screenshot IS the premium emoji
+working); the label will always show the alt character (🌸). That
+part is a Telegram limit, not a bug.
 
 ## Deploy on Render
 
