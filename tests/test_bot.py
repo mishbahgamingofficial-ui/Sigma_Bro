@@ -2474,7 +2474,8 @@ class TestContactSupportMessageButton(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(bot.user_chat_state.get(999))
         responds = [c for c in event.calls if c[0] == "respond"]
         self.assertEqual(len(responds), 1)
-        self.assertIn("Support khul gaya", responds[0][1])
+        self.assertIn("Ticket #", responds[0][1])
+        self.assertIn("khul gaya", responds[0][1])
 
     async def test_support_tap_banned_user_blocked(self):
         bot.banned_users.add(999)
@@ -2503,3 +2504,293 @@ class TestHelpRemoved(unittest.TestCase):
             src = f.read()
         self.assertNotIn("/help", src)
         self.assertNotIn("help_cmd", src)
+
+
+class TestSupportTickets(unittest.TestCase):
+    """Support ticket system (2026-11-07): one open ticket per user,
+    messages stored, close/reopen, backup/restore."""
+
+    def setUp(self):
+        self._old_db_path = bot.DB_PATH
+        self._tmp_db = os.path.join(
+            tempfile.mkdtemp(prefix="sigma_bro_tickets_"), "bot_data.db"
+        )
+        bot.DB_PATH = type(bot.DB_PATH)(self._tmp_db)
+        bot.custom_buttons.clear()
+        bot.tracked_users.clear()
+        bot.user_chat_state.clear()
+        bot.init_db()
+
+    def tearDown(self):
+        bot.custom_buttons.clear()
+        bot.tracked_users.clear()
+        bot.user_chat_state.clear()
+        bot.DB_PATH = self._old_db_path
+        try:
+            os.remove(self._tmp_db)
+        except OSError:
+            pass
+
+    def test_create_and_reuse_one_open_ticket(self):
+        first, created = bot.create_ticket(999)
+        self.assertTrue(created)
+        self.assertEqual(first["status"], "open")
+        second, created_again = bot.create_ticket(999)
+        self.assertFalse(created_again)
+        self.assertEqual(second["id"], first["id"])
+        self.assertEqual(len(bot.list_tickets("open")), 1)
+
+    def test_close_then_new_ticket(self):
+        first, _ = bot.create_ticket(999)
+        closed = bot.close_ticket(first["id"])
+        self.assertEqual(closed["status"], "closed")
+        self.assertTrue(closed["closed_at"])
+        self.assertIsNone(bot.get_open_ticket(999))
+        second, created = bot.create_ticket(999)
+        self.assertTrue(created)
+        self.assertNotEqual(second["id"], first["id"])
+        self.assertEqual(second["status"], "open")
+
+    def test_messages_stored_in_order(self):
+        ticket, _ = bot.create_ticket(999)
+        bot.add_ticket_message(ticket["id"], "user", "pehla message")
+        bot.add_ticket_message(ticket["id"], "admin", "admin jawab")
+        bot.add_ticket_message(ticket["id"], "user", "dusra message")
+        msgs = bot.get_ticket_messages(ticket["id"])
+        self.assertEqual(
+            [(m["sender"], m["text"]) for m in msgs],
+            [("user", "pehla message"), ("admin", "admin jawab"),
+             ("user", "dusra message")],
+        )
+
+    def test_reopen(self):
+        ticket, _ = bot.create_ticket(999)
+        bot.close_ticket(ticket["id"])
+        reopened = bot.reopen_ticket(ticket["id"])
+        self.assertEqual(reopened["status"], "open")
+        self.assertEqual(reopened["closed_at"], "")
+        self.assertEqual(bot.get_open_ticket(999)["id"], ticket["id"])
+
+    def test_close_unknown_ticket_returns_none(self):
+        self.assertIsNone(bot.close_ticket(12345))
+        self.assertIsNone(bot.reopen_ticket(12345))
+        self.assertIsNone(bot.get_ticket(12345))
+
+    def test_list_open_first_then_closed(self):
+        a, _ = bot.create_ticket(111)
+        b, _ = bot.create_ticket(222)
+        bot.close_ticket(a["id"])
+        listed = bot.list_tickets()
+        self.assertEqual([t["id"] for t in listed], [b["id"], a["id"]])
+        self.assertEqual([t["id"] for t in bot.list_tickets("closed")], [a["id"]])
+
+    def test_intercept_caption_carries_ticket_number(self):
+        ticket, _ = bot.create_ticket(999)
+        caption = bot.build_intercept_caption(
+            "Mishbah", 999, False, False, "help chahiye", ticket
+        )
+        self.assertIn(f"Ticket #{ticket['id']}", caption)
+        self.assertIn("OPEN", caption)
+        self.assertIn("🆔 `999`", caption)
+        self.assertIn("help chahiye", caption)
+
+    def test_tickets_payload_lists_and_detail(self):
+        ticket, _ = bot.create_ticket(999)
+        bot.add_ticket_message(ticket["id"], "user", "hello admin")
+        text, btns = bot.build_tickets_payload()
+        self.assertIn(f"#{ticket['id']}", text)
+        self.assertIn("999", text)
+        self.assertTrue(any(
+            b.type.data == f"adm_ticket_{ticket['id']}".encode()
+            for row in btns for b in row
+        ))
+        detail_text, detail_btns = bot.build_ticket_detail_payload(ticket["id"])
+        self.assertIn("TICKET #1", detail_text)
+        self.assertIn("`#1`", detail_text)
+        self.assertIn("hello admin", detail_text)
+        self.assertTrue(any(
+            b.type.data == f"adm_close_ticket_{ticket['id']}".encode()
+            for row in detail_btns for b in row
+        ))
+        self.assertTrue(any(
+            b.type.data == b"adm_quickdm_999"
+            for row in detail_btns for b in row
+        ))
+
+    def test_detail_of_closed_ticket_offers_reopen(self):
+        ticket, _ = bot.create_ticket(999)
+        bot.close_ticket(ticket["id"])
+        detail_text, detail_btns = bot.build_ticket_detail_payload(ticket["id"])
+        self.assertIn("CLOSED", detail_text)
+        self.assertTrue(any(
+            b.type.data == f"adm_reopen_ticket_{ticket['id']}".encode()
+            for row in detail_btns for b in row
+        ))
+        self.assertFalse(any(
+            b.type.data == f"adm_close_ticket_{ticket['id']}".encode()
+            for row in detail_btns for b in row
+        ))
+
+    def test_backup_restore_round_trips_tickets(self):
+        ticket, _ = bot.create_ticket(999)
+        bot.add_ticket_message(ticket["id"], "user", "pehla")
+        bot.add_ticket_message(ticket["id"], "admin", "jawab")
+        bot.tracked_users[999] = 12345
+        bot.user_join_dates[999] = "2026-11-07"
+        bot.user_meta[999] = {"referred_by": 0, "referrals": 0,
+                              "last_seen": "2026-11-07", "vip": 0}
+        data = json.loads(json.dumps(bot.build_backup_data()))
+        self.assertEqual(len(data["support_tickets"]), 1)
+        self.assertEqual(data["support_tickets"][0]["messages"][0]["text"], "pehla")
+        # Wipe everything, like a Render redeploy wiping bot_data.db.
+        bot.tracked_users.clear()
+        with sqlite3.connect(self._tmp_db) as conn:
+            conn.execute("DELETE FROM support_ticket_messages")
+            conn.execute("DELETE FROM support_tickets")
+            conn.execute("DELETE FROM users")
+        bot.restore_from_dict(data)
+        restored = bot.list_tickets()
+        self.assertEqual(len(restored), 1)
+        self.assertEqual(restored[0]["id"], ticket["id"])
+        self.assertEqual(restored[0]["status"], "open")
+        msgs = bot.get_ticket_messages(ticket["id"])
+        self.assertEqual(
+            [(m["sender"], m["text"]) for m in msgs],
+            [("user", "pehla"), ("admin", "jawab")],
+        )
+
+    def test_old_backup_without_tickets_keeps_live_ones(self):
+        ticket, _ = bot.create_ticket(999)
+        data = json.loads(json.dumps(bot.build_backup_data()))
+        del data["support_tickets"]
+        bot.restore_from_dict(data)
+        self.assertEqual(len(bot.list_tickets()), 1)
+        self.assertEqual(bot.list_tickets()[0]["id"], ticket["id"])
+
+
+class TestSupportTicketsHandlers(unittest.IsolatedAsyncioTestCase):
+    """Ticket flows through the real handlers (fake events, no network)."""
+
+    def setUp(self):
+        self._old_db_path = bot.DB_PATH
+        self._tmp_db = os.path.join(
+            tempfile.mkdtemp(prefix="sigma_bro_tickets_h_"), "bot_data.db"
+        )
+        bot.DB_PATH = type(bot.DB_PATH)(self._tmp_db)
+        bot.custom_buttons.clear()
+        bot.tracked_users.clear()
+        bot.user_chat_state.clear()
+        bot.init_db()
+
+    def tearDown(self):
+        bot.custom_buttons.clear()
+        bot.tracked_users.clear()
+        bot.user_chat_state.clear()
+        bot.DB_PATH = self._old_db_path
+        try:
+            os.remove(self._tmp_db)
+        except OSError:
+            pass
+
+    @staticmethod
+    def _answering(event):
+        async def _answer(text=None, **kwargs):
+            event.calls.append(("answer", text, kwargs))
+
+        event.answer = _answer
+
+    async def test_support_button_creates_then_reuses_ticket(self):
+        event = _FakeEvent()
+        event.sender_id = 999
+        self._answering(event)
+        await bot.user_support_cb(event)
+        first = bot.get_open_ticket(999)
+        self.assertIsNotNone(first)
+        responds = [c for c in event.calls if c[0] == "respond"]
+        self.assertIn(f"Ticket #{first['id']}", responds[0][1])
+        self.assertIn("khul gaya", responds[0][1])
+
+        event2 = _FakeEvent()
+        event2.sender_id = 999
+        self._answering(event2)
+        await bot.user_support_cb(event2)
+        self.assertEqual(bot.get_open_ticket(999)["id"], first["id"])
+        responds2 = [c for c in event2.calls if c[0] == "respond"]
+        self.assertIn("pehle se khula hai", responds2[0][1])
+
+    async def test_end_support_closes_open_ticket(self):
+        ticket, _ = bot.create_ticket(999)
+        bot.user_chat_state[999] = True
+        event = _FakeEvent()
+        event.sender_id = 999
+        self._answering(event)
+        await bot.user_end_support_cb(event)
+        self.assertEqual(bot.get_ticket(ticket["id"])["status"], "closed")
+        self.assertFalse(bot.user_chat_state.get(999))
+        edits = [c for c in event.calls if c[0] == "edit"]
+        self.assertIn(f"Ticket #{ticket['id']}", edits[0][1])
+
+    async def test_admin_close_via_router_notifies_user(self):
+        ticket, _ = bot.create_ticket(999)
+        bot.user_chat_state[999] = True
+        event = _FakeEvent()
+        event.sender_id = 111  # admin (tests run with ADMIN_IDS=111,222)
+        event.data = f"adm_close_ticket_{ticket['id']}".encode()
+        self._answering(event)
+        sent = []
+
+        async def _fake_send(entity, text, **kwargs):
+            sent.append((entity, text))
+
+        old_send = bot.send_premium
+        bot.send_premium = _fake_send
+        try:
+            await bot.admin_callback_router(event)
+        finally:
+            bot.send_premium = old_send
+        self.assertEqual(bot.get_ticket(ticket["id"])["status"], "closed")
+        self.assertFalse(bot.user_chat_state.get(999))
+        self.assertTrue(any(
+            entity == 999 and f"Ticket #{ticket['id']}" in text
+            for entity, text in sent
+        ))
+        edits = [c for c in event.calls if c[0] == "edit"]
+        self.assertIn("CLOSED", edits[0][1])
+
+    async def test_admin_reopen_via_router_notifies_user(self):
+        ticket, _ = bot.create_ticket(999)
+        bot.close_ticket(ticket["id"])
+        event = _FakeEvent()
+        event.sender_id = 111
+        event.data = f"adm_reopen_ticket_{ticket['id']}".encode()
+        self._answering(event)
+        sent = []
+
+        async def _fake_send(entity, text, **kwargs):
+            sent.append((entity, text))
+
+        old_send = bot.send_premium
+        bot.send_premium = _fake_send
+        try:
+            await bot.admin_callback_router(event)
+        finally:
+            bot.send_premium = old_send
+        self.assertEqual(bot.get_ticket(ticket["id"])["status"], "open")
+        self.assertTrue(bot.user_chat_state.get(999))
+        self.assertTrue(any(
+            entity == 999 and "phir se khul gaya" in text
+            for entity, text in sent
+        ))
+
+    async def test_tickets_slash_lists_open_tickets(self):
+        ticket, _ = bot.create_ticket(999)
+        event = _FakeEvent()
+        event.sender_id = 111
+        await bot.tickets_slash(event)
+        replies = [c for c in event.calls if c[0] == "reply"]
+        self.assertEqual(len(replies), 1)
+        self.assertIn(f"#{ticket['id']}", replies[0][1])
+        self.assertTrue(any(
+            b.type.data == f"adm_ticket_{ticket['id']}".encode()
+            for row in replies[0][2]["buttons"] for b in row
+        ))

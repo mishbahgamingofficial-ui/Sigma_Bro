@@ -1134,6 +1134,21 @@ def init_db():
                 entities_json TEXT NOT NULL DEFAULT '[]',
                 UNIQUE(button_id, position)
             );
+            CREATE TABLE IF NOT EXISTS support_tickets (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                status TEXT NOT NULL DEFAULT 'open',
+                created_at TEXT NOT NULL,
+                closed_at TEXT,
+                last_message_at TEXT
+            );
+            CREATE TABLE IF NOT EXISTS support_ticket_messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ticket_id INTEGER NOT NULL,
+                sender TEXT NOT NULL,
+                text TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
             """
         )
         cur = conn.cursor()
@@ -1409,6 +1424,345 @@ def list_uid_submissions() -> list[dict]:
     ]
 
 
+def list_uid_submissions() -> list[dict]:
+    """All UID verify submissions, oldest first (for backups)."""
+    try:
+        with sqlite3.connect(str(DB_PATH)) as conn:
+            rows = conn.execute(
+                "SELECT telegram_id, uid, status, created_at "
+                "FROM uid_submissions ORDER BY id"
+            ).fetchall()
+    except Exception:
+        return []
+    return [
+        {
+            "telegram_id": int(tg),
+            "uid": str(uid),
+            "status": str(st or "pending"),
+            "created_at": str(ca),
+        }
+        for tg, uid, st, ca in rows
+    ]
+
+
+# ------------------ SUPPORT TICKETS ------------------
+# Contact Support works as a ticket system (2026-11-07): every user
+# gets ONE open ticket at a time. A tap on Contact Support or a first
+# DM opens (or reuses) it; every user/admin message in the ticket is
+# stored, admins see "Ticket #N" on the intercept card and in the
+# Tickets list, and closing it notifies the user. A later DM opens a
+# NEW ticket. All helpers are plain SQLite — no Telegram needed.
+def _ticket_now() -> str:
+    return datetime.now().strftime("%Y-%m-%d %H:%M")
+
+
+def _ticket_row_to_dict(row) -> dict:
+    return {
+        "id": int(row[0]),
+        "user_id": int(row[1]),
+        "status": str(row[2] or "open"),
+        "created_at": str(row[3] or ""),
+        "closed_at": str(row[4] or "") if row[4] else "",
+        "last_message_at": str(row[5] or "") if row[5] else "",
+    }
+
+
+def get_open_ticket(user_id: int) -> dict | None:
+    """The user's open ticket, if any — one open ticket per user."""
+    try:
+        with sqlite3.connect(str(DB_PATH)) as conn:
+            row = conn.execute(
+                "SELECT id, user_id, status, created_at, closed_at, last_message_at "
+                "FROM support_tickets WHERE user_id=? AND status='open' "
+                "ORDER BY id DESC LIMIT 1",
+                (int(user_id),),
+            ).fetchone()
+    except Exception:
+        return None
+    return _ticket_row_to_dict(row) if row else None
+
+
+def get_ticket(ticket_id: int) -> dict | None:
+    try:
+        with sqlite3.connect(str(DB_PATH)) as conn:
+            row = conn.execute(
+                "SELECT id, user_id, status, created_at, closed_at, last_message_at "
+                "FROM support_tickets WHERE id=?",
+                (int(ticket_id),),
+            ).fetchone()
+    except Exception:
+        return None
+    return _ticket_row_to_dict(row) if row else None
+
+
+def list_tickets(status: str | None = None) -> list[dict]:
+    """All tickets — open first, then closed, newest first. With a
+    status, only that status."""
+    try:
+        with sqlite3.connect(str(DB_PATH)) as conn:
+            if status:
+                rows = conn.execute(
+                    "SELECT id, user_id, status, created_at, closed_at, last_message_at "
+                    "FROM support_tickets WHERE status=? ORDER BY id DESC",
+                    (status,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT id, user_id, status, created_at, closed_at, last_message_at "
+                    "FROM support_tickets ORDER BY "
+                    "CASE status WHEN 'open' THEN 0 ELSE 1 END, id DESC"
+                ).fetchall()
+    except Exception:
+        return []
+    return [_ticket_row_to_dict(r) for r in rows]
+
+
+def get_ticket_messages(ticket_id: int) -> list[dict]:
+    """A ticket's messages, oldest first."""
+    try:
+        with sqlite3.connect(str(DB_PATH)) as conn:
+            rows = conn.execute(
+                "SELECT id, sender, text, created_at FROM support_ticket_messages "
+                "WHERE ticket_id=? ORDER BY id",
+                (int(ticket_id),),
+            ).fetchall()
+    except Exception:
+        return []
+    return [
+        {
+            "id": int(r[0]),
+            "sender": str(r[1]),
+            "text": str(r[2]),
+            "created_at": str(r[3] or ""),
+        }
+        for r in rows
+    ]
+
+
+def create_ticket(user_id: int) -> tuple[dict, bool]:
+    """Open a ticket for the user — or reuse their open one.
+    Returns (ticket, created_now)."""
+    existing = get_open_ticket(user_id)
+    if existing:
+        return existing, False
+    now = _ticket_now()
+    with sqlite3.connect(str(DB_PATH)) as conn:
+        cur = conn.execute(
+            "INSERT INTO support_tickets "
+            "(user_id, status, created_at, last_message_at) "
+            "VALUES (?, 'open', ?, ?)",
+            (int(user_id), now, now),
+        )
+        ticket_id = cur.lastrowid
+    ticket = get_ticket(ticket_id)
+    return ticket, True
+
+
+def add_ticket_message(ticket_id: int, sender: str, text: str) -> None:
+    """Store one message on a ticket and bump last_message_at."""
+    sender = "admin" if sender == "admin" else "user"
+    now = _ticket_now()
+    with sqlite3.connect(str(DB_PATH)) as conn:
+        conn.execute(
+            "INSERT INTO support_ticket_messages "
+            "(ticket_id, sender, text, created_at) VALUES (?,?,?,?)",
+            (int(ticket_id), sender, str(text or ""), now),
+        )
+        conn.execute(
+            "UPDATE support_tickets SET last_message_at=? WHERE id=?",
+            (now, int(ticket_id)),
+        )
+
+
+def close_ticket(ticket_id: int) -> dict | None:
+    """Close a ticket (sets status + closed_at). Returns the ticket,
+    or None when it does not exist."""
+    ticket = get_ticket(ticket_id)
+    if not ticket:
+        return None
+    now = _ticket_now()
+    with sqlite3.connect(str(DB_PATH)) as conn:
+        conn.execute(
+            "UPDATE support_tickets SET status='closed', closed_at=? WHERE id=?",
+            (now, int(ticket_id)),
+        )
+    ticket["status"] = "closed"
+    ticket["closed_at"] = now
+    return ticket
+
+
+def reopen_ticket(ticket_id: int) -> dict | None:
+    """Reopen a closed ticket. Returns the ticket, or None when it
+    does not exist."""
+    ticket = get_ticket(ticket_id)
+    if not ticket:
+        return None
+    now = _ticket_now()
+    with sqlite3.connect(str(DB_PATH)) as conn:
+        conn.execute(
+            "UPDATE support_tickets SET status='open', closed_at=NULL, "
+            "last_message_at=? WHERE id=?",
+            (now, int(ticket_id)),
+        )
+    ticket["status"] = "open"
+    ticket["closed_at"] = ""
+    ticket["last_message_at"] = now
+    return ticket
+
+
+def list_support_tickets() -> list[dict]:
+    """All tickets with their messages, oldest first (for backups)."""
+    try:
+        with sqlite3.connect(str(DB_PATH)) as conn:
+            rows = conn.execute(
+                "SELECT id, user_id, status, created_at, closed_at, last_message_at "
+                "FROM support_tickets ORDER BY id"
+            ).fetchall()
+    except Exception:
+        return []
+    out = []
+    for r in rows:
+        d = _ticket_row_to_dict(r)
+        d["messages"] = get_ticket_messages(d["id"])
+        out.append(d)
+    return out
+
+
+def build_tickets_payload() -> tuple[str, list]:
+    """Admin Tickets list: open tickets first, then closed, newest
+    first. Each row opens that ticket's detail."""
+    tickets = list_tickets()
+    open_n = sum(1 for t in tickets if t["status"] == "open")
+    text = (
+        f"{ui_header('SUPPORT TICKETS', 'CONTACT SUPPORT')}\n\n"
+        f"🎫 **Open:** `{open_n}` • **Total:** `{len(tickets)}`\n\n"
+    )
+    if not tickets:
+        text += "📭 *Abhi koi ticket nahi hai.*"
+        return text, [HOME_BACK_ROW]
+    lines = []
+    btns = []
+    for t in tickets:
+        mark = "🟢 OPEN" if t["status"] == "open" else "🔴 CLOSED"
+        lines.append(
+            f"`#{t['id']}` • **{t['user_id']}** • {mark} • `{t['created_at']}`"
+        )
+        btns.append(
+            [
+                ibtn(
+                    f"#{t['id']} • {t['user_id']} • {t['status'].upper()}",
+                    data=f"adm_ticket_{t['id']}".encode(),
+                    style="primary" if t["status"] == "open" else None,
+                    icon=PREMIUM_EMOJI["chat"],
+                )
+            ]
+        )
+    text += "\n".join(lines)
+    btns.append(HOME_BACK_ROW)
+    return text, btns
+
+
+def build_ticket_detail_payload(ticket_id: int) -> tuple[str, list]:
+    """One ticket's detail: user, status, last messages, and
+    Close / Reopen / Quick Reply / back-to-list actions."""
+    ticket = get_ticket(ticket_id)
+    if not ticket:
+        return "⚠️ *Ticket nahi mila.*", [HOME_BACK_ROW]
+    mark = "🟢 OPEN" if ticket["status"] == "open" else "🔴 CLOSED"
+    text = (
+        f"{ui_header('SUPPORT TICKET', 'TICKET #' + str(ticket['id']))}\n\n"
+        f"🎫 **Ticket:** `#{ticket['id']}` • {mark}\n"
+        f"👤 **User:** `{ticket['user_id']}`\n"
+        f"📅 **Khula:** `{ticket['created_at']}`\n"
+    )
+    if ticket["status"] == "closed":
+        text += f"🔒 **Band:** `{ticket['closed_at']}`\n"
+    msgs = get_ticket_messages(ticket_id)[-10:]
+    if msgs:
+        text += "\n💬 **Messages:**\n"
+        for m in msgs:
+            who = "👤 User" if m["sender"] == "user" else "👑 Admin"
+            preview = m["text"].replace("\n", " ")
+            if len(preview) > 120:
+                preview = preview[:117] + "..."
+            text += f"• *{who}:* {preview}\n"
+    else:
+        text += "\n📭 *Is ticket me abhi koi message nahi hai.*\n"
+    btns = []
+    if ticket["status"] == "open":
+        btns.append(
+            [
+                ibtn(
+                    "Close Ticket",
+                    data=f"adm_close_ticket_{ticket['id']}".encode(),
+                    style="danger",
+                    icon=PREMIUM_EMOJI["lock"],
+                )
+            ]
+        )
+    else:
+        btns.append(
+            [
+                ibtn(
+                    "Reopen Ticket",
+                    data=f"adm_reopen_ticket_{ticket['id']}".encode(),
+                    style="success",
+                    icon=PREMIUM_EMOJI["unlock"],
+                )
+            ]
+        )
+    btns.append(
+        [
+            ibtn(
+                "Quick Reply",
+                data=f"adm_quickdm_{ticket['user_id']}".encode(),
+                style="primary",
+                icon=PREMIUM_EMOJI["mail"],
+            ),
+            ibtn(
+                "Back to Tickets",
+                data=b"adm_open_tickets",
+                icon=PREMIUM_EMOJI["chat"],
+            ),
+        ]
+    )
+    btns.append(HOME_BACK_ROW)
+    return text, btns
+
+
+def build_intercept_caption(
+    name: str,
+    user_id: int,
+    is_vip: bool,
+    auto_replied: bool,
+    raw_text: str,
+    ticket: dict | None,
+) -> str:
+    """The admin intercept card for a user message — with the ticket
+    number in the header so admins always know which ticket it is."""
+    vip_tag = "┃ 🎖 **Tier:** `👑 DIAMOND VIP`\n" if is_vip else ""
+    auto_tag = "┃ 🤖 **AI Status:** `Auto-Replied`\n" if auto_replied else ""
+    ticket_line = ""
+    if ticket:
+        ticket_line = (
+            f"🎫 **Ticket #{ticket['id']}** • "
+            f"`{ticket['status'].upper()}`\n\n"
+        )
+    caption = (
+        f"{ui_header('CONCIERGE INTERCEPT', 'INCOMING USER TRANSMISSION')}\n\n"
+        f"{ticket_line}"
+        f"┏━━━ **👤 SENDER DETAILS** ━━━┓\n"
+        f"┃ 🏷 **From:** [{name}](tg://user?id={user_id})\n"
+        f"┃ 🆔 `{user_id}`\n"
+        f"{vip_tag}{auto_tag}"
+        f"┗━━━━━━━━━━━━━━━━━━━━━━━━━┛"
+    )
+    if raw_text:
+        caption += f"\n\n💬 **Message:**\n> {raw_text}"
+    caption += "\n\n👇 *(Reply directly to this card or use quick actions)*"
+    return caption
+
+
 def build_backup_data() -> dict:
     """The full backup dict — manual backup and the 6h auto backup
     share this, so nothing backed up in one place is missing in the
@@ -1437,6 +1791,7 @@ def build_backup_data() -> dict:
         "auto_replies": auto_replies,
         "custom_buttons": list_custom_buttons(),
         "uid_submissions": list_uid_submissions(),
+        "support_tickets": list_support_tickets(),
         "db_admins": db_admins,
     }
 
@@ -2194,6 +2549,9 @@ def get_admin_inline_hub():
             ibtn("Create Button", data=b"adm_cb_create", style="success", icon=PREMIUM_EMOJI["plus"]),
         ],
         [
+            ibtn("Tickets", data=b"adm_open_tickets", style="primary", icon=PREMIUM_EMOJI["chat"]),
+        ],
+        [
             ibtn(
                 f"Maintenance: {'ON' if maintenance_mode else 'OFF'}",
                 data=b"adm_toggle_maint_inline",
@@ -2687,19 +3045,27 @@ async def usr_vip_back_cb(event):
 # ------------------ USER KEYBOARD BUTTON HANDLERS & ANIMATIONS ------------------
 @client.on(events.CallbackQuery(pattern=b"^usr_support$"))
 async def user_support_cb(event):
-    """Contact Support message button: open a support session and tell
-    the user to type their message — the seamless relay forwards it
-    to the admins, and admin replies come back here."""
+    """Contact Support message button: open (or reuse) the user's
+    support ticket and tell them its number — the seamless relay
+    forwards their messages to the admins, and admin replies come
+    back here."""
     if event.sender_id in banned_users:
         return await event.answer("🚫 Access Revoked.", alert=True)
     await event.answer()
     if not user_chat_state.get(event.sender_id):
         user_chat_state[event.sender_id] = True
         increment_click("support")
+    ticket, is_new = create_ticket(event.sender_id)
+    if is_new:
+        ticket_line = f"🎫 **Ticket #{ticket['id']} khul gaya!**\n\n"
+    else:
+        ticket_line = (
+            f"🎫 **Ticket #{ticket['id']} pehle se khula hai.**\n\n"
+        )
     await respond_premium(
         event,
         f"{ui_header('SUPPORT', 'CONTACT ADMIN')}\n\n"
-        "🎧 **Support khul gaya!**\n\n"
+        f"{ticket_line}"
         "👉 *Apna message yahin bhejo — admin ko forward ho jayega, "
         "aur admin ka jawab yahin wapas aayega.*",
         buttons=[
@@ -2717,13 +3083,22 @@ async def user_support_cb(event):
 
 @client.on(events.CallbackQuery(pattern=b"^usr_end_support$"))
 async def user_end_support_cb(event):
+    ticket = get_open_ticket(event.sender_id)
+    if ticket:
+        close_ticket(ticket["id"])
     user_chat_state[event.sender_id] = False
     await event.answer("🔒 Support tunnel closed.")
     try:
+        ticket_line = (
+            f"\n🎫 **Ticket #{ticket['id']} band ho gaya.**\n"
+            if ticket
+            else ""
+        )
         await edit_premium(
             event,
             f"{ui_header('SESSION TERMINATED', 'VIP CONCIERGE DESK')}\n\n"
             "🔒 **Your support chat session has been closed.**\n"
+            f"{ticket_line}"
             "👉 *Just send a message here anytime to reconnect.*"
         )
     except Exception:
@@ -3686,6 +4061,67 @@ async def admin_callback_router(event):
             f"💎 VIP {'Granted' if meta['vip'] else 'Revoked'}!", alert=True
         )
         await render_user_dossier(event, target_uid, is_edit=True)
+        return
+
+    # --- Support tickets: list / detail / close / reopen ---
+    if data == "adm_open_tickets":
+        await event.answer()
+        text, btns = build_tickets_payload()
+        await edit_premium(event, text, buttons=btns)
+        return
+
+    if data.startswith("adm_ticket_"):
+        try:
+            ticket_id = int(data.split("_")[-1])
+        except ValueError:
+            return await event.answer("❌ Bad ticket.", alert=True)
+        await event.answer()
+        text, btns = build_ticket_detail_payload(ticket_id)
+        await edit_premium(event, text, buttons=btns)
+        return
+
+    if data.startswith("adm_close_ticket_"):
+        try:
+            ticket_id = int(data.split("_")[-1])
+        except ValueError:
+            return await event.answer("❌ Bad ticket.", alert=True)
+        ticket = close_ticket(ticket_id)
+        if not ticket:
+            return await event.answer("❌ Ticket nahi mila.", alert=True)
+        user_chat_state[ticket["user_id"]] = False
+        try:
+            await send_premium(
+                ticket["user_id"],
+                f"🎫 **Ticket #{ticket['id']} band ho gaya.**\n\n"
+                "👉 *Naya message bhejoge to naya ticket khul jayega.*",
+            )
+        except Exception:
+            pass
+        await event.answer(f"🎫 Ticket #{ticket['id']} closed.")
+        text, btns = build_ticket_detail_payload(ticket_id)
+        await edit_premium(event, text, buttons=btns)
+        return
+
+    if data.startswith("adm_reopen_ticket_"):
+        try:
+            ticket_id = int(data.split("_")[-1])
+        except ValueError:
+            return await event.answer("❌ Bad ticket.", alert=True)
+        ticket = reopen_ticket(ticket_id)
+        if not ticket:
+            return await event.answer("❌ Ticket nahi mila.", alert=True)
+        user_chat_state[ticket["user_id"]] = True
+        try:
+            await send_premium(
+                ticket["user_id"],
+                f"🎫 **Ticket #{ticket['id']} phir se khul gaya.**\n\n"
+                "👉 *Apna message yahin bhejo.*",
+            )
+        except Exception:
+            pass
+        await event.answer(f"🎫 Ticket #{ticket['id']} reopened.")
+        text, btns = build_ticket_detail_payload(ticket_id)
+        await edit_premium(event, text, buttons=btns)
         return
 
     if data.startswith("adm_quickdm_"):
@@ -4837,6 +5273,13 @@ async def create_button_slash(event):
     await event.reply(done_plain, formatting_entities=done_ents)
 
 
+@client.on(events.NewMessage(pattern=r"^/tickets$"))
+@admin_only
+async def tickets_slash(event):
+    text, btns = build_tickets_payload()
+    await reply_premium(event, text, buttons=btns)
+
+
 @client.on(events.NewMessage(pattern=r"^/listbuttons$"))
 @admin_only
 async def list_buttons_slash(event):
@@ -5114,6 +5557,57 @@ def restore_from_dict(data: dict):
                     )
                 except (KeyError, TypeError, ValueError):
                     continue
+        # Support tickets: only touch them when the backup actually
+        # has them — old backups pre-date tickets and must still
+        # restore fine and keep live tickets.
+        restored_tickets = data.get("support_tickets")
+        if restored_tickets is not None:
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS support_tickets ("
+                "id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL, "
+                "status TEXT NOT NULL DEFAULT 'open', created_at TEXT NOT NULL, "
+                "closed_at TEXT, last_message_at TEXT)"
+            )
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS support_ticket_messages ("
+                "id INTEGER PRIMARY KEY AUTOINCREMENT, ticket_id INTEGER NOT NULL, "
+                "sender TEXT NOT NULL, text TEXT NOT NULL, created_at TEXT NOT NULL)"
+            )
+            conn.execute("DELETE FROM support_ticket_messages")
+            conn.execute("DELETE FROM support_tickets")
+            for t in restored_tickets:
+                if not isinstance(t, dict):
+                    continue
+                try:
+                    conn.execute(
+                        "INSERT INTO support_tickets "
+                        "(id, user_id, status, created_at, closed_at, last_message_at) "
+                        "VALUES (?,?,?,?,?,?)",
+                        (
+                            int(t["id"]),
+                            int(t["user_id"]),
+                            str(t.get("status") or "open"),
+                            str(t.get("created_at") or ""),
+                            str(t.get("closed_at") or "") or None,
+                            str(t.get("last_message_at") or "") or None,
+                        ),
+                    )
+                    for m in t.get("messages") or []:
+                        if not isinstance(m, dict) or not m.get("text"):
+                            continue
+                        conn.execute(
+                            "INSERT INTO support_ticket_messages "
+                            "(ticket_id, sender, text, created_at) "
+                            "VALUES (?,?,?,?)",
+                            (
+                                int(t["id"]),
+                                "admin" if m.get("sender") == "admin" else "user",
+                                str(m["text"]),
+                                str(m.get("created_at") or ""),
+                            ),
+                        )
+                except (KeyError, TypeError, ValueError):
+                    continue
         for admin_id in db_admins:
             conn.execute(
                 "INSERT OR IGNORE INTO admins (user_id) VALUES (?)", (admin_id,)
@@ -5165,24 +5659,26 @@ async def seamless_chat_handler(event):
                     except Exception:
                         pass
 
+            # Support ticket: a first DM (or a DM after the last
+            # ticket was closed) opens a NEW ticket; a DM inside an
+            # open ticket reuses it. Every user message is stored.
+            ticket, _ = create_ticket(event.sender_id)
+            add_ticket_message(
+                ticket["id"], "user", event.raw_text or "(media)"
+            )
+
             user = await event.get_sender()
             name = user.first_name or "User"
             is_vip = user_meta.get(event.sender_id, {}).get("vip", 0)
-            vip_tag = "┃ 🎖 **Tier:** `👑 DIAMOND VIP`\n" if is_vip else ""
-            auto_tag = "┃ 🤖 **AI Status:** `Auto-Replied`\n" if bot_auto_replied else ""
 
-            caption = (
-                f"{ui_header('CONCIERGE INTERCEPT', 'INCOMING USER TRANSMISSION')}\n\n"
-                f"┏━━━ **👤 SENDER DETAILS** ━━━┓\n"
-                f"┃ 🏷 **From:** [{name}](tg://user?id={event.sender_id})\n"
-                f"┃ 🆔 `{event.sender_id}`\n"
-                f"{vip_tag}{auto_tag}"
-                f"┗━━━━━━━━━━━━━━━━━━━━━━━━━┛"
+            caption = build_intercept_caption(
+                name,
+                event.sender_id,
+                bool(is_vip),
+                bot_auto_replied,
+                event.raw_text or "",
+                ticket,
             )
-
-            if event.raw_text:
-                caption += f"\n\n💬 **Message:**\n> {event.raw_text}"
-            caption += "\n\n👇 *(Reply directly to this card or use quick actions)*"
 
             intercept_btns = [
                 [
@@ -5201,6 +5697,14 @@ async def seamless_chat_handler(event):
                     ibtn(
                         "Ban", data=f"adm_quickban_{event.sender_id}".encode(), style="danger",
                         icon=PREMIUM_EMOJI["no_entry"],
+                    ),
+                ],
+                [
+                    ibtn(
+                        f"Close Ticket #{ticket['id']}",
+                        data=f"adm_close_ticket_{ticket['id']}".encode(),
+                        style="danger",
+                        icon=PREMIUM_EMOJI["lock"],
                     ),
                 ],
             ]
@@ -5255,6 +5759,14 @@ async def seamless_chat_handler(event):
                         )
                     elif event.media:
                         await send_premium(peer, file=event.media)
+
+                    # Store the admin reply on the user's ticket.
+                    admin_ticket, _ = create_ticket(target_uid)
+                    add_ticket_message(
+                        admin_ticket["id"],
+                        "admin",
+                        event.raw_text or "(media)",
+                    )
 
                     user_chat_state[target_uid] = True
                     admin_feedback = await reply_premium(event, "⚡ `Encrypting & dispatching...`")

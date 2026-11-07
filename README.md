@@ -224,6 +224,22 @@ the user to type their message — the seamless relay forwards it to the
 admins and admin replies come back in the same chat, with an End Support
 button to close the session. It is NOT a reply-keyboard button anymore.
 
+**Support tickets (2026-11-07).** Contact Support works as a ticket
+system: tapping it (or sending a first DM) opens the user's ONE open
+ticket — "🎫 Ticket #N khul gaya!" (tapping again while it is open
+reuses it: "Ticket #N pehle se khula hai"). Every user message and
+every admin reply in the ticket is stored (`support_tickets` +
+`support_ticket_messages` tables). Admins see "🎫 Ticket #N • OPEN" on
+the intercept card, with a **Close Ticket** button next to Quick Reply /
+Dossier / Wipe / Ban; replying to the card still relays to the user
+exactly as before. Admin Panel → **Tickets** (or admin-only `/tickets`)
+lists open tickets first, then closed — tap one for its messages plus
+**Close / Reopen / Quick Reply**. Closing notifies the user ("Ticket #N
+band ho gaya") and a later DM from them opens a NEW ticket; the user
+closing via End Support also closes their open ticket. Tickets are
+included in Backup/Restore (`support_tickets` key; old backups without
+it restore fine and keep live tickets).
+
 **Button label strips the emoji (2026-11-07, user report).** The
 label showed premium icon first, then the text, then the emoji's alt
 character as a plain emoji at the end ("Bak 🌸" — ghost icon, "Bak",
