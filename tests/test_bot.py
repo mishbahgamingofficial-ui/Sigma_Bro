@@ -826,6 +826,8 @@ class TestCustomButtons(unittest.TestCase):
                     "style": "green",
                     "created_by": 111,
                     "created_at": bot.custom_buttons[btn_id]["created_at"],
+                    "icon": None,
+                    "entities": [],
                 }
             ],
         )
@@ -1079,3 +1081,346 @@ class TestContactSupportRemoved(unittest.TestCase):
         bot.restore_from_dict(old_backup)  # must not raise, must not wipe buttons
         self.assertEqual(len(bot.custom_buttons), 1)
         self.assertEqual(bot.list_custom_buttons()[0]["name"], "Live One")
+
+
+def _fake_admin_event(raw_text, entities):
+    """A minimal stand-in for a Telethon NewMessage event carrying the
+    entities Telegram attached (e.g. a premium custom emoji)."""
+    from telethon.tl.types import Message as _TgMessage  # noqa: F401
+
+    return SimpleNamespace(
+        raw_text=raw_text,
+        message=SimpleNamespace(message=raw_text, entities=list(entities)),
+    )
+
+
+def _custom_entity(offset, length, doc_id):
+    from telethon.tl.types import MessageEntityCustomEmoji
+
+    return MessageEntityCustomEmoji(offset, length, doc_id)
+
+
+class TestPremiumEmojiPreservation(unittest.TestCase):
+    """The 2026-11-07 live bug: an admin's premium emoji was lost at
+    creation time — a different (72-map) emoji showed on tap, or no
+    premium emoji at all. These tests reproduce both reports."""
+
+    def setUp(self):
+        self._old_db_path = bot.DB_PATH
+        self._tmp_db = os.path.join(
+            tempfile.mkdtemp(prefix="sigma_bro_btn_"), "bot_data.db"
+        )
+        bot.DB_PATH = type(bot.DB_PATH)(self._tmp_db)
+        bot.init_db()
+        bot.custom_buttons.clear()
+
+    def tearDown(self):
+        bot.custom_buttons.clear()
+        bot.DB_PATH = self._old_db_path
+        try:
+            os.remove(self._tmp_db)
+        except OSError:
+            pass
+
+    def test_admin_custom_emoji_round_trips_exact_doc_id(self):
+        # Admin types a premium 🔥 from THEIR pack (doc 999...), NOT
+        # the 72-map fire. Tap must show 999..., not our fire.
+        admin_doc = 9999999999999999999
+        ev = _fake_admin_event(
+            "🔥 Big sale today!", [_custom_entity(0, 2, admin_doc)]
+        )
+        plain, stored = bot.prepare_button_text(
+            "🔥 Big sale today!",
+            bot.extract_entities_for_text(ev, "🔥 Big sale today!"),
+        )
+        self.assertEqual(plain, "🔥 Big sale today!")
+        btn_id = bot.create_custom_button(
+            "Sale", plain, "green", 111, entities=stored
+        )
+        btn = bot.custom_buttons[btn_id]
+        rendered_text, ents = bot.render_button_message(
+            btn["text"], btn["entities"]
+        )
+        self.assertEqual(rendered_text, "🔥 Big sale today!")
+        custom = [e for e in ents if type(e).__name__ == "MessageEntityCustomEmoji"]
+        self.assertEqual(len(custom), 1)
+        self.assertEqual(custom[0].document_id, admin_doc)
+        self.assertEqual((custom[0].offset, custom[0].length), (0, 2))
+
+    def test_unmapped_plain_emoji_stays_itself(self):
+        # 😂 is in no map: no custom entity is invented for it, and the
+        # text comes back unchanged (it must not turn into another emoji).
+        plain, stored = bot.prepare_button_text("😂 funny", [])
+        self.assertEqual((plain, stored), ("😂 funny", []))
+        text, ents = bot.render_button_message(plain, stored)
+        self.assertEqual(text, "😂 funny")
+        self.assertEqual(
+            [e for e in ents if type(e).__name__ == "MessageEntityCustomEmoji"],
+            [],
+        )
+
+    def test_mapped_unicode_emoji_still_renders_premium(self):
+        # Plain Unicode 👑 (in the 72-map) still renders premium on tap.
+        plain, stored = bot.prepare_button_text("👑 VIP", [])
+        text, ents = bot.render_button_message(plain, stored)
+        custom = [e for e in ents if type(e).__name__ == "MessageEntityCustomEmoji"]
+        self.assertEqual(len(custom), 1)
+        self.assertEqual(custom[0].document_id, bot.PREMIUM_EMOJI["crown"])
+
+    def test_original_custom_emoji_wins_over_72_map(self):
+        # Same character 👑, admin's own pack doc 777: tap shows 777,
+        # never the 72-map crown.
+        ev = _fake_admin_event("👑 Hi", [_custom_entity(0, 2, 777)])
+        plain, stored = bot.prepare_button_text(
+            "👑 Hi", bot.extract_entities_for_text(ev, "👑 Hi")
+        )
+        _, ents = bot.render_button_message(plain, stored)
+        custom = [e for e in ents if type(e).__name__ == "MessageEntityCustomEmoji"]
+        self.assertEqual([e.document_id for e in custom], [777])
+
+    def test_markdown_remap_bold_emoji(self):
+        ev = _fake_admin_event("**👑 Bold**", [_custom_entity(2, 2, 555)])
+        plain, stored = bot.prepare_button_text(
+            "**👑 Bold**", bot.extract_entities_for_text(ev, "**👑 Bold**")
+        )
+        self.assertEqual(plain, "👑 Bold")
+        by_type = {}
+        for d in stored:
+            by_type.setdefault(d["type"], []).append(d)
+        self.assertEqual(
+            [(d["offset"], d["length"], d["document_id"]) for d in by_type["MessageEntityCustomEmoji"]],
+            [(0, 2, 555)],
+        )
+        self.assertEqual(
+            [(d["offset"], d["length"]) for d in by_type["MessageEntityBold"]],
+            [(0, 7)],
+        )
+
+    def test_markdown_remap_code_emoji(self):
+        ev = _fake_admin_event("`code 👑`", [_custom_entity(6, 2, 444)])
+        plain, stored = bot.prepare_button_text(
+            "`code 👑`", bot.extract_entities_for_text(ev, "`code 👑`")
+        )
+        self.assertEqual(plain, "code 👑")
+        custom = [d for d in stored if d["type"] == "MessageEntityCustomEmoji"]
+        self.assertEqual(
+            [(d["offset"], d["length"], d["document_id"]) for d in custom],
+            [(5, 2, 444)],
+        )
+
+    def test_extract_rebases_stripped_text(self):
+        ev = _fake_admin_event("  🔥 hi  ", [_custom_entity(2, 2, 333)])
+        ents = bot.extract_entities_for_text(ev, "🔥 hi")
+        self.assertEqual(
+            [(d["offset"], d["length"], d["document_id"]) for d in ents],
+            [(0, 2, 333)],
+        )
+
+    def test_name_icon_from_admin_emoji(self):
+        ev = _fake_admin_event(
+            "🔥 Offer", [_custom_entity(0, 2, 123456789)]
+        )
+        icon = bot.button_icon_from_entities(
+            bot.extract_entities_for_text(ev, "🔥 Offer")
+        )
+        self.assertEqual(icon, 123456789)
+        self.assertIsNone(bot.button_icon_from_entities([]))
+        self.assertIsNone(bot.button_icon_from_entities(None))
+
+    def test_button_rows_icon_is_admins_emoji(self):
+        bot.create_custom_button(
+            "🔥 Offer", "Sale", "blue", 111, icon=123456789
+        )
+        bot.create_custom_button("Plain", "Hi", "green", 111)
+        rows = bot.build_custom_button_rows()
+        self.assertEqual(rows[0][0].style.icon, 123456789)
+        # No premium emoji in the name -> the label icon, as before.
+        self.assertEqual(rows[1][0].style.icon, bot.PREMIUM_EMOJI["label"])
+
+    def test_entities_survive_db_reload(self):
+        ev = _fake_admin_event("🔥 Sale", [_custom_entity(0, 2, 999)])
+        plain, stored = bot.prepare_button_text(
+            "🔥 Sale", bot.extract_entities_for_text(ev, "🔥 Sale")
+        )
+        btn_id = bot.create_custom_button(
+            "Sale", plain, "red", 111, entities=stored, icon=999
+        )
+        bot.custom_buttons.clear()
+        bot.load_from_db()
+        btn = bot.custom_buttons[btn_id]
+        self.assertEqual(btn["icon"], 999)
+        self.assertEqual(btn["entities"], stored)
+        _, ents = bot.render_button_message(btn["text"], btn["entities"])
+        custom = [e for e in ents if type(e).__name__ == "MessageEntityCustomEmoji"]
+        self.assertEqual([e.document_id for e in custom], [999])
+
+    def test_entities_survive_backup_restore(self):
+        ev = _fake_admin_event("🔥 Sale", [_custom_entity(0, 2, 999)])
+        plain, stored = bot.prepare_button_text(
+            "🔥 Sale", bot.extract_entities_for_text(ev, "🔥 Sale")
+        )
+        bot.create_custom_button("Sale", plain, "red", 111, entities=stored, icon=999)
+        data = {
+            "tracked": {},
+            "blocked": [],
+            "banned": [],
+            "join_dates": {},
+            "user_meta": {},
+            "messages": {},
+            "welcome": True,
+            "animations_enabled": True,
+            "maintenance_mode": False,
+            "anim_style": "royal_gold",
+            "user_menu_text": "👇",
+            "support_username": "@X",
+            "force_channel": "[]",
+            "banner_config": {"msg_id": 0, "chat_id": 0},
+            "click_stats": {},
+            "auto_replies": {},
+            "db_admins": [],
+            "custom_buttons": bot.list_custom_buttons(),
+        }
+        bot.custom_buttons.clear()
+        bot.restore_from_dict(data)
+        btn = bot.list_custom_buttons()[0]
+        self.assertEqual(btn["icon"], 999)
+        self.assertEqual(btn["entities"], stored)
+
+    def test_preview_equals_tap_rendering(self):
+        ev = _fake_admin_event("🔥 Sale!", [_custom_entity(0, 2, 999)])
+        plain, stored = bot.prepare_button_text(
+            "🔥 Sale!", bot.extract_entities_for_text(ev, "🔥 Sale!")
+        )
+        preview_text, preview_ents = bot.preview_custom_button(
+            "Sale", "red", plain, stored
+        )
+        tap_text, tap_ents = bot.render_button_message(plain, stored)
+        self.assertTrue(preview_text.endswith(tap_text))
+        shift = bot._utf16_len(preview_text) - bot._utf16_len(tap_text)
+        tap_custom = [
+            (e.offset + shift, e.length, e.document_id)
+            for e in tap_ents
+            if type(e).__name__ == "MessageEntityCustomEmoji"
+        ]
+        preview_custom = [
+            (e.offset, e.length, e.document_id)
+            for e in preview_ents
+            if type(e).__name__ == "MessageEntityCustomEmoji"
+            and e.offset >= shift
+        ]
+        self.assertEqual(preview_custom, tap_custom)
+
+    def test_pipe_part_starts(self):
+        arg = "🔥 Offer | 🔥 Big sale | red"
+        starts = bot.pipe_part_starts(arg)
+        self.assertEqual(arg[starts[0] : starts[0] + 7], "🔥 Offer")
+        self.assertEqual(arg[starts[1] : starts[1] + 10], "🔥 Big sale")
+
+
+class TestExactUserFlow(unittest.IsolatedAsyncioTestCase):
+    """The user's exact flow: admin sends a message containing a
+    premium custom emoji -> button created -> button label/icon AND
+    tap message both carry the SAME document_id the admin sent."""
+
+    def setUp(self):
+        self._old_db_path = bot.DB_PATH
+        self._tmp_db = os.path.join(
+            tempfile.mkdtemp(prefix="sigma_bro_btn_"), "bot_data.db"
+        )
+        bot.DB_PATH = type(bot.DB_PATH)(self._tmp_db)
+        bot.init_db()
+        bot.custom_buttons.clear()
+
+    def tearDown(self):
+        bot.custom_buttons.clear()
+        bot.DB_PATH = self._old_db_path
+        try:
+            os.remove(self._tmp_db)
+        except OSError:
+            pass
+
+    async def test_full_flow_name_and_text_keep_admin_emoji(self):
+        import re
+
+        name_doc = 1111111111111111111
+        text_doc = 2222222222222222222
+        # Step 1 — name with the admin's premium 🔥.
+        name_ev = _fake_admin_event("🔥 Offer", [_custom_entity(0, 2, name_doc)])
+        name = "🔥 Offer"
+        icon = bot.button_icon_from_entities(
+            bot.extract_entities_for_text(name_ev, name)
+        )
+        # Step 2 — message text with the admin's premium 🎉 (char 🎉
+        # is in the 72-map too, so a wrong implementation would swap
+        # it for the map's party id).
+        text_ev = _fake_admin_event(
+            "🎉 Big sale today!", [_custom_entity(0, 2, text_doc)]
+        )
+        plain, stored = bot.prepare_button_text(
+            "🎉 Big sale today!",
+            bot.extract_entities_for_text(text_ev, "🎉 Big sale today!"),
+        )
+        btn_id = bot.create_custom_button(
+            name, plain, "green", 111, entities=stored, icon=icon
+        )
+        # The button itself carries the admin's emoji as its icon.
+        rows = bot.build_custom_button_rows()
+        self.assertEqual(rows[0][0].style.icon, name_doc)
+        self.assertEqual(rows[0][0].text, "🔥 Offer")
+        # Tapping it shows the admin's emoji, not the map's party id.
+        event = _FakeEvent()
+        event.sender_id = 999
+        event.pattern_match = re.match(
+            rb"^usr_btn_(\d+)$", f"usr_btn_{btn_id}".encode()
+        )
+
+        async def _answer(text=None, **kwargs):
+            event.calls.append(("answer", text, kwargs))
+
+        event.answer = _answer
+        await bot.custom_button_tap(event)
+        responds = [c for c in event.calls if c[0] == "respond"]
+        self.assertEqual(len(responds), 1)
+        self.assertEqual(responds[0][1], "🎉 Big sale today!")
+        custom = [
+            e
+            for e in responds[0][2].get("formatting_entities", [])
+            if type(e).__name__ == "MessageEntityCustomEmoji"
+        ]
+        self.assertEqual([e.document_id for e in custom], [text_doc])
+
+    async def test_createbutton_slash_preserves_emoji(self):
+        import re
+
+        text_doc = 3333333333333333333
+        raw = "/createbutton 🔥 Offer | 🔥 Big sale | red"
+        arg = raw[len("/createbutton ") :]
+        event = _FakeEvent()
+        event.sender_id = 111
+        event.raw_text = raw
+        # Entity offsets are UTF-16 units (Telegram native) — compute
+        # them, never hand-count: the name 🔥 itself is 2 units wide.
+        first = raw.index("🔥")
+        second = raw.index("🔥", first + 1)
+        event.message = SimpleNamespace(
+            message=raw,
+            entities=[
+                _custom_entity(bot._utf16_len(raw[:first]), 2, 4444444444444444444),
+                _custom_entity(bot._utf16_len(raw[:second]), 2, text_doc),
+            ],
+        )
+        event.pattern_match = re.match(
+            r"^/createbutton(?:\s+(.+))?$", raw
+        )
+        await bot.create_button_slash(event)
+        self.assertEqual(len(bot.custom_buttons), 1)
+        btn = bot.list_custom_buttons()[0]
+        self.assertEqual(btn["icon"], 4444444444444444444)
+        self.assertEqual(btn["text"], "🔥 Big sale")
+        _, ents = bot.render_button_message(btn["text"], btn["entities"])
+        custom = [e for e in ents if type(e).__name__ == "MessageEntityCustomEmoji"]
+        self.assertEqual([e.document_id for e in custom], [text_doc])
+        # And the reply confirms creation (no ValueError swallowed).
+        self.assertTrue(
+            any(c[0] == "reply" and "ban gaya" in (c[1] or "") for c in event.calls)
+        )

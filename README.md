@@ -147,6 +147,21 @@ button just see the menu prompt text; **support still works without
 any button** — a user just sends a message to the bot and it is
 relayed straight to the admins.
 
+**Premium emojis in custom buttons — preserved exactly (2026-11-07
+fix).** If the admin types a premium (animated) emoji from their own
+pack into the button NAME or MESSAGE TEXT, Telegram sends it as a
+`MessageEntityCustomEmoji` entity over the plain character — the bot
+captures that entity at creation time and stores the original
+document ID per button (`icon` + `entities_json` columns, migrated
+automatically on old databases). Tapping the button then shows the
+admin's exact emoji, and the button itself uses that emoji as its
+`icon=`; a plain Unicode emoji in the 72-map still renders premium
+via the map. Before this fix the document ID was thrown away at
+creation, so the tap re-mapped the character through the 72-map (a
+different pack's version of the emoji) or showed plain Unicode when
+the character was not in the map at all. The creation preview renders
+on the same path as the tap, so preview and tap can no longer diverge.
+
 ## Deploy on Render
 
 1. Push to this repo, then in Render (new account) create a **Web Service**

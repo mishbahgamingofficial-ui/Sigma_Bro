@@ -20,7 +20,15 @@ from telethon.sessions import StringSession
 from telethon.tl.functions.channels import GetParticipantRequest
 from telethon.tl.types import (
     InputPeerUser,
+    MessageEntityBold,
+    MessageEntityCode,
     MessageEntityCustomEmoji,
+    MessageEntityItalic,
+    MessageEntityPre,
+    MessageEntitySpoiler,
+    MessageEntityStrike,
+    MessageEntityTextUrl,
+    MessageEntityUnderline,
     UpdateBotChatInviteRequester,
     PeerUser,
     PeerChannel,
@@ -372,6 +380,266 @@ async def send_premium(entity, text: str, **kwargs):
     )
 
 
+# ------------------ PRESERVING THE ADMIN'S OWN CUSTOM EMOJIS ------------------
+# BUG (2026-11-07, live): an admin types a premium custom emoji into a
+# custom button (name or message text) and a PLAIN Unicode emoji shows
+# up instead — on the button AND on tap. Root cause, proven: Telegram
+# sends a premium custom emoji as a MessageEntityCustomEmoji entity
+# over the emoji's plain Unicode character in the message text. The
+# bot stored only `event.raw_text` (the character) and threw the entity
+# — i.e. the original document_id — away. On tap, render_premium then
+# re-mapped the character through the 72-entry PREMIUM_EMOJI map, so
+# an emoji from any other pack came back as OUR pack's version of that
+# character (wrong emoji), and an emoji whose character is not in the
+# map at all came back with no entity (plain Unicode, no premium).
+# The button itself had the same loss twice over: build_custom_button_rows
+# forced icon=PREMIUM_EMOJI["label"] on EVERY custom button.
+# Fix: capture the incoming entities at creation time, store them per
+# button (entities_json + icon columns), and re-apply them on tap and
+# in the preview — the admin's original document_id wins over the
+# 72-map on any overlap. Plain Unicode emojis in the 72-map still
+# render premium via premium_entities_for, as before.
+_RESENDABLE_ENTITY_TYPES = {
+    "MessageEntityCustomEmoji": MessageEntityCustomEmoji,
+    "MessageEntityBold": MessageEntityBold,
+    "MessageEntityItalic": MessageEntityItalic,
+    "MessageEntityCode": MessageEntityCode,
+    "MessageEntityPre": MessageEntityPre,
+    "MessageEntityTextUrl": MessageEntityTextUrl,
+    "MessageEntityUnderline": MessageEntityUnderline,
+    "MessageEntityStrike": MessageEntityStrike,
+    "MessageEntitySpoiler": MessageEntitySpoiler,
+}
+
+
+def entity_to_dict(ent) -> dict | None:
+    """A Telethon message entity as a JSON-able dict (UTF-16 offsets)."""
+    name = type(ent).__name__
+    if name not in _RESENDABLE_ENTITY_TYPES:
+        return None
+    d = {"type": name, "offset": int(ent.offset), "length": int(ent.length)}
+    if name == "MessageEntityCustomEmoji":
+        d["document_id"] = int(ent.document_id)
+    elif name == "MessageEntityTextUrl":
+        d["url"] = str(ent.url)
+    elif name == "MessageEntityPre":
+        d["language"] = str(getattr(ent, "language", "") or "")
+    return d
+
+
+def entity_from_dict(d: dict):
+    """Rebuild a Telethon entity from an entity_to_dict dict."""
+    cls = _RESENDABLE_ENTITY_TYPES.get(d.get("type", ""))
+    if cls is None:
+        return None
+    if d["type"] == "MessageEntityCustomEmoji":
+        return cls(int(d["offset"]), int(d["length"]), int(d["document_id"]))
+    if d["type"] == "MessageEntityTextUrl":
+        return cls(int(d["offset"]), int(d["length"]), str(d.get("url", "")))
+    if d["type"] == "MessageEntityPre":
+        return cls(int(d["offset"]), int(d["length"]), str(d.get("language", "")))
+    return cls(int(d["offset"]), int(d["length"]))
+
+
+def _utf16_to_char_index(text: str, utf16_offset: int) -> int:
+    """Python char index for a UTF-16 code-unit offset in `text`."""
+    used = 0
+    for i, ch in enumerate(text):
+        if used >= utf16_offset:
+            return i
+        used += _utf16_len(ch)
+    return len(text)
+
+
+def _char_to_utf16_offset(text: str, char_index: int) -> int:
+    return _utf16_len(text[:char_index])
+
+
+def extract_message_entities(event) -> list:
+    """Custom-emoji (+ other re-sendable) entities from an incoming
+    event, as dicts in the event's raw_text UTF-16 coordinates.
+    Returns [] when the event carries no entities (plain text)."""
+    msg = getattr(event, "message", None)
+    ents = getattr(msg, "entities", None) if msg is not None else None
+    if not ents:
+        ents = getattr(event, "entities", None) or []
+    out = []
+    for ent in ents:
+        d = entity_to_dict(ent)
+        if d is not None:
+            out.append(d)
+    return out
+
+
+def shift_entities(entities: list, delta_utf16: int, max_utf16: int | None = None) -> list:
+    """Shift entity offsets by `delta_utf16` (negative = rebase into a
+    substring), dropping entities that fall outside [0, max_utf16)."""
+    out = []
+    for d in entities:
+        off = int(d["offset"]) + delta_utf16
+        length = int(d["length"])
+        if off < 0:
+            continue
+        if max_utf16 is not None:
+            if off >= max_utf16:
+                continue
+            length = min(length, max_utf16 - off)
+        if length <= 0:
+            continue
+        nd = dict(d)
+        nd["offset"] = off
+        nd["length"] = length
+        out.append(nd)
+    return out
+
+
+def extract_entities_for_text(event, text: str) -> list:
+    """Entities from `event`, rebased into `text` (a stripped slice of
+    event.raw_text). Handles the leading whitespace `handle_admin_chat_state`
+    strips off, so offsets line up with the stored text."""
+    raw = event.raw_text or ""
+    lead_chars = len(raw) - len(raw.lstrip())
+    lead_utf16 = _utf16_len(raw[:lead_chars])
+    return shift_entities(
+        extract_message_entities(event), -lead_utf16, _utf16_len(text)
+    )
+
+
+def _align_raw_to_plain(raw: str, plain: str) -> list:
+    """Map each raw char index to its plain char index (or None if the
+    char was deleted by markdown parsing). `plain` is a subsequence of
+    `raw` — tg_markdown.parse only deletes delimiter characters — so a
+    greedy left-to-right alignment is exact."""
+    mapping: list = [None] * len(raw)
+    j = 0
+    for i, ch in enumerate(raw):
+        if j < len(plain) and ch == plain[j]:
+            mapping[i] = j
+            j += 1
+    return mapping
+
+
+def _remap_entities_through_markdown(raw_text: str, raw_entities: list) -> tuple[str, list]:
+    """Run tg_markdown.parse on `raw_text` and remap `raw_entities`
+    (UTF-16 offsets in raw_text) into the parsed plain text's
+    coordinates. Markdown entities from the parse are merged in too,
+    so **bold** / `code` / links typed by the admin survive as well."""
+    plain, md_entities = tg_markdown.parse(raw_text)
+    mapping = _align_raw_to_plain(raw_text, plain)
+    remapped = []
+    for d in raw_entities:
+        start_char = _utf16_to_char_index(raw_text, int(d["offset"]))
+        end_char = _utf16_to_char_index(raw_text, int(d["offset"]) + int(d["length"]))
+        if start_char >= len(raw_text) or mapping[start_char] is None:
+            continue
+        plain_start = mapping[start_char]
+        plain_end = plain_start
+        for ci in range(start_char, end_char):
+            if mapping[ci] is not None:
+                plain_end = mapping[ci] + 1
+        if plain_end <= plain_start:
+            continue
+        nd = dict(d)
+        nd["offset"] = _char_to_utf16_offset(plain, plain_start)
+        nd["length"] = _char_to_utf16_offset(plain, plain_end) - nd["offset"]
+        remapped.append(nd)
+    merged = list(remapped)
+    seen = {
+        (d["type"], d["offset"], d["length"], d.get("document_id"), d.get("url"))
+        for d in merged
+    }
+    for ent in md_entities:
+        d = entity_to_dict(ent)
+        if d is None:
+            continue
+        key = (d["type"], d["offset"], d["length"], d.get("document_id"), d.get("url"))
+        if key not in seen:
+            seen.add(key)
+            merged.append(d)
+    merged.sort(key=lambda d: (d["offset"], d["length"]))
+    return plain, merged
+
+
+def prepare_button_text(raw_text: str, raw_entities: list | None) -> tuple[str, list]:
+    """What a custom button stores: the markdown-parsed plain text plus
+    the admin's original entities remapped into it. Call this once, at
+    creation time, with the entities exactly as the admin sent them."""
+    return _remap_entities_through_markdown(raw_text, raw_entities or [])
+
+
+def _entities_overlap(a: dict, b) -> bool:
+    a_off, a_len = int(a["offset"]), int(a["length"])
+    b_off, b_len = int(b.offset), int(b.length)
+    return a_off < b_off + b_len and b_off < a_off + a_len
+
+
+def render_button_message(text: str, stored_entities: list | None) -> tuple[str, list]:
+    """Render a stored custom-button message for sending: the stored
+    (admin's original) entities first, then premium_entities_for for
+    any plain Unicode emoji in the 72-map — stored entities win on any
+    overlap, so an admin's own pack is never replaced by ours."""
+    stored = list(stored_entities or [])
+    entities = [e for e in (entity_from_dict(d) for d in stored) if e is not None]
+    for extra in premium_entities_for(text):
+        if not any(_entities_overlap(d, extra) for d in stored):
+            entities.append(extra)
+    entities.sort(key=lambda e: (e.offset, e.length))
+    return text, entities
+
+
+def button_icon_from_entities(entities: list | None) -> int | None:
+    """Document ID of the first premium custom emoji in `entities`
+    (the admin's own emoji), or None when there is none."""
+    for d in entities or []:
+        if d.get("type") == "MessageEntityCustomEmoji" and d.get("document_id"):
+            return int(d["document_id"])
+    return None
+
+
+def preview_custom_button(name: str, colour: str, text: str, entities: list | None) -> tuple[str, list]:
+    """The cb_confirm preview, rendered on the SAME path as the tap:
+    header via render_premium, button text via render_button_message,
+    entities shifted into place. Preview and tap can no longer diverge."""
+    header = (
+        f"{ui_header('PREVIEW MESSAGE BUTTON', 'STEP 3/3: CONFIRM')}\n\n"
+        f"🔘 **Button:** `{name}`\n"
+        f"🎨 **Colour:** `{colour}`\n"
+        f"💬 **Tap karne par ye message dikhega:**\n"
+    )
+    header_plain, header_ents = render_premium(header)
+    btn_plain, btn_ents = render_button_message(text, entities)
+    shift = _utf16_len(header_plain)
+    header_dicts = [entity_to_dict(e) for e in header_ents]
+    btn_dicts = [entity_to_dict(e) for e in btn_ents]
+    shifted = []
+    for d in btn_dicts:
+        if d is None:
+            continue
+        nd = dict(d)
+        nd["offset"] = int(nd["offset"]) + shift
+        shifted.append(nd)
+    all_dicts = [d for d in header_dicts if d is not None] + shifted
+    all_dicts.sort(key=lambda d: (d["offset"], d["length"]))
+    return header_plain + btn_plain, [
+        e for e in (entity_from_dict(d) for d in all_dicts) if e is not None
+    ]
+
+
+def pipe_part_starts(arg: str) -> list:
+    """Char start index of each `|`-separated part of `arg`, so
+    entities captured on the whole message can be rebased into the
+    name / text part a /createbutton arg refers to."""
+    parts = arg.split("|")
+    starts: list = []
+    pos = 0
+    for part in parts:
+        stripped = part.strip()
+        start = arg.find(stripped, pos) if stripped else pos
+        starts.append(start)
+        pos = start + len(stripped)
+    return starts
+
+
 def parse_admin_ids(env_string):
     ids = []
     for uid in env_string.split(","):
@@ -600,7 +868,9 @@ def init_db():
                 text TEXT NOT NULL,
                 style TEXT NOT NULL DEFAULT 'blue',
                 created_by INTEGER NOT NULL DEFAULT 0,
-                created_at TEXT NOT NULL
+                created_at TEXT NOT NULL,
+                icon INTEGER,
+                entities_json TEXT NOT NULL DEFAULT '[]'
             );
             """
         )
@@ -617,6 +887,21 @@ def init_db():
             if col_name not in existing_cols:
                 try:
                     conn.execute(f"ALTER TABLE users ADD COLUMN {col_name} {col_def}")
+                except Exception:
+                    pass
+        # Custom buttons gained icon + entities_json in 2026-11-07
+        # (premium-emoji preservation fix): existing DBs get them here.
+        cur.execute("PRAGMA table_info(custom_buttons)")
+        btn_cols = {row[1] for row in cur.fetchall()}
+        for col_name, col_def in [
+            ("icon", "INTEGER"),
+            ("entities_json", "TEXT NOT NULL DEFAULT '[]'"),
+        ]:
+            if col_name not in btn_cols:
+                try:
+                    conn.execute(
+                        f"ALTER TABLE custom_buttons ADD COLUMN {col_name} {col_def}"
+                    )
                 except Exception:
                     pass
 
@@ -719,16 +1004,25 @@ def load_from_db():
             auto_replies[kw] = resp
 
         cur.execute(
-            "SELECT id, name, text, style, created_by, created_at FROM custom_buttons ORDER BY id"
+            "SELECT id, name, text, style, created_by, created_at, icon, entities_json "
+            "FROM custom_buttons ORDER BY id"
         )
         custom_buttons.clear()
-        for bid, name, text, style, created_by, created_at in cur.fetchall():
+        for bid, name, text, style, created_by, created_at, icon, entities_json in cur.fetchall():
+            try:
+                entities = json.loads(entities_json) if entities_json else []
+                if not isinstance(entities, list):
+                    entities = []
+            except Exception:
+                entities = []
             custom_buttons[bid] = {
                 "name": name,
                 "text": text,
                 "style": style if style in VALID_COLOUR_NAMES else "blue",
                 "created_by": created_by,
                 "created_at": created_at,
+                "icon": icon if isinstance(icon, int) and icon > 0 else None,
+                "entities": entities,
             }
 
     logger.info(
@@ -833,12 +1127,22 @@ def parse_createbutton_args(arg_text: str) -> tuple[str, str, str]:
     return name, text, style
 
 
-def create_custom_button(name: str, text: str, style: str, created_by: int) -> int:
+def create_custom_button(name: str, text: str, style: str, created_by: int, entities=None, icon=None) -> int:
     """Save a new custom button. Returns its id.
 
-    Raises ValueError on a bad/duplicate name or bad colour."""
+    `text` must already be the stored plain text (see
+    prepare_button_text) and `entities` its stored entities in that
+    text's UTF-16 coordinates; `icon` is the button's premium icon
+    document_id (from the admin's emoji in the name), or None for the
+    default label icon. Raises ValueError on a bad/duplicate name or
+    bad colour."""
     name = (name or "").strip()
-    text = (text or "").strip()
+    # `text` arrives already prepared (prepare_button_text strips it);
+    # strip again only when no entities ride along, or offsets would drift.
+    if not entities:
+        text = (text or "").strip()
+    else:
+        text = text or ""
     style = validate_button_colour(style)
     if not name or len(name) > 30:
         raise ValueError("❌ Button name 1–30 characters ka hona chahiye.")
@@ -848,13 +1152,24 @@ def create_custom_button(name: str, text: str, style: str, created_by: int) -> i
         raise ValueError("❌ Colour sirf ye ho sakta hai: blue, green, red, grey.")
     if any(b["name"].lower() == name.lower() for b in custom_buttons.values()):
         raise ValueError(f"❌ Button `{name}` pehle se hai — koi aur naam do.")
+    stored_entities = []
+    for d in entities or []:
+        if isinstance(d, dict) and isinstance(d.get("offset"), int) and isinstance(d.get("length"), int):
+            stored_entities.append(d)
+    if icon is not None:
+        try:
+            icon = int(icon)
+        except (TypeError, ValueError):
+            icon = None
+        if icon is not None and icon <= 0:
+            icon = None
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
     try:
         with sqlite3.connect(str(DB_PATH)) as conn:
             cur = conn.execute(
-                "INSERT INTO custom_buttons (name, text, style, created_by, created_at) "
-                "VALUES (?,?,?,?,?)",
-                (name, text, style, created_by, now_str),
+                "INSERT INTO custom_buttons (name, text, style, created_by, created_at, icon, entities_json) "
+                "VALUES (?,?,?,?,?,?,?)",
+                (name, text, style, created_by, now_str, icon, json.dumps(stored_entities)),
             )
             btn_id = cur.lastrowid
     except sqlite3.IntegrityError:
@@ -865,6 +1180,8 @@ def create_custom_button(name: str, text: str, style: str, created_by: int) -> i
         "style": style,
         "created_by": created_by,
         "created_at": now_str,
+        "icon": icon,
+        "entities": stored_entities,
     }
     return btn_id
 
@@ -907,7 +1224,10 @@ def build_custom_button_rows() -> list:
                     btn["name"],
                     data=f"usr_btn_{btn['id']}".encode(),
                     style=BUTTON_STYLE_BY_COLOUR[btn["style"]],
-                    icon=PREMIUM_EMOJI["label"],
+                    # The admin's own premium emoji from the button
+                    # NAME is the icon; only buttons created before
+                    # this fix (icon=None) keep the label icon.
+                    icon=btn.get("icon") or PREMIUM_EMOJI["label"],
                 )
             ]
         )
@@ -1923,7 +2243,11 @@ async def custom_button_tap(event):
     if not btn:
         return await event.answer("❌ Ye button ab nahi hai.", alert=True)
     await event.answer()
-    await respond_premium(event, btn["text"])
+    # Same rendering path as the creation preview: the button's stored
+    # entities (the admin's original premium emojis) + the 72-map for
+    # plain Unicode emojis, originals winning on overlap.
+    plain, entities = render_button_message(btn["text"], btn.get("entities") or [])
+    await event.respond(plain, formatting_entities=entities)
 
 
 # =====================================================================
@@ -2617,13 +2941,12 @@ async def admin_callback_router(event):
                 ibtn("❌ Cancel", data=b"adm_cb_cancel", style="danger", icon=PREMIUM_EMOJI["cross"]),
             ]
         ]
-        await edit_premium(event, 
-            f"{ui_header('PREVIEW MESSAGE BUTTON', 'STEP 3/3: CONFIRM')}\n\n"
-            f"🔘 **Button:** `{state['name']}`\n"
-            f"🎨 **Colour:** `{chosen}`\n"
-            f"💬 **Tap karne par ye message dikhega:**\n{state['text']}",
-            buttons=preview_btns,
+        # Preview on the SAME rendering path as the tap, so what the
+        # admin sees here is exactly what users will get.
+        preview_text, preview_ents = preview_custom_button(
+            state["name"], chosen, state["text"], state.get("text_entities") or []
         )
+        await event.edit(preview_text, formatting_entities=preview_ents, buttons=preview_btns)
         return
 
     if data == "adm_cb_confirm":
@@ -2633,7 +2956,12 @@ async def admin_callback_router(event):
         admin_chat_state.pop(admin_id, None)
         try:
             btn_id = create_custom_button(
-                state["name"], state["text"], state.get("style", "blue"), admin_id
+                state["name"],
+                state["text"],
+                state.get("style", "blue"),
+                admin_id,
+                entities=state.get("text_entities"),
+                icon=state.get("name_icon"),
             )
         except ValueError as e:
             await event.answer(str(e), alert=True)
@@ -3573,6 +3901,11 @@ async def handle_admin_chat_state(event):
                 buttons=CANCEL_BTN,
             )
         state["name"] = raw_txt
+        # The button's icon is the admin's OWN premium emoji from the
+        # name (first custom-emoji entity); None = default label icon.
+        state["name_icon"] = button_icon_from_entities(
+            extract_entities_for_text(event, raw_txt)
+        )
         state["step"] = "cb_step_text"
         await reply_premium(event, 
             f"{ui_header('BUTTON NAME LOCKED', f'NAME: {raw_txt}')}\n\n"
@@ -3587,7 +3920,11 @@ async def handle_admin_chat_state(event):
                 "❌ Message text khaali nahi ho sakta (max 4000 chars). Dobara bhejo:",
                 buttons=CANCEL_BTN,
             )
-        state["text"] = raw_txt
+        # Capture the admin's ORIGINAL premium emojis (entities) NOW —
+        # storing only the text would lose their document IDs forever.
+        state["text"], state["text_entities"] = prepare_button_text(
+            raw_txt, extract_entities_for_text(event, raw_txt)
+        )
         state["step"] = "cb_step_style"
         style_btns = [
             [
@@ -3622,13 +3959,10 @@ async def handle_admin_chat_state(event):
                 ibtn("❌ Cancel", data=b"adm_cb_cancel", style="danger", icon=PREMIUM_EMOJI["cross"]),
             ]
         ]
-        await reply_premium(event, 
-            f"{ui_header('PREVIEW MESSAGE BUTTON', 'STEP 3/3: CONFIRM')}\n\n"
-            f"🔘 **Button:** `{state['name']}`\n"
-            f"🎨 **Colour:** `{colour}`\n"
-            f"💬 **Tap karne par ye message dikhega:**\n{state['text']}",
-            buttons=preview_btns,
+        preview_text, preview_ents = preview_custom_button(
+            state["name"], colour, state["text"], state.get("text_entities") or []
         )
+        await event.reply(preview_text, formatting_entities=preview_ents, buttons=preview_btns)
 
     # 14. Restore via JSON Upload
     elif step == "restore_upload_json":
@@ -3863,7 +4197,30 @@ async def create_button_slash(event):
         )
     try:
         name, text, style = parse_createbutton_args(arg)
-        btn_id = create_custom_button(name, text, style, event.sender_id)
+        # Preserve the admin's premium emojis: the command message's
+        # entities are in raw_text coordinates — rebase them into the
+        # name / text parts of the arg, then prepare the text.
+        raw = event.raw_text or ""
+        arg_start_utf16 = _utf16_len(raw[: event.pattern_match.start(1)])
+        arg_entities = shift_entities(
+            extract_message_entities(event), -arg_start_utf16, _utf16_len(arg)
+        )
+        starts = pipe_part_starts(arg)
+        name_entities = shift_entities(
+            arg_entities, -_utf16_len(arg[: starts[0]]), _utf16_len(name)
+        )
+        text_entities = shift_entities(
+            arg_entities, -_utf16_len(arg[: starts[1]]), _utf16_len(text)
+        )
+        plain_text, stored_entities = prepare_button_text(text, text_entities)
+        btn_id = create_custom_button(
+            name,
+            plain_text,
+            style,
+            event.sender_id,
+            entities=stored_entities,
+            icon=button_icon_from_entities(name_entities),
+        )
     except ValueError as e:
         return await reply_premium(event, str(e))
     await reply_premium(event, 
@@ -4014,15 +4371,28 @@ def restore_from_dict(data: dict):
                     style = b.get("style") if isinstance(b, dict) else None
                     if style not in VALID_COLOUR_NAMES:
                         style = "blue"
+                    restored_entities = b.get("entities") or b.get("entities_json") or []
+                    if isinstance(restored_entities, str):
+                        try:
+                            restored_entities = json.loads(restored_entities)
+                        except Exception:
+                            restored_entities = []
+                    if not isinstance(restored_entities, list):
+                        restored_entities = []
+                    restored_icon = b.get("icon")
+                    if not isinstance(restored_icon, int) or restored_icon <= 0:
+                        restored_icon = None
                     cur = conn.execute(
-                        "INSERT INTO custom_buttons (name, text, style, created_by, created_at) "
-                        "VALUES (?,?,?,?,?)",
+                        "INSERT INTO custom_buttons (name, text, style, created_by, created_at, icon, entities_json) "
+                        "VALUES (?,?,?,?,?,?,?)",
                         (
                             b["name"],
                             b["text"],
                             style,
                             b.get("created_by", 0),
                             b.get("created_at", ""),
+                            restored_icon,
+                            json.dumps(restored_entities),
                         ),
                     )
                     custom_buttons[cur.lastrowid] = {
@@ -4031,6 +4401,8 @@ def restore_from_dict(data: dict):
                         "style": style,
                         "created_by": b.get("created_by", 0),
                         "created_at": b.get("created_at", ""),
+                        "icon": restored_icon,
+                        "entities": restored_entities,
                     }
                 except Exception:
                     continue
