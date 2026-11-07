@@ -2323,3 +2323,103 @@ class TestCustomButtonLabel(unittest.TestCase):
         self.assertEqual(rows[0][0].style.icon, ghost)
         # Stored name is untouched: Manage list still shows the full name.
         self.assertEqual(bot.list_custom_buttons()[0]["name"], "Bak 🌸")
+
+
+class TestBackupRecovery(unittest.TestCase):
+    """Full recovery: an update (Render redeploy wipes bot_data.db)
+    must not lose users, buttons or UID submissions. The backup file
+    is the only copy, so build_backup_data must contain everything
+    and restore_from_dict must bring it all back."""
+
+    def setUp(self):
+        self._old_db_path = bot.DB_PATH
+        self._tmp_db = os.path.join(
+            tempfile.mkdtemp(prefix="sigma_bro_backup_"), "bot_data.db"
+        )
+        bot.DB_PATH = type(bot.DB_PATH)(self._tmp_db)
+        bot.custom_buttons.clear()
+        bot.tracked_users.clear()
+        bot.blocked_users.clear()
+        bot.banned_users.clear()
+        bot.user_join_dates.clear()
+        bot.user_meta.clear()
+        bot.saved_messages.clear()
+        bot.init_db()
+
+    def tearDown(self):
+        bot.DB_PATH = self._old_db_path
+        bot.custom_buttons.clear()
+        bot.tracked_users.clear()
+
+    def _seed_uid_submissions(self):
+        with sqlite3.connect(self._tmp_db) as conn:
+            conn.execute(
+                "INSERT INTO uid_submissions (telegram_id, uid, status, created_at) "
+                "VALUES (111, 'MEMBERAAA', 'pending', '2026-11-07 10:00')"
+            )
+            conn.execute(
+                "INSERT INTO uid_submissions (telegram_id, uid, status, created_at) "
+                "VALUES (222, 'MEMBERBBB', 'verified', '2026-11-07 11:00')"
+            )
+
+    def test_backup_includes_uid_submissions_and_buttons(self):
+        self._seed_uid_submissions()
+        bot.tracked_users[111] = 12345
+        bot.user_join_dates[111] = "2026-11-07"
+        bot.user_meta[111] = {"referred_by": 0, "referrals": 0,
+                              "last_seen": "2026-11-07", "vip": 0}
+        bot.create_custom_button("Bak", "Nuvvu", "grey", 111)
+        data = bot.build_backup_data()
+        self.assertEqual(len(data["uid_submissions"]), 2)
+        self.assertEqual(data["uid_submissions"][0]["uid"], "MEMBERAAA")
+        self.assertEqual(data["uid_submissions"][1]["status"], "verified")
+        self.assertEqual(len(data["custom_buttons"]), 1)
+        self.assertEqual(len(data["tracked"]), 1)
+
+    def test_restore_round_trips_uid_submissions(self):
+        self._seed_uid_submissions()
+        bot.tracked_users[111] = 12345
+        bot.user_join_dates[111] = "2026-11-07"
+        bot.user_meta[111] = {"referred_by": 0, "referrals": 0,
+                              "last_seen": "2026-11-07", "vip": 0}
+        data = bot.build_backup_data()
+        # Real backups go through a JSON file, so round-trip the data
+        # the same way (also stops the wipe below from emptying the
+        # backup dict itself, which shares the live tracked dict).
+        data = json.loads(json.dumps(data))
+        # Wipe everything, like a Render redeploy wiping bot_data.db.
+        bot.tracked_users.clear()
+        with sqlite3.connect(self._tmp_db) as conn:
+            conn.execute("DELETE FROM uid_submissions")
+            conn.execute("DELETE FROM users")
+        bot.restore_from_dict(data)
+        with sqlite3.connect(self._tmp_db) as conn:
+            subs = conn.execute(
+                "SELECT telegram_id, uid, status FROM uid_submissions ORDER BY id"
+            ).fetchall()
+            users = conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+        self.assertEqual(subs, [(111, "MEMBERAAA", "pending"),
+                                (222, "MEMBERBBB", "verified")])
+        self.assertEqual(users, 1)
+        self.assertEqual(len(bot.tracked_users), 1)
+
+    def test_restore_persists_settings_across_restart(self):
+        data = bot.build_backup_data()
+        data["user_menu_text"] = "👇 Custom menu"
+        data["support_username"] = "@TestSupport"
+        bot.restore_from_dict(data)
+        # Simulate a restart: reload from the DB only.
+        bot.user_menu_text = "default"
+        bot.support_username = "@default"
+        bot.load_from_db()
+        self.assertEqual(bot.user_menu_text, "👇 Custom menu")
+        self.assertEqual(bot.support_username, "@TestSupport")
+
+    def test_old_backup_without_uid_submissions_keeps_live_ones(self):
+        self._seed_uid_submissions()
+        data = bot.build_backup_data()
+        del data["uid_submissions"]
+        bot.restore_from_dict(data)
+        with sqlite3.connect(self._tmp_db) as conn:
+            n = conn.execute("SELECT COUNT(*) FROM uid_submissions").fetchone()[0]
+        self.assertEqual(n, 2)

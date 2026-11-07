@@ -243,6 +243,20 @@ full name with its premium emoji.
 Note: Render's free disk is ephemeral, so `bot_data.db` does not survive a
 redeploy/restart. The bot sends a JSON auto-backup to root admins every
 6 hours — use Backup/Restore in the bot to bring users and settings back.
+**Safe update workflow:** before any update, take a manual Backup from
+the bot (it sends `backup.json`); after the deploy, reply to that file
+with `/restore` (or Restore in the admin panel). The backup covers
+users (tracked/blocked/banned + join dates + meta), settings, auto-replies,
+custom buttons with all their messages, and UID submissions
+(`uid_submissions` was missing from backups before 2026-11-07 and is
+now included via the shared `build_backup_data()`); restore also
+persists settings to the settings table so they survive a restart.
+Old backups without a section still restore fine — restore only touches
+a section when its key is present. Verified 2026-11-07: the user's
+4884-user backup file restores 4884 users + 1 admin. Note the old file
+has no custom buttons and no UID submissions (it pre-dates both), and
+its `button_forwards` (hack/prediction) are dead — that system was
+removed, so those entries are ignored on restore.
 
 Source: transferred from `mishbahgamingofficial-ui/Arsh_admin` (only the
 necessary bot files — `index.html` and the Pages workflow were left out).

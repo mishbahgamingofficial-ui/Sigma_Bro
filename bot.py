@@ -1388,6 +1388,59 @@ def increment_click(key: str):
     set_setting("click_stats", json.dumps(click_stats))
 
 
+def list_uid_submissions() -> list[dict]:
+    """All UID verify submissions, oldest first (for backups)."""
+    try:
+        with sqlite3.connect(str(DB_PATH)) as conn:
+            rows = conn.execute(
+                "SELECT telegram_id, uid, status, created_at "
+                "FROM uid_submissions ORDER BY id"
+            ).fetchall()
+    except Exception:
+        return []
+    return [
+        {
+            "telegram_id": int(tg),
+            "uid": str(uid),
+            "status": str(st or "pending"),
+            "created_at": str(ca),
+        }
+        for tg, uid, st, ca in rows
+    ]
+
+
+def build_backup_data() -> dict:
+    """The full backup dict — manual backup and the 6h auto backup
+    share this, so nothing backed up in one place is missing in the
+    other. Covers users, settings, auto-replies, custom buttons
+    (with all their messages) AND uid_submissions: a UID a user
+    submitted for verification must survive an update exactly like
+    everything else. Old backups without a key still restore fine —
+    restore only touches a section when its key is present."""
+    db_admins = [a for a in ADMIN_IDS if a not in ROOT_ADMINS]
+    return {
+        "tracked": tracked_users,
+        "blocked": list(blocked_users),
+        "banned": list(banned_users),
+        "join_dates": user_join_dates,
+        "user_meta": {str(k): v for k, v in user_meta.items()},
+        "messages": {str(k): v for k, v in saved_messages.items()},
+        "welcome": welcome_enabled,
+        "animations_enabled": animations_enabled,
+        "maintenance_mode": maintenance_mode,
+        "anim_style": anim_style,
+        "user_menu_text": user_menu_text,
+        "support_username": support_username,
+        "force_channel": json.dumps(force_channels),
+        "banner_config": banner_config,
+        "click_stats": click_stats,
+        "auto_replies": auto_replies,
+        "custom_buttons": list_custom_buttons(),
+        "uid_submissions": list_uid_submissions(),
+        "db_admins": db_admins,
+    }
+
+
 # ------------------ CUSTOM MESSAGE BUTTONS ------------------
 # NEW system (2026-11-07): admin-created inline MESSAGE buttons.
 # Tapping one shows that button's own stored text to the user —
@@ -2911,27 +2964,7 @@ async def backup_btn(event):
     ]
     b_msg = await play_animation(event, b_frames)
 
-    db_admins = [a for a in ADMIN_IDS if a not in ROOT_ADMINS]
-    data = {
-        "tracked": tracked_users,
-        "blocked": list(blocked_users),
-        "banned": list(banned_users),
-        "join_dates": user_join_dates,
-        "user_meta": {str(k): v for k, v in user_meta.items()},
-        "messages": {str(k): v for k, v in saved_messages.items()},
-        "welcome": welcome_enabled,
-        "animations_enabled": animations_enabled,
-        "maintenance_mode": maintenance_mode,
-        "anim_style": anim_style,
-        "user_menu_text": user_menu_text,
-        "support_username": support_username,
-        "force_channel": json.dumps(force_channels),
-        "banner_config": banner_config,
-        "click_stats": click_stats,
-        "auto_replies": auto_replies,
-        "custom_buttons": list_custom_buttons(),
-        "db_admins": db_admins,
-    }
+    data = build_backup_data()
     file = "backup.json"
     with open(file, "w") as f:
         json.dump(data, f)
@@ -5036,6 +5069,29 @@ def restore_from_dict(data: dict):
                     }
                 except Exception:
                     continue
+        # UID submissions: only touch them when the backup actually
+        # has them — old backups (like the user's 4884-user file)
+        # pre-date UID verify and must still restore fine.
+        restored_subs = data.get("uid_submissions")
+        if restored_subs is not None:
+            conn.execute("DELETE FROM uid_submissions")
+            for s in restored_subs:
+                if not isinstance(s, dict):
+                    continue
+                try:
+                    conn.execute(
+                        "INSERT INTO uid_submissions "
+                        "(telegram_id, uid, status, created_at) "
+                        "VALUES (?,?,?,?)",
+                        (
+                            int(s["telegram_id"]),
+                            str(s["uid"]),
+                            str(s.get("status") or "pending"),
+                            str(s.get("created_at") or ""),
+                        ),
+                    )
+                except (KeyError, TypeError, ValueError):
+                    continue
         for admin_id in db_admins:
             conn.execute(
                 "INSERT OR IGNORE INTO admins (user_id) VALUES (?)", (admin_id,)
@@ -5206,26 +5262,7 @@ async def periodic_backup():
         await asyncio.sleep(6 * 3600)
         try:
             db_admins = [a for a in ADMIN_IDS if a not in ROOT_ADMINS]
-            data = {
-                "tracked": tracked_users,
-                "blocked": list(blocked_users),
-                "banned": list(banned_users),
-                "join_dates": user_join_dates,
-                "user_meta": {str(k): v for k, v in user_meta.items()},
-                "messages": {str(k): v for k, v in saved_messages.items()},
-                "welcome": welcome_enabled,
-                "animations_enabled": animations_enabled,
-                "maintenance_mode": maintenance_mode,
-                "anim_style": anim_style,
-                "user_menu_text": user_menu_text,
-                "support_username": support_username,
-                "force_channel": json.dumps(force_channels),
-                "banner_config": banner_config,
-                "click_stats": click_stats,
-                "auto_replies": auto_replies,
-                "custom_buttons": list_custom_buttons(),
-                "db_admins": db_admins,
-            }
+            data = build_backup_data()
             file = "auto_backup.json"
             with open(file, "w") as f:
                 json.dump(data, f)
