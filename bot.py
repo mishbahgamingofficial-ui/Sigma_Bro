@@ -1336,12 +1336,24 @@ DB_PATH = Path("bot_data.db")
 #   every call site borrows one per operation, so without a pool
 #   each tiny query would pay a fresh TCP + auth round trip to
 #   Hostinger (Render -> Hostinger is a network hop; measured
-#   ~0.5s RTT from this VM, ~1.8s per fresh connection). The pool
-#   keeps connections warm; pool_reset_session is OFF because the
-#   reset costs an extra ~1.5s per borrow on this link and the code
-#   never leaves session state behind (every `with` block commits
-#   or rolls back). A stale connection (server-side wait_timeout)
-#   is detected and retried once.
+#   ~0.3-0.65s RTT from this VM, ~1.8s per fresh connection). The
+#   pool keeps connections warm; pool_reset_session is OFF because
+#   the reset costs an extra ~1.5s per borrow on this link and the
+#   code never leaves session state behind. Pool size 2 is already
+#   spare: all DB access runs on the single-threaded asyncio event
+#   loop, so at most one connection is ever borrowed at a time.
+# - autocommit=True (perf, 2026-11-07): each statement costs a full
+#   round trip, and an explicit COMMIT would cost another one, so
+#   the pool commits nothing itself — see _mysql_config.
+# - Hostinger's MariaDB kills idle sessions after wait_timeout=20s,
+#   so each pooled connection gets SET SESSION wait_timeout=28800
+#   once (see _configure_mysql_session); without it the first tap
+#   after any >20s gap paid a gone-away reconnect (~2-3s). A stale
+#   connection is still detected and retried once as a backstop.
+# - Cursors are built directly on the underlying connection (see
+#   _new_mysql_cursor): connection.cursor() pings once per cursor,
+#   and this wrapper makes a cursor per execute(), so every
+#   statement used to pay 2 round trips (ping + query).
 # - All id/hash columns are BIGINT in MySQL: Telegram ids and
 #   access_hashes exceed 32-bit INT. TEXT stays TEXT (utf8mb4, so
 #   emoji / premium-emoji text stores correctly). The only columns
@@ -1450,6 +1462,10 @@ _MYSQL_DDL = {
 }
 
 _MYSQL_POOL = None
+# Autocommit mode of the live pool (recorded at creation; see
+# _MySQLConnection.__exit__ — the connector's .autocommit property
+# costs a round trip to read, so it is never read per block).
+_MYSQL_POOL_AUTOCOMMIT = None
 
 
 def mysql_enabled() -> bool:
@@ -1471,7 +1487,20 @@ def _mysql_config() -> dict:
         "password": os.environ.get("MYSQL_PASSWORD", ""),
         "charset": "utf8mb4",
         "collation": "utf8mb4_unicode_ci",
-        "autocommit": False,
+        # autocommit=True (perf, 2026-11-07): every statement to
+        # Hostinger costs a full network round trip (~0.3-0.65s from
+        # Render/this VM), and an explicit COMMIT is another round
+        # trip. With autocommit each statement is durable on its own
+        # round trip, so the `with`-block commit disappears entirely
+        # (see _MySQLConnection.__exit__: it skips commit/rollback
+        # when the connection is in autocommit mode). Cost: a block
+        # with several writes is no longer all-or-nothing — each
+        # statement commits on its own. Only two blocks write more
+        # than one statement (delete_custom_button's two DELETEs;
+        # restore_from_dict's wipe+load, which is re-runnable and
+        # verified afterwards), and every single statement stays
+        # atomic either way.
+        "autocommit": True,
         # 30s: the VM -> Hostinger link stalls occasionally (a 10s
         # timeout tripped during pool creation in testing).
         "connection_timeout": 30,
@@ -1479,7 +1508,7 @@ def _mysql_config() -> dict:
 
 
 def _get_mysql_pool():
-    global _MYSQL_POOL
+    global _MYSQL_POOL, _MYSQL_POOL_AUTOCOMMIT
     if _MYSQL_POOL is None:
         import mysql.connector.pooling as _pooling
 
@@ -1489,14 +1518,19 @@ def _get_mysql_pool():
             pool_reset_session=False,
             **_mysql_config(),
         )
+        _MYSQL_POOL_AUTOCOMMIT = bool(_mysql_config().get("autocommit", False))
     return _MYSQL_POOL
 
 
 def _reset_mysql_pool() -> None:
     """Drop the cached pool (tests only — forces a fresh pool, e.g.
     after the MYSQL_* env vars change)."""
-    global _MYSQL_POOL
+    global _MYSQL_POOL, _MYSQL_POOL_AUTOCOMMIT
     _MYSQL_POOL = None
+    _MYSQL_POOL_AUTOCOMMIT = None
+    # ids of underlying connections may be reused after the old pool
+    # is garbage-collected; forget which ones got the long timeout.
+    _MYSQL_SESSION_CONFIGURED.clear()
 
 
 def _translate_sql(sql: str) -> str:
@@ -1532,6 +1566,30 @@ def _translate_sql(sql: str) -> str:
     return "".join(out)
 
 
+def _new_mysql_cursor(cnx):
+    """Create a cursor on a (possibly pooled) connection WITHOUT the
+    extra round trip that connection.cursor() costs.
+
+    mysql-connector's connection.cursor() calls is_connected() first,
+    which sends COM_PING — one full RTT per cursor. This wrapper
+    makes a cursor per execute(), so every statement paid 2 RTTs
+    (ping + query). Constructing MySQLCursor directly on the
+    underlying connection is exactly what the factory returns for
+    the default (non-buffered, non-raw) options, and the cursor's
+    own execute() does no liveness check — a dead connection fails
+    at execute() and is already covered by the gone-away retry.
+    Only used for the pure-Python connection class; anything else
+    (e.g. the C extension) falls back to the factory.
+    """
+    from mysql.connector.connection import MySQLConnection as _PureCnx
+    from mysql.connector.cursor import MySQLCursor as _PureCur
+
+    underlying = getattr(cnx, "_cnx", None) or cnx
+    if isinstance(underlying, _PureCnx):
+        return _PureCur(underlying)
+    return cnx.cursor()
+
+
 class _MySQLCursor:
     """mysql-connector cursor with the sqlite3-cursor API the code
     uses: execute / executemany / fetchone / fetchall / lastrowid.
@@ -1544,7 +1602,7 @@ class _MySQLCursor:
 
     def __init__(self, conn):
         self._conn = conn  # _MySQLConnection
-        self._cur = conn._cnx.cursor()
+        self._cur = _new_mysql_cursor(conn._cnx)
 
     def _reconnect(self):
         try:
@@ -1552,7 +1610,7 @@ class _MySQLCursor:
         except Exception:
             pass
         self._conn._reacquire()
-        self._cur = self._conn._cnx.cursor()
+        self._cur = _new_mysql_cursor(self._conn._cnx)
 
     def execute(self, sql, params=None):
         import mysql.connector as _mc
@@ -1606,15 +1664,53 @@ class _MySQLCursor:
         self._cur.close()
 
 
+# Physical pooled connections already given a long session
+# wait_timeout (see _MySQLConnection._configure_session), by
+# id() of the underlying mysql-connector connection object.
+_MYSQL_SESSION_CONFIGURED: set = set()
+
+
+def _configure_mysql_session(cnx) -> None:
+    """Give one physical pooled connection a long idle timeout, once.
+    Hostinger's MariaDB kills idle sessions after wait_timeout=20s,
+    so without this every first tap after a >20s gap paid a
+    gone-away reconnect (~2-3s). 8h covers an overnight gap; the
+    server-side default is 20s, the session value is per-connection
+    and needs no privilege. Best-effort: if the SET ever fails, the
+    existing gone-away retry still covers the tap.
+    NOTE: the pool hands out a FRESH PooledMySQLConnection wrapper on
+    every borrow, so id() must be taken on the physical connection
+    underneath it (cnx._cnx) — id() of the wrapper changes on every
+    borrow and would run the SET every single time."""
+    try:
+        underlying = getattr(cnx, "_cnx", None) or cnx
+        if id(underlying) in _MYSQL_SESSION_CONFIGURED:
+            return
+        cur = _new_mysql_cursor(cnx)
+        try:
+            cur.execute("SET SESSION wait_timeout = 28800")
+        finally:
+            cur.close()
+        _MYSQL_SESSION_CONFIGURED.add(id(underlying))
+    except Exception:
+        pass
+
+
 class _MySQLConnection:
     """Pooled MySQL connection with the sqlite3-connection API the
     code uses: execute / cursor / executescript / commit / rollback /
-    close, and the `with` protocol (commit on clean exit, rollback on
-    exception — same as sqlite3). Closing returns the connection to
-    the pool instead of dropping the TCP session."""
+    close, and the `with` protocol. The pool runs in autocommit mode
+    (see _mysql_config), so `__exit__` does NOT send a COMMIT — that
+    would cost a whole network round trip per block for nothing
+    (mysql-connector's commit() sends COMMIT even in autocommit
+    mode, measured ~1 RTT). In SQLite mode the returned object is a
+    plain sqlite3 connection, whose own `__exit__` still commits as
+    before. Closing returns the connection to the pool instead of
+    dropping the TCP session."""
 
     def __init__(self, cnx):
         self._cnx = cnx
+        _configure_mysql_session(cnx)
 
     def _reacquire(self):
         try:
@@ -1622,6 +1718,7 @@ class _MySQLConnection:
         except Exception:
             pass
         self._cnx = _get_mysql_pool().get_connection()
+        _configure_mysql_session(self._cnx)
 
     def cursor(self):
         return _MySQLCursor(self)
@@ -1654,11 +1751,21 @@ class _MySQLConnection:
         return self
 
     def __exit__(self, exc_type, exc, tb):
+        # Autocommit mode: every statement is already durable, so a
+        # COMMIT/ROLLBACK here would be a wasted network round trip
+        # (measured ~1 RTT each). Only commit/rollback when the pool
+        # is NOT in autocommit mode (currently never, but the guard
+        # keeps the wrapper correct if the config ever changes).
+        # NOTE: do NOT read self._cnx.autocommit here — that property
+        # runs SELECT @@session.autocommit, i.e. a round trip of its
+        # own, which would cost exactly what skipping the COMMIT
+        # saves. The pool's mode is recorded at creation instead.
         try:
-            if exc_type is None:
-                self._cnx.commit()
-            else:
-                self._cnx.rollback()
+            if not _MYSQL_POOL_AUTOCOMMIT:
+                if exc_type is None:
+                    self._cnx.commit()
+                else:
+                    self._cnx.rollback()
         finally:
             self._cnx.close()
         return False
@@ -3330,6 +3437,48 @@ def record_button_tap(btn_id: int, user_id: int, user_name: str = "", when=None)
         return True
     except Exception:
         return False
+
+
+def record_button_click(btn_id: int, user_id: int, user_name: str = "", when=None) -> bool:
+    """Count one tap AND record its analytics event in a single DB
+    block (perf, 2026-11-07): the tap handler used to call
+    increment_button_clicks() then record_button_tap(), two separate
+    `with get_connection()` blocks — two borrows and (before
+    autocommit) two commits, ~2x the round trips for one tap. The
+    two writes stay independent best-effort, exactly as before: a
+    failed counter update must not drop the event, and vice versa.
+    Returns True when the event row was recorded. Never raises.
+    The two older helpers stay for tests/other callers."""
+    btn = custom_buttons.get(btn_id)
+    if when is None:
+        when = datetime.now(timezone.utc)
+    elif when.tzinfo is None:
+        when = when.replace(tzinfo=timezone.utc)
+    recorded = False
+    if btn is not None:
+        btn["clicks"] = int(btn.get("clicks") or 0) + 1
+    try:
+        with get_connection() as conn:
+            if btn is not None:
+                try:
+                    conn.execute(
+                        "UPDATE custom_buttons SET clicks=? WHERE id=?",
+                        (btn["clicks"], btn_id),
+                    )
+                except Exception:
+                    pass
+            try:
+                conn.execute(
+                    "INSERT INTO button_click_events "
+                    "(button_id, user_id, user_name, clicked_at) VALUES (?,?,?,?)",
+                    (int(btn_id), int(user_id), str(user_name or ""), _utc_iso(when)),
+                )
+                recorded = True
+            except Exception:
+                pass
+    except Exception:
+        pass
+    return recorded
 
 
 def _ist_window_bounds(now_utc: datetime) -> tuple[str, str]:
@@ -5028,11 +5177,10 @@ async def custom_button_tap(event):
             alert=True,
         )
     await event.answer()
-    increment_button_clicks(btn_id)
-    # Analytics: record the tap event (button, user, time) as well
-    # as the total counter. Never breaks the tap — the record is
-    # best-effort and the sender name is only used in the admin-only
-    # detail view.
+    # One DB block for the whole tap: the total counter AND the
+    # analytics event (button, user, time). Best-effort — a failed
+    # count/record never breaks the tap; the sender name is only
+    # used in the admin-only detail view.
     sender_name = ""
     _get_sender = getattr(event, "get_sender", None)
     if callable(_get_sender):
@@ -5041,7 +5189,7 @@ async def custom_button_tap(event):
             sender_name = getattr(_sender, "first_name", "") or ""
         except Exception:
             sender_name = ""
-    record_button_tap(btn_id, event.sender_id, sender_name)
+    record_button_click(btn_id, event.sender_id, sender_name)
     # Same rendering path as the creation preview, per message: the
     # button's stored entities (the admin's original premium emojis)
     # + the 261-map for plain Unicode emojis, originals winning on

@@ -90,6 +90,72 @@ class TestTranslator(unittest.TestCase):
         sql = "SELECT COUNT(*) FROM users"
         self.assertEqual(bot._translate_sql(sql), sql)
 
+    def test_exit_skips_commit_in_autocommit_mode(self):
+        # Perf (2026-11-07): __exit__ must not send COMMIT/ROLLBACK
+        # when the pool is in autocommit mode (measured ~1 RTT each).
+        # The guard reads the pool's recorded mode flag — NOT the
+        # connection's .autocommit property, which itself runs
+        # SELECT @@session.autocommit (a round trip of its own).
+        # Pure unit test on a stub connection — no server round trip.
+        class _StubCnx:
+            def __init__(self):
+                self.commits = 0
+                self.rollbacks = 0
+                self.closed = 0
+
+            def cursor(self):
+                class _Cur:
+                    def execute(self, *a, **k):
+                        pass
+
+                    def close(self):
+                        pass
+
+                return _Cur()
+
+            def commit(self):
+                self.commits += 1
+
+            def rollback(self):
+                self.rollbacks += 1
+
+            def close(self):
+                self.closed += 1
+
+        old_flag = bot._MYSQL_POOL_AUTOCOMMIT
+        try:
+            bot._MYSQL_POOL_AUTOCOMMIT = True
+            stub = _StubCnx()
+            bot._MYSQL_SESSION_CONFIGURED.add(id(stub))  # skip the SET
+            try:
+                wrapped = bot._MySQLConnection(stub)
+                wrapped.__exit__(None, None, None)
+                self.assertEqual(
+                    (stub.commits, stub.rollbacks, stub.closed), (0, 0, 1)
+                )
+                wrapped2 = bot._MySQLConnection(stub)
+                wrapped2.__exit__(ValueError, ValueError(), None)
+                self.assertEqual(
+                    (stub.commits, stub.rollbacks, stub.closed), (0, 0, 2)
+                )
+            finally:
+                bot._MYSQL_SESSION_CONFIGURED.discard(id(stub))
+
+            bot._MYSQL_POOL_AUTOCOMMIT = False
+            stub2 = _StubCnx()
+            bot._MYSQL_SESSION_CONFIGURED.add(id(stub2))
+            try:
+                wrapped3 = bot._MySQLConnection(stub2)
+                wrapped3.__exit__(None, None, None)
+                self.assertEqual((stub2.commits, stub2.rollbacks), (1, 0))
+                wrapped4 = bot._MySQLConnection(stub2)
+                wrapped4.__exit__(ValueError, ValueError(), None)
+                self.assertEqual((stub2.commits, stub2.rollbacks), (1, 1))
+            finally:
+                bot._MYSQL_SESSION_CONFIGURED.discard(id(stub2))
+        finally:
+            bot._MYSQL_POOL_AUTOCOMMIT = old_flag
+
 
 @unittest.skipUnless(MYSQL_MODE, "MySQL mode not enabled (SIGMA_TEST_MYSQL=1 + MYSQL_*)")
 class TestMySQLCore(unittest.TestCase):
@@ -153,6 +219,118 @@ class TestMySQLCore(unittest.TestCase):
                 "SELECT text FROM custom_buttons WHERE id=?", (bid,)
             ).fetchone()[0]
         self.assertEqual(txt, "hello 🌸 ghost 👻")
+
+    def test_combined_record_button_click(self):
+        # Perf (2026-11-07): one tap = one DB block (counter UPDATE +
+        # event INSERT), not two. The combined helper must do exactly
+        # what the two old helpers did, together.
+        bid = bot.create_custom_button("Tap 🌸", "tap me", "blue", 111)
+        self.assertTrue(bot.record_button_click(bid, 999, "Tester 🫶"))
+        self.assertEqual(bot.custom_buttons[bid]["clicks"], 1)
+        self.assertTrue(bot.record_button_click(bid, 1000, "Second"))
+        self.assertEqual(bot.custom_buttons[bid]["clicks"], 2)
+        ana = bot.get_button_analytics()
+        self.assertEqual(ana["total_all"], 2)
+        row = next(r for r in ana["buttons"] if r["id"] == bid)
+        self.assertEqual(row["total"], 2)
+        self.assertEqual(row["unique_users"], 2)
+
+    def test_session_wait_timeout_long(self):
+        # Perf (2026-11-07): Hostinger kills idle sessions after 20s,
+        # so each pooled connection gets SET SESSION wait_timeout=28800
+        # once. Both pool slots must carry the long timeout — and the
+        # SET must run once per PHYSICAL connection, not once per
+        # borrow (the pool hands out a fresh wrapper every time, so
+        # tracking the wrapper's id would re-run it on every block).
+        seen = set()
+        held = []
+        try:
+            for _ in range(2):
+                conn = bot.get_connection()
+                held.append(conn)
+                val = conn.execute(
+                    "SELECT @@session.wait_timeout"
+                ).fetchone()[0]
+                seen.add(int(val))
+        finally:
+            for conn in held:
+                conn.close()
+        self.assertEqual(seen, {28800})
+        self.assertLessEqual(len(bot._MYSQL_SESSION_CONFIGURED), 2)
+
+    def test_cursor_creation_sends_no_ping(self):
+        # Perf (2026-11-07): connection.cursor() calls is_connected(),
+        # which sends COM_PING — 1 RTT per cursor, and this wrapper
+        # makes a cursor per execute(), so every statement paid 2
+        # RTTs (ping + query). Cursors are now built directly on the
+        # underlying connection (see _new_mysql_cursor). MariaDB has
+        # no Com_ping status variable, so count cmd_ping calls on the
+        # client instead: one `with` block with one SELECT must ping
+        # exactly once (the pool borrow). Only applies to the
+        # pure-Python connector; the C extension takes the factory
+        # path in _new_mysql_cursor and would ping per cursor.
+        import mysql.connector.connection as _mc_conn
+
+        probe = bot.get_connection()
+        try:
+            if not isinstance(
+                getattr(probe._cnx, "_cnx", None), _mc_conn.MySQLConnection
+            ):
+                self.skipTest("pure-Python connector only")
+        finally:
+            probe.close()
+
+        pings = []
+        orig_ping = _mc_conn.MySQLConnection.cmd_ping
+
+        def _counting(self, *args, **kwargs):
+            pings.append(1)
+            return orig_ping(self, *args, **kwargs)
+
+        _mc_conn.MySQLConnection.cmd_ping = _counting
+        try:
+            with bot.get_connection() as conn:
+                conn.execute("SELECT 1").fetchone()
+        finally:
+            _mc_conn.MySQLConnection.cmd_ping = orig_ping
+        self.assertEqual(pings, [1])
+
+    def test_no_explicit_commit_on_block_exit(self):
+        # Perf (2026-11-07): the pool runs in autocommit mode, so a
+        # `with` block must NOT send COMMIT on exit — that was a whole
+        # wasted round trip per block. Com_commit is per-session; the
+        # pool is FIFO with size 2, so borrowing twice cycles back to
+        # the same physical connection.
+        def _com_commit(conn):
+            return int(
+                conn.execute(
+                    "SHOW SESSION STATUS LIKE 'Com_commit'"
+                ).fetchone()[1]
+            )
+
+        conn = bot.get_connection()
+        before = _com_commit(conn)
+        conn.__enter__()
+        conn.execute(
+            "INSERT OR REPLACE INTO settings (`key`, value) "
+            "VALUES ('perf_probe','1')"
+        )
+        conn.__exit__(None, None, None)  # returns conn to the pool
+        # The other pooled connection must already see the row:
+        # autocommit persisted it without any explicit COMMIT.
+        other = bot.get_connection()
+        row = other.execute(
+            "SELECT value FROM settings WHERE `key`='perf_probe'"
+        ).fetchone()
+        self.assertEqual(row[0], "1")
+        # Cycle back to the first session: its Com_commit must be
+        # unchanged — the write block sent no COMMIT.
+        again = bot.get_connection()
+        try:
+            self.assertEqual(_com_commit(again), before)
+        finally:
+            other.close()
+            again.close()
 
     def test_ticket_flow(self):
         ticket, created = bot.create_ticket(555)
