@@ -2794,3 +2794,213 @@ class TestSupportTicketsHandlers(unittest.IsolatedAsyncioTestCase):
             b.type.data == f"adm_ticket_{ticket['id']}".encode()
             for row in replies[0][2]["buttons"] for b in row
         ))
+
+
+class TestAdminDesignSystem(unittest.TestCase):
+    """Full admin panel UI upgrade (2026-11-07): one slim design
+    system — admin_header / admin_section / admin_empty — applied to
+    every admin screen. UI-only: every callback, command and flow is
+    unchanged, and no old ASCII box survives in an admin payload."""
+
+    OLD_BOX_CHARS = ("╭", "╮", "╰", "╯", "┏", "┓", "┗", "┛", "┃", "┆", "✦", "━━━")
+
+    def setUp(self):
+        self._old_db_path = bot.DB_PATH
+        self._tmp_db = os.path.join(
+            tempfile.mkdtemp(prefix="sigma_bro_adminui_"), "bot_data.db"
+        )
+        bot.DB_PATH = type(bot.DB_PATH)(self._tmp_db)
+        bot.custom_buttons.clear()
+        bot.tracked_users.clear()
+        bot.user_chat_state.clear()
+        bot.init_db()
+
+    def tearDown(self):
+        bot.custom_buttons.clear()
+        bot.tracked_users.clear()
+        bot.user_chat_state.clear()
+        bot.DB_PATH = self._old_db_path
+        try:
+            os.remove(self._tmp_db)
+        except OSError:
+            pass
+
+    def assertNoOldBoxes(self, text, where=""):
+        for ch in self.OLD_BOX_CHARS:
+            self.assertNotIn(ch, text, f"{where}: old box char {ch!r}")
+
+    # --- The design-system helpers themselves ---
+
+    def test_admin_header_is_slim(self):
+        head = bot.admin_header("👑 ROYAL VIP ADMIN CONSOLE", "ZERO-SLASH v4.0")
+        self.assertIn("ROYAL VIP ADMIN CONSOLE", head)
+        self.assertIn("ZERO-SLASH v4.0", head)
+        self.assertIn(bot.ADMIN_RULE, head)
+        self.assertNoOldBoxes(head, "admin_header")
+
+    def test_admin_header_without_subtitle(self):
+        head = bot.admin_header("TICKETS")
+        self.assertIn("TICKETS", head)
+        self.assertIn(bot.ADMIN_RULE, head)
+
+    def test_admin_section_renders_bullet_rows(self):
+        sec = bot.admin_section("👥 AUDIENCE", ["Peers — `4`", "VIPs — `1`"])
+        self.assertIn("**👥 AUDIENCE**", sec)
+        self.assertIn("• Peers — `4`", sec)
+        self.assertIn("• VIPs — `1`", sec)
+
+    def test_admin_empty(self):
+        self.assertEqual(bot.admin_empty("Abhi koi ticket nahi hai."),
+                         "📭 *Abhi koi ticket nahi hai.*")
+
+    # --- Hub: grouped, callbacks unchanged ---
+
+    def test_hub_grouping_and_unchanged_callbacks(self):
+        hub = bot.get_admin_inline_hub()
+        datas = [b.type.data for row in hub for b in row]
+        self.assertEqual(
+            sorted(datas),
+            sorted([
+                b"adm_refresh_stats", b"adm_open_bc",
+                b"adm_open_theme", b"adm_open_mb",
+                b"adm_open_cb", b"adm_cb_create",
+                b"adm_open_tickets", b"adm_open_ar",
+                b"adm_open_fj", b"adm_mb_preview",
+                b"adm_toggle_maint_inline",
+            ]),
+        )
+        labels = [[b.text for b in row] for row in hub]
+        # Section order: Analytics, Content, Support, System.
+        self.assertEqual(labels[0], ["Live Analytics", "Broadcast Hub"])
+        self.assertEqual(labels[1], ["Theme Studio", "Menu & Banner"])
+        self.assertEqual(labels[2], ["Manage Buttons", "Create Button"])
+        self.assertEqual(labels[3], ["Tickets", "Auto-Replies"])
+        self.assertEqual(labels[4], ["Force Join", "User Preview"])
+        self.assertEqual(len(labels[5]), 1)
+        self.assertTrue(labels[5][0].startswith("Maintenance:"))
+
+    def test_home_text_has_live_card_and_section_map(self):
+        text = bot.build_admin_home_text()
+        self.assertIn("ROYAL VIP ADMIN CONSOLE", text)
+        self.assertIn("**📡 LIVE**", text)
+        self.assertIn("Peers —", text)
+        self.assertIn("**🧭 CONSOLE**", text)
+        for section in ("Analytics", "Content", "Support", "System"):
+            self.assertIn(section, text)
+        self.assertNoOldBoxes(text, "admin home")
+
+    # --- Payload screens: sections, no old boxes ---
+
+    def test_stats_payload_sections(self):
+        text, btns = bot.build_stats_payload()
+        self.assertIn("EXECUTIVE ANALYTICS", text)
+        self.assertIn("**👥 AUDIENCE & HEALTH**", text)
+        self.assertIn("**🎯 MODULE ENGAGEMENT", text)
+        self.assertIn("**⚙️ ENGINE CONFIG**", text)
+        self.assertIn("▰", text)  # gold health bar kept
+        self.assertTrue(any(
+            b.type.data == b"adm_refresh_stats" for row in btns for b in row
+        ))
+        self.assertNoOldBoxes(text, "stats")
+
+    def test_other_payloads_are_slim(self):
+        payloads = {
+            "theme": bot.build_theme_studio_payload()[0],
+            "broadcast": bot.build_broadcast_hub_payload()[0],
+            "menu_banner": bot.build_menu_banner_payload()[0],
+            "force_join": bot.build_force_join_payload()[0],
+            "auto_replies": bot.build_auto_replies_payload()[0],
+        }
+        for name, text in payloads.items():
+            self.assertNoOldBoxes(text, name)
+        self.assertIn("Active Motion Theme", payloads["theme"])
+        self.assertIn("TARGET TELEMETRY", payloads["broadcast"])
+        self.assertIn("CURRENT BRANDING", payloads["menu_banner"])
+        self.assertIn("Active Channels", payloads["force_join"])
+        self.assertIn("Active Trigger Rules", payloads["auto_replies"])
+
+    # --- Tickets: new format, same callbacks ---
+
+    def test_tickets_payload_new_format(self):
+        ticket, _ = bot.create_ticket(999)
+        text, btns = bot.build_tickets_payload()
+        self.assertIn("SUPPORT TICKETS", text)
+        self.assertIn("**Open** — `1`", text)
+        self.assertIn(f"• `#{ticket['id']}` — `999`", text)
+        self.assertTrue(any(
+            b.type.data == f"adm_ticket_{ticket['id']}".encode()
+            for row in btns for b in row
+        ))
+        self.assertNoOldBoxes(text, "tickets list")
+
+    def test_tickets_payload_empty_state(self):
+        text, btns = bot.build_tickets_payload()
+        self.assertIn("Abhi koi ticket nahi hai.", text)
+        self.assertEqual(btns, [bot.HOME_BACK_ROW])
+
+    def test_ticket_detail_new_format(self):
+        ticket, _ = bot.create_ticket(999)
+        bot.add_ticket_message(ticket["id"], "user", "hello admin")
+        text, btns = bot.build_ticket_detail_payload(ticket["id"])
+        self.assertIn("TICKET #1", text)
+        self.assertIn("`#1`", text)
+        self.assertIn("hello admin", text)
+        self.assertTrue(any(
+            b.type.data == f"adm_close_ticket_{ticket['id']}".encode()
+            for row in btns for b in row
+        ))
+        self.assertNoOldBoxes(text, "ticket detail")
+
+    # --- Intercept card: slim, still routable ---
+
+    def test_intercept_caption_slim_and_routable(self):
+        ticket, _ = bot.create_ticket(999)
+        caption = bot.build_intercept_caption(
+            "Mishbah", 999, True, False, "help chahiye", ticket
+        )
+        self.assertIn(f"Ticket #{ticket['id']}", caption)
+        self.assertIn("🆔 `999`", caption)
+        self.assertIn("DIAMOND VIP", caption)
+        self.assertIn("help chahiye", caption)
+        self.assertNoOldBoxes(caption, "intercept")
+
+    # --- Custom buttons list + preview: slim, entities intact ---
+
+    def test_custom_buttons_payload_slim_and_empty_state(self):
+        plain, _ents, btns = bot.build_custom_buttons_payload()
+        self.assertIn("CUSTOM MESSAGE BUTTONS", plain)
+        self.assertIn("Abhi koi custom button nahi hai.", plain)
+        self.assertTrue(any(
+            b.type.data == b"adm_cb_create" for row in btns for b in row
+        ))
+        self.assertNoOldBoxes(plain, "custom buttons list")
+
+    def test_preview_header_slim(self):
+        text, _ = bot.preview_custom_button_multi(
+            "Sale", "red", [("first", []), ("second", [])]
+        )
+        self.assertIn("PREVIEW MESSAGE BUTTON", text)
+        self.assertIn("Message 1", text)
+        self.assertIn("Message 2", text)
+        self.assertNoOldBoxes(text, "button preview")
+
+    # --- Sweep: no admin payload uses the old boxes anymore ---
+
+    def test_no_admin_payload_uses_old_boxes(self):
+        ticket, _ = bot.create_ticket(999)
+        texts = [
+            bot.build_admin_home_text(),
+            bot.build_stats_payload()[0],
+            bot.build_theme_studio_payload()[0],
+            bot.build_broadcast_hub_payload()[0],
+            bot.build_menu_banner_payload()[0],
+            bot.build_force_join_payload()[0],
+            bot.build_auto_replies_payload()[0],
+            bot.build_tickets_payload()[0],
+            bot.build_ticket_detail_payload(ticket["id"])[0],
+            bot.build_intercept_caption("A", 999, False, False, "hi", ticket),
+            bot.build_custom_buttons_payload()[0],
+            bot.preview_custom_button_multi("N", "blue", [("x", [])])[0],
+        ]
+        for text in texts:
+            self.assertNoOldBoxes(text, "admin payload sweep")

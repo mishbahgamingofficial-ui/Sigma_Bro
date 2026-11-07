@@ -842,9 +842,9 @@ def preview_custom_button_multi(name: str, colour: str, messages) -> tuple[str, 
     if not msgs:
         msgs = [("", [])]
     header = (
-        f"{ui_header('PREVIEW MESSAGE BUTTON', 'STEP 4/4: CONFIRM')}\n\n"
-        f"🔘 **Button:** `{name}`\n"
-        f"🎨 **Colour:** `{colour}`\n"
+        f"{admin_header('🔘 PREVIEW MESSAGE BUTTON', 'STEP 4/4: CONFIRM')}\n\n"
+        f"**Button** — `{name}`\n"
+        f"**Colour** — `{colour}`\n"
     )
     if len(msgs) == 1:
         header += "💬 **Tap karne par ye message dikhega:**\n"
@@ -988,6 +988,36 @@ def ui_header(title: str, subtitle: str = "PROBOT-X LUXURY SUITE") -> str:
 
 def ui_divider() -> str:
     return "━━━━━━━━━━━━━━━━━━━━━━━"
+
+
+# ------------------ ADMIN CONSOLE DESIGN SYSTEM ------------------
+# ONE look for every admin screen (2026-11-07 admin UI upgrade):
+# slim header, light section labels, bullet key-value rows, thin
+# rules. The old heavy ASCII boxes (╭━━━✦ ... ┏━━━ ... ┗━━━)
+# rendered noisy on phone screens. ui_header() is left untouched —
+# user-facing screens still use it; only admin screens use these.
+ADMIN_RULE = "─────────────────────"
+
+
+def admin_header(title: str, subtitle: str = "") -> str:
+    """Slim admin header: bold title, small subtitle, thin rule."""
+    head = f"**{title}**"
+    if subtitle:
+        head += f"\n*{subtitle}*"
+    return f"{head}\n{ADMIN_RULE}"
+
+
+def admin_section(label: str, rows: list[str]) -> str:
+    """A labelled section of bullet rows, e.g.
+    **👥 AUDIENCE**
+    • Total Peers — `4,884`
+    Rows are pre-formatted strings (label + value)."""
+    return f"**{label}**\n" + "\n".join(f"• {r}" for r in rows)
+
+
+def admin_empty(text: str) -> str:
+    """Standard empty state for admin lists."""
+    return f"📭 *{text}*"
 
 
 def make_bar(pct: int, length: int = 10, style: str = "modern") -> str:
@@ -1634,18 +1664,18 @@ def build_tickets_payload() -> tuple[str, list]:
     tickets = list_tickets()
     open_n = sum(1 for t in tickets if t["status"] == "open")
     text = (
-        f"{ui_header('SUPPORT TICKETS', 'CONTACT SUPPORT')}\n\n"
-        f"🎫 **Open:** `{open_n}` • **Total:** `{len(tickets)}`\n\n"
+        f"{admin_header('🎫 SUPPORT TICKETS', 'CONTACT SUPPORT')}\n\n"
+        f"**Open** — `{open_n}` · **Total** — `{len(tickets)}`\n\n"
     )
     if not tickets:
-        text += "📭 *Abhi koi ticket nahi hai.*"
+        text += admin_empty("Abhi koi ticket nahi hai.")
         return text, [HOME_BACK_ROW]
     lines = []
     btns = []
     for t in tickets:
         mark = "🟢 OPEN" if t["status"] == "open" else "🔴 CLOSED"
         lines.append(
-            f"`#{t['id']}` • **{t['user_id']}** • {mark} • `{t['created_at']}`"
+            f"• `#{t['id']}` — `{t['user_id']}` · {mark} · `{t['created_at']}`"
         )
         btns.append(
             [
@@ -1669,17 +1699,21 @@ def build_ticket_detail_payload(ticket_id: int) -> tuple[str, list]:
     if not ticket:
         return "⚠️ *Ticket nahi mila.*", [HOME_BACK_ROW]
     mark = "🟢 OPEN" if ticket["status"] == "open" else "🔴 CLOSED"
-    text = (
-        f"{ui_header('SUPPORT TICKET', 'TICKET #' + str(ticket['id']))}\n\n"
-        f"🎫 **Ticket:** `#{ticket['id']}` • {mark}\n"
-        f"👤 **User:** `{ticket['user_id']}`\n"
-        f"📅 **Khula:** `{ticket['created_at']}`\n"
-    )
+    rows = [
+        f"Ticket — `#{ticket['id']}` · {mark}",
+        f"User — `{ticket['user_id']}`",
+        f"Khula — `{ticket['created_at']}`",
+    ]
     if ticket["status"] == "closed":
-        text += f"🔒 **Band:** `{ticket['closed_at']}`\n"
+        rows.append(f"Band — `{ticket['closed_at']}`")
+    text = (
+        f"{admin_header('🎫 SUPPORT TICKET', 'TICKET #' + str(ticket['id']))}\n\n"
+        + admin_section("🎫 TICKET", rows)
+        + "\n"
+    )
     msgs = get_ticket_messages(ticket_id)[-10:]
     if msgs:
-        text += "\n💬 **Messages:**\n"
+        text += "\n**💬 Messages:**\n"
         for m in msgs:
             who = "👤 User" if m["sender"] == "user" else "👑 Admin"
             preview = m["text"].replace("\n", " ")
@@ -1687,7 +1721,7 @@ def build_ticket_detail_payload(ticket_id: int) -> tuple[str, list]:
                 preview = preview[:117] + "..."
             text += f"• *{who}:* {preview}\n"
     else:
-        text += "\n📭 *Is ticket me abhi koi message nahi hai.*\n"
+        text += "\n" + admin_empty("Is ticket me abhi koi message nahi hai.") + "\n"
     btns = []
     if ticket["status"] == "open":
         btns.append(
@@ -1740,22 +1774,27 @@ def build_intercept_caption(
 ) -> str:
     """The admin intercept card for a user message — with the ticket
     number in the header so admins always know which ticket it is."""
-    vip_tag = "┃ 🎖 **Tier:** `👑 DIAMOND VIP`\n" if is_vip else ""
-    auto_tag = "┃ 🤖 **AI Status:** `Auto-Replied`\n" if auto_replied else ""
     ticket_line = ""
     if ticket:
         ticket_line = (
             f"🎫 **Ticket #{ticket['id']}** • "
             f"`{ticket['status'].upper()}`\n\n"
         )
+    # NOTE: the `🆔 `id`` line below is load-bearing — an admin
+    # replying to this card is routed back to the user by matching
+    # that exact pattern. Do not reword it.
+    sender_rows = [
+        f"From — [{name}](tg://user?id={user_id})",
+        f"🆔 `{user_id}`",
+    ]
+    if is_vip:
+        sender_rows.append("Tier — `👑 DIAMOND VIP`")
+    if auto_replied:
+        sender_rows.append("AI Status — `Auto-Replied`")
     caption = (
-        f"{ui_header('CONCIERGE INTERCEPT', 'INCOMING USER TRANSMISSION')}\n\n"
+        f"{admin_header('🎧 CONCIERGE INTERCEPT', 'INCOMING USER TRANSMISSION')}\n\n"
         f"{ticket_line}"
-        f"┏━━━ **👤 SENDER DETAILS** ━━━┓\n"
-        f"┃ 🏷 **From:** [{name}](tg://user?id={user_id})\n"
-        f"┃ 🆔 `{user_id}`\n"
-        f"{vip_tag}{auto_tag}"
-        f"┗━━━━━━━━━━━━━━━━━━━━━━━━━┛"
+        + admin_section("👤 SENDER", sender_rows)
     )
     if raw_text:
         caption += f"\n\n💬 **Message:**\n> {raw_text}"
@@ -2087,18 +2126,18 @@ def build_custom_buttons_payload() -> tuple[str, list, list]:
         )
     lines = []
     if not custom_buttons:
-        lines.append("📭 *Abhi koi custom button nahi hai.*")
+        lines.append(admin_empty("Abhi koi custom button nahi hai."))
     else:
         for btn in list_custom_buttons():
             preview = btn["text"].replace("\n", " ")[:40]
             n = len(get_button_messages(btn))
             lines.append(
-                f"• `#{btn['id']}` **{btn['name']}** — `{btn['style']}` • {n} message{'s' if n != 1 else ''}\n"
+                f"• `#{btn['id']}` **{btn['name']}** — `{btn['style']}` · {n} message{'s' if n != 1 else ''}\n"
                 f"  _{preview}{'…' if len(btn['text']) > 40 else ''}_"
             )
     text = (
-        f"{ui_header('CUSTOM MESSAGE BUTTONS', 'ADMIN-CREATED MENU BUTTONS')}\n\n"
-        f"🔘 **Total Buttons:** `{len(custom_buttons)}`\n\n"
+        f"{admin_header('🔘 CUSTOM MESSAGE BUTTONS', 'ADMIN-CREATED MENU BUTTONS')}\n\n"
+        f"**Total Buttons** — `{len(custom_buttons)}`\n\n"
         + "\n".join(lines)
         + "\n\n👇 *Create par tap karo — naam, ek ya zyada message texts aur colour do — "
         "ya kisi button ko delete karne ke liye uske 🗑 button par tap karo.*"
@@ -2473,11 +2512,16 @@ async def submit_uid_handler(request):
         user.get("first_name") or "User"
     )
     text = (
-        f"{ui_header('NEW UID SUBMISSION', 'VERIFY PANEL')}\n\n"
-        f"👤 **From:** [{display}](tg://user?id={tg_id})\n"
-        f"🆔 **Telegram ID:** `{tg_id}`\n"
-        f"🔑 **UID:** `{uid}`\n\n"
-        "👉 *Check this UID and reply to the user.*"
+        f"{admin_header('🔑 NEW UID SUBMISSION', 'VERIFY PANEL')}\n\n"
+        + admin_section(
+            "👤 SUBMISSION",
+            [
+                f"From — [{display}](tg://user?id={tg_id})",
+                f"🆔 `{tg_id}`",
+                f"UID — `{uid}`",
+            ],
+        )
+        + "\n\n👉 *Check this UID and reply to the user.*"
     )
     for admin_id in ADMIN_IDS:
         try:
@@ -2530,27 +2574,35 @@ def get_admin_keyboard():
 
 
 def get_admin_inline_hub():
-    """Interactive Luxury Glass Command Center inline buttons."""
+    """Interactive Luxury Glass Command Center inline buttons.
+    Grouped by section, in the same order as the section map in
+    build_admin_home_text(): Analytics, Content, Support, System.
+    Callback data unchanged — every button does exactly what it did."""
     return [
+        # 📊 Analytics
         [
             ibtn("Live Analytics", data=b"adm_refresh_stats", style="primary", icon=PREMIUM_EMOJI["chart"]),
             ibtn("Broadcast Hub", data=b"adm_open_bc", style="success", icon=PREMIUM_EMOJI["megaphone"]),
         ],
+        # 🎨 Content
         [
             ibtn("Theme Studio", data=b"adm_open_theme", icon=PREMIUM_EMOJI["palette"]),
             ibtn("Menu & Banner", data=b"adm_open_mb", icon=PREMIUM_EMOJI["frame"]),
         ],
         [
-            ibtn("Force Join", data=b"adm_open_fj", icon=PREMIUM_EMOJI["link"]),
-            ibtn("Auto-Replies", data=b"adm_open_ar", icon=PREMIUM_EMOJI["chat"]),
-        ],
-        [
             ibtn("Manage Buttons", data=b"adm_open_cb", style="primary", icon=PREMIUM_EMOJI["label"]),
             ibtn("Create Button", data=b"adm_cb_create", style="success", icon=PREMIUM_EMOJI["plus"]),
         ],
+        # 🎧 Support
         [
             ibtn("Tickets", data=b"adm_open_tickets", style="primary", icon=PREMIUM_EMOJI["chat"]),
+            ibtn("Auto-Replies", data=b"adm_open_ar", icon=PREMIUM_EMOJI["chat"]),
         ],
+        [
+            ibtn("Force Join", data=b"adm_open_fj", icon=PREMIUM_EMOJI["link"]),
+            ibtn("User Preview", data=b"adm_mb_preview", icon=PREMIUM_EMOJI["eye"]),
+        ],
+        # ⚙️ System
         [
             ibtn(
                 f"Maintenance: {'ON' if maintenance_mode else 'OFF'}",
@@ -2558,7 +2610,6 @@ def get_admin_inline_hub():
                 style="danger" if maintenance_mode else "success",
                 icon=PREMIUM_EMOJI["tools"],
             ),
-            ibtn("User Preview", data=b"adm_mb_preview", icon=PREMIUM_EMOJI["eye"]),
         ],
     ]
 
@@ -2567,16 +2618,29 @@ def build_admin_home_text() -> str:
     j_today, _, vip_cnt = get_growth_metrics()
     active_u = len(tracked_users) - len(blocked_users)
     return (
-        f"{ui_header('ROYAL VIP ADMIN CONSOLE', 'ZERO-SLASH EXECUTIVE CONTROL v4.0')}\n\n"
-        f"┏━━━ **📡 LIVE TELEMETRY** ━━━┓\n"
-        f"┃ 🟢 **Uptime:** `{get_uptime()}`\n"
-        f"┃ 👥 **Peers:** `{len(tracked_users)}` (`{active_u}` active | `+{j_today}` today)\n"
-        f"┃ 💎 **VIP Members:** `{vip_cnt}`\n"
-        f"┃ 🎨 **FX Theme:** `{anim_style.upper()}`\n"
-        f"┃ 🔒 **Force Channels:** `{len(force_channels)} active`\n"
-        f"┃ 🛠 **Maintenance:** `{'🔴 ACTIVE' if maintenance_mode else '🟢 NOMINAL'}`\n"
-        f"┗━━━━━━━━━━━━━━━━━━━━━━━━━┛\n\n"
-        f"✨ *Tap any quick-action module below or use your bottom command deck:*"
+        f"{admin_header('👑 ROYAL VIP ADMIN CONSOLE', 'ZERO-SLASH EXECUTIVE CONTROL v4.0')}\n\n"
+        + admin_section(
+            "📡 LIVE",
+            [
+                f"Uptime — `{get_uptime()}`",
+                f"Peers — `{len(tracked_users)}` (`{active_u}` active · `+{j_today}` today)",
+                f"VIP Members — `{vip_cnt}`",
+                f"FX Theme — `{anim_style.upper()}`",
+                f"Force Channels — `{len(force_channels)} active`",
+                f"Maintenance — `{'🔴 ACTIVE' if maintenance_mode else '🟢 NOMINAL'}`",
+            ],
+        )
+        + "\n\n"
+        + admin_section(
+            "🧭 CONSOLE",
+            [
+                "📊 **Analytics** — Live Analytics · Broadcast Hub",
+                "🎨 **Content** — Theme · Menu & Banner · Buttons",
+                "🎧 **Support** — Tickets · Auto-Replies · Force Join",
+                "⚙️ **System** — Maintenance · User Preview",
+            ],
+        )
+        + "\n\n👇 *Tap any module below, ya neeche wala command deck use karo:*"
     )
 
 
@@ -2679,17 +2743,21 @@ async def notify_admins_new_user(user, referred_by: int = 0):
 
     linked_name = f"[{safe_name}](tg://user?id={user.id})"
     username_display = f"@{user.username}" if user.username else "❌ `No Handle`"
-    ref_line = f"┃ 🎁 **Referred By:** `{referred_by}`\n" if referred_by else ""
+    ref_line = f"Referred By — `{referred_by}`" if referred_by else ""
+    identity_rows = [
+        f"Name — {linked_name}",
+        f"Handle — {username_display}",
+        # NOTE: the `🆔 `id`` line is load-bearing — an admin replying
+        # to this card is routed back to the user by matching it.
+        f"🆔 `{user.id}`",
+    ]
+    if ref_line:
+        identity_rows.append(ref_line)
+    identity_rows.append(f"Database Total — `{len(tracked_users)}` peers")
 
     text = (
-        f"{ui_header('NEW VIP PEER DETECTED', 'REAL-TIME ONBOARDING ALERT')}\n\n"
-        f"┏━━━ **👤 USER IDENTITY** ━━━┓\n"
-        f"┃ 🏷 **Name:** {linked_name}\n"
-        f"┃ 🔗 **Handle:** {username_display}\n"
-        f"┃ 🆔 **UID:** `{user.id}`\n"
-        f"{ref_line}"
-        f"┃ 📊 **Database Total:** `{len(tracked_users)}` peers\n"
-        f"┗━━━━━━━━━━━━━━━━━━━━━━━┛"
+        f"{admin_header('💎 NEW VIP PEER DETECTED', 'REAL-TIME ONBOARDING ALERT')}\n\n"
+        + admin_section("👤 USER IDENTITY", identity_rows)
     )
     btns = [
         [
@@ -2914,17 +2982,15 @@ async def start(event):
     if event.sender_id in ADMIN_IDS:
         boot_frames = [
             (
-                "╭━━━✦ **👑 EXECUTIVE AUTH** ✦━━━╮\n"
-                "┆ 🔐 `Verifying Root Credentials...`\n"
-                "┆ `▰▰▰▰▱▱▱▱▱▱ 42%`\n"
-                "╰━━━━━━━━━━━━━━━━━━━━━━━╯",
+                "**👑 EXECUTIVE AUTH**\n"
+                "🔐 `Verifying Root Credentials...`\n"
+                "`▰▰▰▰▱▱▱▱▱▱ 42%`",
                 0.24,
             ),
             (
-                "╭━━━✦ **👑 EXECUTIVE AUTH** ✦━━━╮\n"
-                "┆ ✨ `Mounting Luxury Command Deck...`\n"
-                "┆ `▰▰▰▰▰▰▰▰▰▰ 100%`\n"
-                "╰━━━━━━━━━━━━━━━━━━━━━━━╯",
+                "**👑 EXECUTIVE AUTH**\n"
+                "✨ `Mounting Luxury Command Deck...`\n"
+                "`▰▰▰▰▰▰▰▰▰▰ 100%`",
                 0.24,
             ),
         ]
@@ -3161,25 +3227,36 @@ def build_stats_payload() -> tuple[str, list]:
     ]
 
     msg = (
-        f"{ui_header('EXECUTIVE ANALYTICS', 'REAL-TIME TELEMETRY & METRICS')}\n\n"
-        f"┏━━━ **👥 AUDIENCE & HEALTH** ━━━┓\n"
-        f"┃ ⏱ **Uptime:** `{get_uptime()}`\n"
-        f"┃ 👥 **Total Peers:** `{total_u}` *(🟢 `{active_count}` Active)*\n"
-        f"┃ 🔋 **Health:** `{make_bar(health_pct, style='gold')} {health_pct}%`\n"
-        f"┃ 📈 **Growth:** `+{j_today} Today` • `+{j_yest} Yest`\n"
-        f"┃ 💎 **Diamond VIPs:** `{vip_cnt}` • 👑 **Admins:** `{len(ADMIN_IDS)}`\n"
-        f"┃ 🚫 **Blocked:** `{len(blocked_users)}` • **Banned:** `{len(banned_users)}`\n"
-        f"┗━━━━━━━━━━━━━━━━━━━━━━━━━━┛\n\n"
-        f"┏━━━ **🎯 MODULE ENGAGEMENT ({total_clicks})** ━━━┓\n"
-        f"┃ 🎧 **Support Desk:** `{click_stats.get('support', 0)}` sessions\n"
-        f"┃ 💎 **VIP Lounge:** `{click_stats.get('vip_profile', 0)}` views\n"
-        f"┗━━━━━━━━━━━━━━━━━━━━━━━━━━┛\n\n"
-        f"┏━━━ **⚙️ ENGINE CONFIG** ━━━┓\n"
-        f"┃ 🔊 **Welcome:** `{'🟢 ON' if welcome_enabled else '🔴 OFF'}` (`{len(saved_messages)}` steps)\n"
-        f"┃ 🎬 **Theme:** `{anim_style.upper()}`\n"
-        f"┃ 🛠 **Maint Mode:** `{'🔴 ON' if maintenance_mode else '🟢 OFF'}`\n"
-        f"┃ 🖼️ **Banner:** `{banner_status}` • 🔒 **Force:** `{force_status}`\n"
-        f"┗━━━━━━━━━━━━━━━━━━━━━━━━━━┛"
+        f"{admin_header('📊 EXECUTIVE ANALYTICS', 'REAL-TIME TELEMETRY & METRICS')}\n\n"
+        + admin_section(
+            "👥 AUDIENCE & HEALTH",
+            [
+                f"Uptime — `{get_uptime()}`",
+                f"Total Peers — `{total_u}` (🟢 `{active_count}` active)",
+                f"Health — `{make_bar(health_pct, style='gold')} {health_pct}%`",
+                f"Growth — `+{j_today}` today · `+{j_yest}` yesterday",
+                f"Diamond VIPs — `{vip_cnt}` · Admins — `{len(ADMIN_IDS)}`",
+                f"Blocked — `{len(blocked_users)}` · Banned — `{len(banned_users)}`",
+            ],
+        )
+        + "\n\n"
+        + admin_section(
+            f"🎯 MODULE ENGAGEMENT ({total_clicks})",
+            [
+                f"Support Desk — `{click_stats.get('support', 0)}` sessions",
+                f"VIP Lounge — `{click_stats.get('vip_profile', 0)}` views",
+            ],
+        )
+        + "\n\n"
+        + admin_section(
+            "⚙️ ENGINE CONFIG",
+            [
+                f"Welcome — `{'🟢 ON' if welcome_enabled else '🔴 OFF'}` (`{len(saved_messages)}` steps)",
+                f"Theme — `{anim_style.upper()}`",
+                f"Maint Mode — `{'🔴 ON' if maintenance_mode else '🟢 OFF'}`",
+                f"Banner — `{banner_status}` · Force — `{force_status}`",
+            ],
+        )
     )
     return msg, btns
 
@@ -3212,23 +3289,28 @@ async def status_btn_handler(event):
         os.path.getsize(DB_PATH) / 1024 if os.path.exists(DB_PATH) else 0.0
     )
 
-    steps = "\n".join(
-        f"┃  • **Step {s}:** `{d['type'].upper()}`"
+    step_rows = [
+        f"**Step {s}:** `{d['type'].upper()}`"
         for s, d in sorted(saved_messages.items())
-    )
+    ]
     status_text = (
-        f"{ui_header('SYSTEM DIAGNOSTICS', 'MTPROTO & DATABASE HEALTH')}\n\n"
-        f"┏━━━ **⚡ CORE METRICS** ━━━┓\n"
-        f"┃ 🟢 **State:** `{'🛠 MAINTENANCE' if maintenance_mode else 'OPTIMAL (100%)'}`\n"
-        f"┃ ⚡ **Loop Latency:** `{ping_ms:.1f} ms`\n"
-        f"┃ 💾 **SQLite Footprint:** `{db_size_kb:.1f} KB`\n"
-        f"┃ ⏱ **Uptime:** `{get_uptime()}`\n"
-        f"┃ 🤖 **Auto-Replies:** `{len(auto_replies)}` rules\n"
-        f"┃ 🎬 **FX Engine:** `{anim_style.upper()}`\n"
-        f"┗━━━━━━━━━━━━━━━━━━━━━━━━━┛\n\n"
-        f"┏━━━ **🔢 WELCOME PIPELINE** ━━━┓\n"
-        f"{steps if steps else '┃  • *No welcome steps configured*'}\n"
-        f"┗━━━━━━━━━━━━━━━━━━━━━━━━━┛",
+        f"{admin_header('⚙️ SYSTEM DIAGNOSTICS', 'MTPROTO & DATABASE HEALTH')}\n\n"
+        + admin_section(
+            "⚡ CORE METRICS",
+            [
+                f"State — `{'🛠 MAINTENANCE' if maintenance_mode else 'OPTIMAL (100%)'}`",
+                f"Loop Latency — `{ping_ms:.1f} ms`",
+                f"SQLite Footprint — `{db_size_kb:.1f} KB`",
+                f"Uptime — `{get_uptime()}`",
+                f"Auto-Replies — `{len(auto_replies)}` rules",
+                f"FX Engine — `{anim_style.upper()}`",
+            ],
+        )
+        + "\n\n"
+        + admin_section(
+            "🔢 WELCOME PIPELINE",
+            step_rows if step_rows else ["*No welcome steps configured*"],
+        )
     )
     await edit_premium(diag_msg, status_text, buttons=[HOME_BACK_ROW])
 
@@ -3274,14 +3356,13 @@ def build_theme_studio_payload() -> tuple[str, list]:
         HOME_BACK_ROW,
     ]
     text = (
-        f"{ui_header('FX ANIMATION STUDIO', 'VISUAL MOTION PRESETS')}\n\n"
-        f"🎨 **Active Motion Theme:** `{anim_style.upper()}`\n"
-        f"{ui_divider()}\n"
-        f"• **👑 Royal Gold:** Framed luxury cards with `▰▱` gold progress bars.\n"
-        f"• **⚡ Cyberpunk:** High-tech terminal visuals & progress blocks.\n"
-        f"• **🟢 Matrix Code:** Binary stream visuals.\n"
-        f"• **⚛️ Quantum AI:** Entanglement FX.\n"
-        f"• **👻 Stealth:** Zero delay — instant, no animation.\n\n"
+        f"{admin_header('🎨 FX ANIMATION STUDIO', 'VISUAL MOTION PRESETS')}\n\n"
+        f"**Active Motion Theme** — `{anim_style.upper()}`\n\n"
+        "• **👑 Royal Gold** — framed luxury cards, `▰▱` gold progress bars.\n"
+        "• **⚡ Cyberpunk** — high-tech terminal visuals & progress blocks.\n"
+        "• **🟢 Matrix Code** — binary stream visuals.\n"
+        "• **⚛️ Quantum AI** — entanglement FX.\n"
+        "• **👻 Stealth** — zero delay, instant, no animation.\n\n"
         f"👇 *Select a preset to apply globally:*"
     )
     return text, btns
@@ -3306,8 +3387,8 @@ async def maintenance_toggle_btn(event):
         "🔴 ENABLED (Users Paused)" if maintenance_mode else "🟢 DISABLED (Bot Live)"
     )
     await reply_premium(event, 
-        f"{ui_header('MAINTENANCE GATE', 'SYSTEM ACCESS CONTROL')}\n\n"
-        f"📡 **Current Mode:** **{status_str}**",
+        f"{admin_header('🛠️ MAINTENANCE GATE', 'SYSTEM ACCESS CONTROL')}\n\n"
+        f"**Current Mode** — **{status_str}**",
         buttons=[HOME_BACK_ROW],
     )
 
@@ -3320,7 +3401,8 @@ async def toggle_welcome_btn(event):
     welcome_enabled = not welcome_enabled
     set_setting("welcome_enabled", "1" if welcome_enabled else "0")
     await reply_premium(event, 
-        f"🔊 **Welcome Sequence Protocol:** `{'🟢 ENABLED' if welcome_enabled else '🔴 DISABLED'}`",
+        f"{admin_header('👋 WELCOME SEQUENCE', 'ONBOARDING')}\n\n"
+        f"**Welcome Sequence Protocol** — `{'🟢 ENABLED' if welcome_enabled else '🔴 DISABLED'}`",
         buttons=[HOME_BACK_ROW],
     )
 
@@ -3344,9 +3426,14 @@ async def cleanup_btn(event):
         user_join_dates.pop(uid, None)
     blocked_users.clear()
     await edit_premium(c_msg, 
-        f"{ui_header('DATABASE OPTIMIZED', 'SQLITE VACUUM COMPLETE')}\n\n"
-        f"🗑 **Purged Dead Peers:** `{removed}`\n"
-        f"👥 **Active Clean Peers:** `{len(tracked_users)}`",
+        f"{admin_header('🧹 DATABASE OPTIMIZED', 'SQLITE VACUUM COMPLETE')}\n\n"
+        + admin_section(
+            "🗑 PURGE REPORT",
+            [
+                f"Purged Dead Peers — `{removed}`",
+                f"Active Clean Peers — `{len(tracked_users)}`",
+            ],
+        ),
         buttons=[HOME_BACK_ROW],
     )
 
@@ -3375,7 +3462,7 @@ async def backup_btn(event):
             file,
             caption=(
                 f"📁 **PROBOT-X MASTER BACKUP**\n"
-                f"👥 **Total Peers:** `{len(tracked_users)}` | ⏱ **Uptime:** `{get_uptime()}`"
+                f"Total Peers — `{len(tracked_users)}` · Uptime — `{get_uptime()}`"
             ),
         )
     except Exception as e:
@@ -3391,7 +3478,7 @@ async def backup_btn(event):
 async def find_user_btn(event):
     admin_id = event.sender_id
     await reply_premium(event, 
-        f"{ui_header('VIP USER INSPECTOR', 'DEEP DOSSIER LOOKUP')}\n\n"
+        f"{admin_header('🔍 VIP USER INSPECTOR', 'DEEP DOSSIER LOOKUP')}\n\n"
         "👉 **Send the target user's Numeric Telegram UID below:**",
         buttons=CANCEL_BTN,
     )
@@ -3408,13 +3495,16 @@ def build_broadcast_hub_payload() -> tuple[str, list]:
         HOME_BACK_ROW,
     ]
     text = (
-        f"{ui_header('VIP BROADCAST ENGINE', 'MASS TRANSMISSION SUITE v4.0')}\n\n"
-        f"┏━━━ **📡 TARGET TELEMETRY** ━━━┓\n"
-        f"┃ 👥 **Total Database:** `{len(tracked_users)}` peers\n"
-        f"┃ 🟢 **Reachable Targets:** `{active_targets}` peers\n"
-        f"┃ ⚡ **Radar Refresh Rate:** `Every 3 Users`\n"
-        f"┗━━━━━━━━━━━━━━━━━━━━━━━━━━┛\n\n"
-        f"👇 *Select your transmission mode below:*"
+        f"{admin_header('📣 VIP BROADCAST ENGINE', 'MASS TRANSMISSION SUITE v4.0')}\n\n"
+        + admin_section(
+            "📡 TARGET TELEMETRY",
+            [
+                f"Total Database — `{len(tracked_users)}` peers",
+                f"Reachable Targets — `{active_targets}` peers",
+                "Radar Refresh Rate — `Every 3 Users`",
+            ],
+        )
+        + "\n\n👇 *Select your transmission mode below:*"
     )
     return text, btns
 
@@ -3433,7 +3523,7 @@ async def broadcast_menu_btn(event):
 async def send_dm_btn(event):
     admin_id = event.sender_id
     prompt = await reply_premium(event, 
-        f"{ui_header('DIRECT VIP MESSAGING', '1-ON-1 DIRECT MESSAGE')}\n\n"
+        f"{admin_header('✉️ DIRECT VIP MESSAGING', '1-ON-1 DIRECT MESSAGE')}\n\n"
         "👉 **Type and send the target user's Numeric UID:**",
         buttons=CANCEL_BTN,
     )
@@ -3471,8 +3561,8 @@ async def sequence_menu_btn(event):
         HOME_BACK_ROW,
     ]
     await reply_premium(event, 
-        f"{ui_header('ONBOARDING PIPELINE', 'WELCOME SEQUENCE BUILDER')}\n\n"
-        f"✅ **Configured Steps:** `{active_steps}`\n\n"
+        f"{admin_header('🎬 ONBOARDING PIPELINE', 'WELCOME SEQUENCE BUILDER')}\n\n"
+        f"**Configured Steps** — `{active_steps}`\n\n"
         "👇 *Tap a slot below to assign or delete a welcome step:*",
         buttons=btns,
     )
@@ -3496,14 +3586,17 @@ def build_menu_banner_payload() -> tuple[str, list]:
         HOME_BACK_ROW,
     ]
     text = (
-        f"{ui_header('BRANDING & FX STUDIO', 'MENU & BANNER CUSTOMIZER')}\n\n"
-        f"┏━━━ **🎨 CURRENT BRANDING** ━━━┓\n"
-        f"┃ 💬 **Prompt Text:** `{user_menu_text}`\n"
-        f"┃ 🖼️ **Media Banner:** `{b_stat}`\n"
-        f"┃ 🎧 **Concierge ID:** `{support_username}`\n"
-        f"┃ 🎬 **Motion FX:** `{anim_stat}`\n"
-        f"┗━━━━━━━━━━━━━━━━━━━━━━━━━━┛\n\n"
-        f"👇 *Choose a branding element to customize:*"
+        f"{admin_header('🎨 BRANDING & FX STUDIO', 'MENU & BANNER CUSTOMIZER')}\n\n"
+        + admin_section(
+            "🎨 CURRENT BRANDING",
+            [
+                f"Prompt Text — `{user_menu_text}`",
+                f"Media Banner — `{b_stat}`",
+                f"Concierge ID — `{support_username}`",
+                f"Motion FX — `{anim_stat}`",
+            ],
+        )
+        + "\n\n👇 *Choose a branding element to customize:*"
     )
     return text, btns
 
@@ -3529,8 +3622,8 @@ def build_force_join_payload() -> tuple[str, list]:
         HOME_BACK_ROW,
     ]
     text = (
-        f"{ui_header('FORCE SUBSCRIBE GATE', 'MULTI-CHANNEL ACCESS CONTROL')}\n\n"
-        f"📌 **Active Channels ({len(force_channels)}):** `{f_stat}`\n\n"
+        f"{admin_header('🔗 FORCE SUBSCRIBE GATE', 'MULTI-CHANNEL ACCESS CONTROL')}\n\n"
+        f"**Active Channels ({len(force_channels)})** — `{f_stat}`\n\n"
         f"💡 *Supports 1 or multiple channels (comma-separated). Ensure the bot has Admin rights in each channel!*"
     )
     return text, btns
@@ -3555,8 +3648,8 @@ def build_auto_replies_payload() -> tuple[str, list]:
         HOME_BACK_ROW,
     ]
     text = (
-        f"{ui_header('AI AUTO-RESPONDER', 'SMART KEYWORD INTERCEPTOR')}\n\n"
-        f"🔑 **Active Trigger Rules:** `{len(auto_replies)}`\n\n"
+        f"{admin_header('💬 AI AUTO-RESPONDER', 'SMART KEYWORD INTERCEPTOR')}\n\n"
+        f"**Active Trigger Rules** — `{len(auto_replies)}`\n\n"
         f"👇 *Manage instant automated support responses below:*"
     )
     return text, btns
@@ -3596,8 +3689,8 @@ async def manage_admins_menu_btn(event):
         HOME_BACK_ROW,
     ]
     await reply_premium(event, 
-        f"{ui_header('SECURITY & CLEARANCE', 'ADMIN & BAN MANAGEMENT')}\n\n"
-        f"👑 **Authorized Admins:** `{len(ADMIN_IDS)}` | 🚫 **Banned Peers:** `{len(banned_users)}`\n\n"
+        f"{admin_header('👑 SECURITY & CLEARANCE', 'ADMIN & BAN MANAGEMENT')}\n\n"
+        f"**Authorized Admins** — `{len(ADMIN_IDS)}` · **Banned Peers** — `{len(banned_users)}`\n\n"
         "👇 *Select a security action below:*",
         buttons=btns,
     )
@@ -3625,7 +3718,7 @@ async def restore_menu_btn(event):
     btns.append(HOME_BACK_ROW)
 
     await reply_premium(event, 
-        f"{ui_header('RECOVERY CENTER', 'DATABASE SNAPSHOT RESTORE')}\n\n"
+        f"{admin_header('🔄 RECOVERY CENTER', 'DATABASE SNAPSHOT RESTORE')}\n\n"
         "👇 *Select a recovery source to restore your users & settings:*",
         buttons=btns,
     )
@@ -3689,17 +3782,20 @@ async def render_user_dossier(event, target_uid: int, is_edit: bool = True):
         HOME_BACK_ROW,
     ]
     text = (
-        f"{ui_header('VIP PEER DOSSIER', 'EXECUTIVE INTELLIGENCE CARD')}\n\n"
-        f"┏━━━ **👤 IDENTITY RECORD** ━━━┓\n"
-        f"┃ 🏷 **Name:** `{u_name}`\n"
-        f"┃ 🔗 **Handle:** `{u_handle}`\n"
-        f"┃ 🆔 **UID:** `{target_uid}`\n"
-        f"┃ 📡 **Status:** `{status_badge}`\n"
-        f"┃ 🎖 **Tier:** `{'👑 DIAMOND VIP' if is_vip else '🔹 Standard'}`\n"
-        f"┃ 👥 **Invites:** `{meta.get('referrals', 0)}` *(Ref by: `{meta.get('referred_by', 0)}`)*\n"
-        f"┃ 📅 **Joined:** `{j_date}`\n"
-        f"┃ 🕒 **Last Seen:** `{meta.get('last_seen', 'Unknown')}`\n"
-        f"┗━━━━━━━━━━━━━━━━━━━━━━━━━━┛"
+        f"{admin_header('👤 VIP PEER DOSSIER', 'EXECUTIVE INTELLIGENCE CARD')}\n\n"
+        + admin_section(
+            "👤 IDENTITY RECORD",
+            [
+                f"Name — `{u_name}`",
+                f"Handle — `{u_handle}`",
+                f"UID — `{target_uid}`",
+                f"Status — `{status_badge}`",
+                f"Tier — `{'👑 DIAMOND VIP' if is_vip else '🔹 Standard'}`",
+                f"Invites — `{meta.get('referrals', 0)}` (Ref by: `{meta.get('referred_by', 0)}`)",
+                f"Joined — `{j_date}`",
+                f"Last Seen — `{meta.get('last_seen', 'Unknown')}`",
+            ],
+        )
     )
     if is_edit:
         await edit_premium(event, text, buttons=dossier_btns)
@@ -3732,7 +3828,7 @@ def _cb_more_prompt(state: dict) -> tuple[str, list]:
         CANCEL_BTN[0],
     ]
     text = (
-        f"{ui_header('MESSAGE TEXT LOCKED', 'STEP 3/4: AUR MESSAGE?')}\n\n"
+        f"{admin_header('💬 MESSAGE TEXT LOCKED', 'STEP 3/4: AUR MESSAGE?')}\n\n"
         f"✅ **{n} message{'s' if n != 1 else ''} lock ho {'gaye' if n != 1 else 'gaya'}.**\n\n"
         "👉 **Aur message add karna hai?** — tap karne par saare messages ek ke baad ek aayenge:"
     )
@@ -3834,7 +3930,7 @@ async def admin_callback_router(event):
         await event.answer()
         admin_chat_state[admin_id] = {"step": "cb_step_name"}
         await edit_premium(event,
-            f"{ui_header('CREATE MESSAGE BUTTON', 'STEP 1/4: NAME')}\n\n"
+            f"{admin_header('🔘 CREATE MESSAGE BUTTON', 'STEP 1/4: NAME')}\n\n"
             "👉 **Button ka naam bhejo (1–30 characters)** — yehi naam user ko button par dikhega:",
             buttons=CANCEL_BTN,
         )
@@ -3848,7 +3944,7 @@ async def admin_callback_router(event):
         n = len(state.get("messages") or [])
         await event.answer()
         await edit_premium(event,
-            f"{ui_header('ADD MESSAGE', f'STEP 3/4: MESSAGE {n + 1}')}\n\n"
+            f"{admin_header('💬 ADD MESSAGE', f'STEP 3/4: MESSAGE {n + 1}')}\n\n"
             f"👉 **Message {n + 1} bhejo — ye tap karne par {n + 1} number par dikhega:**",
             buttons=CANCEL_BTN,
         )
@@ -3861,7 +3957,7 @@ async def admin_callback_router(event):
         state["step"] = "cb_step_style"
         await event.answer()
         await edit_premium(event,
-            f"{ui_header('COLOUR CHUNO', 'STEP 4/4: COLOUR')}\n\n"
+            f"{admin_header('🎨 COLOUR CHUNO', 'STEP 4/4: COLOUR')}\n\n"
             "👉 **Button ka COLOUR chuno — neeche wale coloured button par tap karo, ya colour ka naam type karo (blue / green / red / grey):**",
             buttons=_cb_style_buttons(),
         )
@@ -3954,8 +4050,8 @@ async def admin_callback_router(event):
         # The name + message preview render with the button's OWN
         # stored premium emojis, not their plain alt characters.
         del_plain, del_ents = render_text_with_button_entities(
-            f"{ui_header('DELETE BUTTON?', 'CONFIRM')}\n\n"
-            f"🔘 **Button:** `{btn['name']}`\n"
+            f"{admin_header('🗑 DELETE BUTTON?', 'CONFIRM')}\n\n"
+            f"**Button** — `{btn['name']}`\n"
             f"💬 _{btn['text'][:120]}_",
             btn,
             preview=btn["text"][:120],
@@ -4131,7 +4227,7 @@ async def admin_callback_router(event):
             return await event.answer("❌ Bad callback data.", alert=True)
         await event.answer()
         prompt = await respond_premium(event, 
-            f"{ui_header('DIRECT VIP DISPATCH', f'TARGET UID: {target_uid}')}\n\n"
+            f"{admin_header('✉️ DIRECT VIP DISPATCH', f'TARGET UID: {target_uid}')}\n\n"
             f"✍️ **Send your Message, Photo, Video, or Voice Note below:**",
             buttons=CANCEL_BTN,
         )
@@ -4185,7 +4281,7 @@ async def admin_callback_router(event):
         mode_str = "📌 Broadcast + Auto-Pin" if should_pin else "📨 Standard Broadcast"
         await event.answer()
         await edit_premium(event, 
-            f"{ui_header(mode_str.upper(), 'READY FOR PAYLOAD')}\n\n"
+            f"{admin_header('📣 ' + mode_str.upper(), 'READY FOR PAYLOAD')}\n\n"
             f"👉 **Send or forward the Message, Photo, Video, or Post to transmit to `{len(tracked_users)}` users:**",
             buttons=CANCEL_BTN,
         )
@@ -4199,7 +4295,7 @@ async def admin_callback_router(event):
     if data == "adm_bc_sched":
         await event.answer()
         await edit_premium(event, 
-            f"{ui_header('SCHEDULED BROADCAST', 'STEP 1/2: COUNTDOWN TIMER')}\n\n"
+            f"{admin_header('⏱ SCHEDULED BROADCAST', 'STEP 1/2: COUNTDOWN TIMER')}\n\n"
             "👉 **Enter the delay in minutes before firing (e.g., `10`, `30`, `60`):**",
             buttons=CANCEL_BTN,
         )
@@ -4210,7 +4306,7 @@ async def admin_callback_router(event):
         step_num = int(data.split("_")[-1])
         await event.answer()
         await edit_premium(event, 
-            f"{ui_header(f'WELCOME STEP {step_num}', 'ONBOARDING CONFIGURATOR')}\n\n"
+            f"{admin_header(f'🎬 WELCOME STEP {step_num}', 'ONBOARDING CONFIGURATOR')}\n\n"
             f"👉 **Send the Text, Photo, Video, or Forwarded Post for Step {step_num}:**",
             buttons=CANCEL_BTN,
         )
@@ -4243,7 +4339,7 @@ async def admin_callback_router(event):
     if data == "adm_mb_text":
         await event.answer()
         await edit_premium(event, 
-            f"{ui_header('EDIT MENU PROMPT', 'USER KEYBOARD CAPTION')}\n\n"
+            f"{admin_header('✍️ EDIT MENU PROMPT', 'USER KEYBOARD CAPTION')}\n\n"
             f"📌 **Current Text:**\n{user_menu_text}\n"
             f"{ui_divider()}\n"
             "👉 **Send the new Menu Text (send `👇` for default minimal style):**",
@@ -4255,7 +4351,7 @@ async def admin_callback_router(event):
     if data == "adm_mb_setbanner":
         await event.answer()
         await edit_premium(event, 
-            f"{ui_header('UPLOAD VIP BANNER', 'MENU MEDIA HEADER')}\n\n"
+            f"{admin_header('🖼️ UPLOAD VIP BANNER', 'MENU MEDIA HEADER')}\n\n"
             "👉 **Send any Photo, Video, or GIF to display above the user keyboard menu:**",
             buttons=CANCEL_BTN,
         )
@@ -4273,7 +4369,7 @@ async def admin_callback_router(event):
     if data == "adm_mb_support":
         await event.answer()
         await edit_premium(event, 
-            f"{ui_header('CONCIERGE HANDLE', 'SUPPORT CONTACT CONFIG')}\n\n"
+            f"{admin_header('🎧 CONCIERGE HANDLE', 'SUPPORT CONTACT CONFIG')}\n\n"
             f"📌 **Current Handle:** `{support_username}`\n\n"
             "👉 **Send the new `@username` for user support inquiries:**",
             buttons=CANCEL_BTN,
@@ -4293,7 +4389,7 @@ async def admin_callback_router(event):
     if data == "adm_fj_set":
         await event.answer()
         await edit_premium(event, 
-            f"{ui_header('CONFIGURE FORCE JOIN', 'CHANNEL GATEWAY SETUP')}\n\n"
+            f"{admin_header('🔗 CONFIGURE FORCE JOIN', 'CHANNEL GATEWAY SETUP')}\n\n"
             "👉 **Send your channel `@username` or `https://t.me/...` link:**\n"
             "💡 *For multiple channels, separate with commas (e.g. `@vip_ch1, @vip_ch2`)*\n\n"
             "⚠️ *Ensure the bot is promoted to Admin in each channel first!*",
@@ -4313,7 +4409,7 @@ async def admin_callback_router(event):
     if data == "adm_ar_add":
         await event.answer()
         await edit_premium(event, 
-            f"{ui_header('NEW AUTO-REPLY RULE', 'STEP 1/2: TRIGGER KEYWORD')}\n\n"
+            f"{admin_header('💬 NEW AUTO-REPLY RULE', 'STEP 1/2: TRIGGER KEYWORD')}\n\n"
             "👉 **Send the trigger keyword (e.g., `price`, `help`, `vip`):**",
             buttons=CANCEL_BTN,
         )
@@ -4327,7 +4423,7 @@ async def admin_callback_router(event):
                 "📭 **No Auto-Reply rules configured yet.**",
                 buttons=[HOME_BACK_ROW],
             )
-        msg = f"{ui_header('ACTIVE AUTO-REPLIES', f'{len(auto_replies)} RULES LOADED')}\n\n"
+        msg = f"{admin_header('💬 ACTIVE AUTO-REPLIES', f'{len(auto_replies)} RULES LOADED')}\n\n"
         for kw, resp in auto_replies.items():
             short_resp = resp[:35] + "..." if len(resp) > 35 else resp
             msg += f"🔹 `{kw}` ➔ {short_resp}\n"
@@ -4347,7 +4443,7 @@ async def admin_callback_router(event):
             )
         kw_btns.append(HOME_BACK_ROW)
         await edit_premium(event, 
-            f"{ui_header('DELETE AUTO-REPLY', 'TAP RULE TO REMOVE')}\n\n"
+            f"{admin_header('🗑 DELETE AUTO-REPLY', 'TAP RULE TO REMOVE')}\n\n"
             "👇 *Tap any keyword below to delete it immediately:*",
             buttons=kw_btns,
         )
@@ -4366,7 +4462,7 @@ async def admin_callback_router(event):
     if data == "adm_sec_addadmin":
         await event.answer()
         await edit_premium(event, 
-            f"{ui_header('PROMOTE NEW ADMIN', 'GRANT EXECUTIVE ACCESS')}\n\n"
+            f"{admin_header('👑 PROMOTE NEW ADMIN', 'GRANT EXECUTIVE ACCESS')}\n\n"
             "👉 **Send the Numeric Telegram UID of the new Admin:**",
             buttons=CANCEL_BTN,
         )
@@ -4387,7 +4483,7 @@ async def admin_callback_router(event):
         ]
         adm_btns.append(HOME_BACK_ROW)
         await edit_premium(event, 
-            f"{ui_header('REVOKE ADMIN', 'SELECT SUB-ADMIN')}\n\n"
+            f"{admin_header('👑 REVOKE ADMIN', 'SELECT SUB-ADMIN')}\n\n"
             "👇 *Tap an Admin ID below to revoke their privileges:*",
             buttons=adm_btns,
         )
@@ -4413,7 +4509,7 @@ async def admin_callback_router(event):
 
     if data == "adm_sec_listadmins":
         await event.answer()
-        msg = f"{ui_header('EXECUTIVE ROSTER', 'AUTHORIZED ADMINISTRATORS')}\n\n"
+        msg = f"{admin_header('👑 EXECUTIVE ROSTER', 'AUTHORIZED ADMINISTRATORS')}\n\n"
         for aid in ADMIN_IDS:
             role = "👑 **Root Admin**" if aid in ROOT_ADMINS else "🔹 **Sub Admin**"
             msg += f"• {role} — `{aid}`\n"
@@ -4423,7 +4519,7 @@ async def admin_callback_router(event):
     if data == "adm_sec_ban":
         await event.answer()
         await edit_premium(event, 
-            f"{ui_header('BLACKLIST USER', 'SECURITY RESTRICTION')}\n\n"
+            f"{admin_header('🚫 BLACKLIST USER', 'SECURITY RESTRICTION')}\n\n"
             "👉 **Send the Numeric UID of the user to Ban:**",
             buttons=CANCEL_BTN,
         )
@@ -4442,7 +4538,7 @@ async def admin_callback_router(event):
         ]
         ub_btns.append(HOME_BACK_ROW)
         await edit_premium(event, 
-            f"{ui_header('UNBAN USER', 'RESTORE ACCESS')}\n\n"
+            f"{admin_header('✅ UNBAN USER', 'RESTORE ACCESS')}\n\n"
             "👇 *Tap a User ID below to unban immediately (or type UID):*",
             buttons=ub_btns,
         )
@@ -4472,7 +4568,7 @@ async def admin_callback_router(event):
                 bdata = json.load(f)
             restore_from_dict(bdata)
             await edit_premium(event, 
-                f"{ui_header('RESTORE COMPLETE', 'AUTO-BACKUP LOADED')}\n\n"
+                f"{admin_header('✅ RESTORE COMPLETE', 'AUTO-BACKUP LOADED')}\n\n"
                 f"✅ **Successfully restored `{len(tracked_users)}` peers!**",
                 buttons=[HOME_BACK_ROW],
             )
@@ -4485,7 +4581,7 @@ async def admin_callback_router(event):
     if data == "adm_res_upload":
         await event.answer()
         await edit_premium(event, 
-            f"{ui_header('UPLOAD SNAPSHOT', 'JSON DATABASE RESTORE')}\n\n"
+            f"{admin_header('📥 UPLOAD SNAPSHOT', 'JSON DATABASE RESTORE')}\n\n"
             "👉 **Upload and send your `.json` backup file below:**",
             buttons=CANCEL_BTN,
         )
@@ -4510,10 +4606,15 @@ async def execute_broadcast(
     broadcast_cancel_flag = False
     if delay_minutes > 0:
         sched_msg = await reply_premium(event, 
-            f"{ui_header('BROADCAST QUEUED', 'TIMER COUNTDOWN ACTIVE')}\n\n"
-            f"⏳ **Scheduled Launch:** `In {delay_minutes} minutes`\n"
-            f"👥 **Target Audience:** `{len(tracked_users)}` peers\n"
-            f"💡 *Transmission will initiate automatically when countdown completes.*"
+            f"{admin_header('⏱ BROADCAST QUEUED', 'TIMER COUNTDOWN ACTIVE')}\n\n"
+            + admin_section(
+                "⏳ SCHEDULE",
+                [
+                    f"Scheduled Launch — `In {delay_minutes} minutes`",
+                    f"Target Audience — `{len(tracked_users)}` peers",
+                ],
+            )
+            + "\n\n💡 *Transmission will initiate automatically when countdown completes.*"
         )
         await asyncio.sleep(delay_minutes * 60)
         try:
@@ -4526,17 +4627,15 @@ async def execute_broadcast(
 
     launch_frames = [
         (
-            "╭━━━✦ **📡 BROADCAST ENGINE** ✦━━━╮\n"
-            "┆ ⚡ `Locking peer database & warming threads...`\n"
-            "┆ `▰▰▰▰▱▱▱▱▱▱ 40%`\n"
-            "╰━━━━━━━━━━━━━━━━━━━━━━━╯",
+            "**📡 BROADCAST ENGINE**\n"
+            "⚡ `Locking peer database & warming threads...`\n"
+            "`▰▰▰▰▱▱▱▱▱▱ 40%`",
             0.26,
         ),
         (
-            "╭━━━✦ **📡 BROADCAST ENGINE** ✦━━━╮\n"
-            f"┆ 🚀 `Igniting transmission to {total_targets} peers...`\n"
-            "┆ `▰▰▰▰▰▰▰▰▰▰ 100%`\n"
-            "╰━━━━━━━━━━━━━━━━━━━━━━━╯",
+            "**📡 BROADCAST ENGINE**\n"
+            f"🚀 `Igniting transmission to {total_targets} peers...`\n"
+            "`▰▰▰▰▰▰▰▰▰▰ 100%`",
             0.26,
         ),
     ]
@@ -4602,16 +4701,19 @@ async def execute_broadcast(
 
             try:
                 await edit_premium(status_msg, 
-                    f"╭━━━✦ **{spinner} LIVE TRANSMISSION** ✦━━━╮\n"
-                    f"┆ `{bar} {pct}%`\n"
-                    f"╰━━━━━━━━━━━━━━━━━━━━━━━╯\n"
-                    f"┏━━━ **📊 TELEMETRY STREAM** ━━━┓\n"
-                    f"┃ 🔄 **Processed:** `{processed} / {total_targets}`\n"
-                    f"┃ ✅ **Delivered:** `{success}`\n"
-                    f"┃ ❌ **Failed/Blocked:** `{fail}`\n"
-                    f"┃ ⏭ **Skipped:** `{skip}`\n"
-                    f"┃ ⚡ **Velocity:** `{speed:.1f} peers/s` • ⏳ **ETA:** `{eta_str}`\n"
-                    f"┗━━━━━━━━━━━━━━━━━━━━━━━━━━┛",
+                    f"**{spinner} LIVE TRANSMISSION**\n"
+                    f"`{bar} {pct}%`\n"
+                    f"{ADMIN_RULE}\n\n"
+                    + admin_section(
+                        "📊 TELEMETRY STREAM",
+                        [
+                            f"Processed — `{processed} / {total_targets}`",
+                            f"Delivered — `{success}`",
+                            f"Failed/Blocked — `{fail}`",
+                            f"Skipped — `{skip}`",
+                            f"Velocity — `{speed:.1f} peers/s` · ETA — `{eta_str}`",
+                        ],
+                    ),
                     buttons=stop_btn,
                 )
             except Exception:
@@ -4624,15 +4726,18 @@ async def execute_broadcast(
         else "✅ TRANSMISSION COMPLETE"
     )
     await edit_premium(status_msg, 
-        f"{ui_header(header_title, 'BROADCAST SUMMARY REPORT')}\n\n"
-        f"┏━━━ **📈 FINAL METRICS** ━━━┓\n"
-        f"┃ 👥 **Processed:** `{processed} / {total_targets}`\n"
-        f"┃ ✅ **Delivered:** `{success}`\n"
-        f"┃ ❌ **Failed/Blocked:** `{fail}`\n"
-        f"┃ ⏭ **Skipped:** `{skip}`\n"
-        f"┃ ⏱ **Elapsed Time:** `{total_time}`\n"
-        f"┃ 📌 **Auto-Pinned:** `{'Yes' if should_pin else 'No'}`\n"
-        f"┗━━━━━━━━━━━━━━━━━━━━━━━━━┛",
+        f"{admin_header(header_title, 'BROADCAST SUMMARY REPORT')}\n\n"
+        + admin_section(
+            "📈 FINAL METRICS",
+            [
+                f"Processed — `{processed} / {total_targets}`",
+                f"Delivered — `{success}`",
+                f"Failed/Blocked — `{fail}`",
+                f"Skipped — `{skip}`",
+                f"Elapsed Time — `{total_time}`",
+                f"Auto-Pinned — `{'Yes' if should_pin else 'No'}`",
+            ],
+        ),
         buttons=[HOME_BACK_ROW],
     )
 
@@ -4682,7 +4787,7 @@ async def handle_admin_chat_state(event):
             state["target_id"] = target_id
             state["step"] = "waiting_for_msg"
             await respond_premium(event, 
-                f"{ui_header('TARGET LOCKED', f'UID: {target_id}')}\n\n"
+                f"{admin_header('🎯 TARGET LOCKED', f'UID: {target_id}')}\n\n"
                 f"✍️ **Now send the Message, Photo, or Video to deliver:**",
                 buttons=CANCEL_BTN,
             )
@@ -4731,7 +4836,7 @@ async def handle_admin_chat_state(event):
         state["pin"] = False
         state["step"] = "broadcast_send"
         await reply_premium(event, 
-            f"{ui_header('TIMER LOCKED', f'{mins} MINUTES DELAY')}\n\n"
+            f"{admin_header('⏱ TIMER LOCKED', f'{mins} MINUTES DELAY')}\n\n"
             f"👉 **Now send the Message, Photo, or Video to broadcast in `{mins}m`:**",
             buttons=CANCEL_BTN,
         )
@@ -4836,7 +4941,7 @@ async def handle_admin_chat_state(event):
         state["keyword"] = kw
         state["step"] = "ar_step_response"
         await reply_premium(event, 
-            f"{ui_header('KEYWORD LOCKED', f'TRIGGER: {kw}')}\n\n"
+            f"{admin_header('🔑 KEYWORD LOCKED', f'TRIGGER: {kw}')}\n\n"
             f"👉 **Step 2/2: Now send the automated response text for `{kw}`:**",
             buttons=CANCEL_BTN,
         )
@@ -4935,7 +5040,7 @@ async def handle_admin_chat_state(event):
         state["name_icon"] = button_icon_from_entities(state["name_entities"])
         state["step"] = "cb_step_text"
         locked_plain, locked_ents = render_premium_with_name(
-            f"{ui_header('BUTTON NAME LOCKED', f'NAME: {raw_txt}')}\n\n"
+            f"{admin_header('🔘 BUTTON NAME LOCKED', f'NAME: {raw_txt}')}\n\n"
             "👉 **Step 2/4: Ab wo MESSAGE TEXT bhejo jo user ko button tap karne par dikhega:**",
             raw_txt,
             state["name_entities"],

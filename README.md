@@ -240,6 +240,23 @@ closing via End Support also closes their open ticket. Tickets are
 included in Backup/Restore (`support_tickets` key; old backups without
 it restore fine and keep live tickets).
 
+**Admin panel UI upgrade (2026-11-07, UI-only).** One design system
+for every admin screen — `admin_header()` (slim bold title + small
+subtitle + thin rule), `admin_section()` (labelled bullet key-value
+rows), `admin_empty()` (standard 📭 empty state) — replacing the old
+heavy ASCII boxes (`╭━━━✦ … ┏━━━ … ┗━━━`) that rendered noisy on
+phone screens. The hub is grouped by section in the same order as the
+section map on the admin home card: 📊 Analytics (Live Analytics ·
+Broadcast Hub), 🎨 Content (Theme · Menu & Banner · Buttons), 🎧
+Support (Tickets · Auto-Replies · Force Join), ⚙️ System
+(Maintenance · User Preview). Stats, Status, Tickets list/detail,
+intercept card, dossier, Manage Buttons, broadcast, theme studio and
+every confirm/prompt screen use the same layout. Nothing functional
+changed: every callback data string, command, flow and the plain
+reply keyboard are exactly as before, and user-facing screens
+(force-join gate, VIP card, welcome, support) still use the old
+`ui_header()` look.
+
 **Button label strips the emoji (2026-11-07, user report).** The
 label showed premium icon first, then the text, then the emoji's alt
 character as a plain emoji at the end ("Bak 🌸" — ghost icon, "Bak",
