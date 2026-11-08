@@ -12,6 +12,8 @@ import json
 import os
 import re
 import sqlite3
+import threading
+import time
 from emojis import VALID_COLOUR_NAMES
 
 
@@ -40,6 +42,22 @@ from emojis import VALID_COLOUR_NAMES
 #   DB work now runs in worker threads via run_db()/schedule_db()
 #   below, so several operations can be in flight at once and a
 #   2-connection pool would raise PoolError under concurrent taps.
+#   CONCURRENCY RULE (2026-11-08, connection-burn fix): the pool
+#   itself raises PoolError IMMEDIATELY when all 5 connections are
+#   checked out — it never waits. get_connection() used to catch
+#   ANY such error, drop the whole pool object and build a fresh
+#   one; the 5 checked-out connections then returned to the
+#   orphaned pool and were never reused, while the fresh pool
+#   opened 5 new logins. Under thread bursts that burned hundreds
+#   of logins/hour and tripped the server's max_connections_per_hour
+#   (1226). So borrows are now gated by a BoundedSemaphore sized to
+#   the pool (see _MYSQL_BORROW_SEMAPHORE): a 6th concurrent
+#   borrower WAITS for a free slot instead of failing, and the pool
+#   is NEVER reset on exhaustion — only on a genuine connect
+#   failure, and never on a server rate-limit error (1226/1203),
+#   where a reset would only burn more logins. No code path borrows
+#   nested in the same thread (audited 2026-11-08), so a plain
+#   semaphore cannot deadlock here.
 # - autocommit=True (perf, 2026-11-07): each statement costs a full
 #   round trip, and an explicit COMMIT would cost another one, so
 #   the pool commits nothing itself — see _mysql_config.
@@ -211,31 +229,128 @@ def _mysql_config() -> dict:
 
 
 
+# Pool size. One number: the connector pool, the borrow semaphore
+# and the wait_timeout test bound all read it, so they cannot drift.
+_MYSQL_POOL_SIZE = 5
+
+# Guards _get_mysql_pool() creation: two threads racing a cold
+# start must not build two pools (one would leak its connections).
+_MYSQL_POOL_LOCK = threading.Lock()
+
+# Borrow gate (see the header note): one semaphore slot per pool
+# connection. A borrower holds a slot from get_connection() until
+# the _MySQLConnection wrapper is closed, so at most pool_size
+# threads can hold pool connections at once and a 6th borrower
+# WAITS instead of tripping a PoolError. Module-level (not per
+# pool object): it counts outstanding borrows, so it stays correct
+# across the rare genuine pool reset.
+_MYSQL_BORROW_SEMAPHORE = threading.BoundedSemaphore(_MYSQL_POOL_SIZE)
+
+# Max time a borrower waits for a free slot / a free pool
+# connection before failing cleanly with PoolError. Normal holds
+# are <1s (a query or two); a bulk restore holds one slot for
+# ~60s, the other four slots keep cycling, so 30s is generous.
+_MYSQL_BORROW_SLOT_TIMEOUT = 30.0
+_MYSQL_BORROW_WAIT_SECS = 10.0
+
+
 def _get_mysql_pool():
     global _MYSQL_POOL, _MYSQL_POOL_AUTOCOMMIT
     if _MYSQL_POOL is None:
-        import mysql.connector.pooling as _pooling
+        with _MYSQL_POOL_LOCK:
+            if _MYSQL_POOL is None:
+                import mysql.connector.pooling as _pooling
 
-        _MYSQL_POOL = _pooling.MySQLConnectionPool(
-            pool_name="sigma_bro",
-            pool_size=5,
-            pool_reset_session=False,
-            **_mysql_config(),
-        )
-        _MYSQL_POOL_AUTOCOMMIT = bool(_mysql_config().get("autocommit", False))
+                _MYSQL_POOL = _pooling.MySQLConnectionPool(
+                    pool_name="sigma_bro",
+                    pool_size=_MYSQL_POOL_SIZE,
+                    pool_reset_session=False,
+                    **_mysql_config(),
+                )
+                _MYSQL_POOL_AUTOCOMMIT = bool(
+                    _mysql_config().get("autocommit", False)
+                )
     return _MYSQL_POOL
 
 
 
 def _reset_mysql_pool() -> None:
-    """Drop the cached pool (tests only — forces a fresh pool, e.g.
-    after the MYSQL_* env vars change)."""
+    """Drop the cached pool (genuine connect failure, or tests
+    forcing a fresh pool, e.g. after the MYSQL_* env vars change).
+    Idle connections held by the old pool are disconnected first so
+    they do not linger as orphaned server sessions; checked-out
+    connections return to the orphaned pool when closed and are
+    reaped with it. NEVER call this on pool exhaustion (PoolError):
+    exhaustion means "wait", not "rebuild" — resetting there is
+    what burned hundreds of logins/hour (see the header note)."""
     global _MYSQL_POOL, _MYSQL_POOL_AUTOCOMMIT
+    old = _MYSQL_POOL
+    if old is not None:
+        try:
+            old._remove_connections()
+        except Exception:
+            pass
     _MYSQL_POOL = None
     _MYSQL_POOL_AUTOCOMMIT = None
     # ids of underlying connections may be reused after the old pool
     # is garbage-collected; forget which ones got the long timeout.
     _MYSQL_SESSION_CONFIGURED.clear()
+
+
+
+def _is_rate_limit_error(exc: BaseException) -> bool:
+    """True for server-side connection-limit errors: 1226
+    (max_connections_per_hour) and 1203 (max_user_connections).
+    Retrying or resetting on these only burns MORE logins — the
+    only remedy is to stop opening connections and wait."""
+    return getattr(exc, "errno", None) in (1226, 1203)
+
+
+
+def _borrow_from_pool():
+    """Borrow one raw pooled connection from the CURRENT pool.
+    On PoolError (exhausted) waits briefly and retries on the SAME
+    pool — never resets it, never builds a new one. Other errors
+    (e.g. a dead connection failing its reconnect) propagate to the
+    caller, which decides whether a pool rebuild is warranted.
+    No semaphore is taken here: callers that hold a borrow slot
+    (_acquire_mysql_connection, _MySQLConnection._reacquire) call
+    this directly."""
+    import mysql.connector as _mc
+
+    pool = _get_mysql_pool()
+    deadline = time.monotonic() + _MYSQL_BORROW_WAIT_SECS
+    while True:
+        try:
+            return pool.get_connection()
+        except _mc.errors.PoolError:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.05)
+
+
+
+def _acquire_mysql_connection():
+    """Borrow one raw pooled connection, gated by the borrow
+    semaphore. The caller owns the semaphore slot until the
+    connection is closed (see _MySQLConnection.close); the slot is
+    released on ANY failure here, so a failed borrow never leaks
+    a slot. Raises PoolError if no slot frees within
+    _MYSQL_BORROW_SLOT_TIMEOUT."""
+    import mysql.connector as _mc
+
+    if not _MYSQL_BORROW_SEMAPHORE.acquire(
+        timeout=_MYSQL_BORROW_SLOT_TIMEOUT
+    ):
+        raise _mc.errors.PoolError(
+            "Timed out waiting for a free DB connection"
+        )
+    try:
+        return _borrow_from_pool()
+    except Exception:
+        _MYSQL_BORROW_SEMAPHORE.release()
+        raise
+
 
 
 
@@ -419,16 +534,28 @@ class _MySQLConnection:
     before. Closing returns the connection to the pool instead of
     dropping the TCP session."""
 
-    def __init__(self, cnx):
+    def __init__(self, cnx, slot_held: bool = False):
         self._cnx = cnx
+        # True only when built by get_connection(), which acquired a
+        # borrow-semaphore slot for this wrapper (see
+        # _acquire_mysql_connection). Test stubs construct the
+        # wrapper directly with no slot — default False keeps their
+        # close() from releasing a slot that was never acquired.
+        self._slot_held = slot_held
+        self._closed = False
         _configure_mysql_session(cnx)
 
     def _reacquire(self):
+        # Replacement borrow inside the slot this wrapper already
+        # holds: close the dead raw connection (it returns to the
+        # pool) and borrow a fresh one WITHOUT taking another
+        # semaphore slot. _borrow_from_pool waits briefly if the
+        # pool is momentarily exhausted instead of failing.
         try:
             self._cnx.close()
         except Exception:
             pass
-        self._cnx = _get_mysql_pool().get_connection()
+        self._cnx = _borrow_from_pool()
         _configure_mysql_session(self._cnx)
 
     def cursor(self):
@@ -456,7 +583,23 @@ class _MySQLConnection:
         self._cnx.rollback()
 
     def close(self):
-        self._cnx.close()
+        # Idempotent: the raw pooled close() must run exactly once —
+        # calling PooledMySQLConnection.close() twice makes the
+        # connector CREATE a fresh physical connection on the second
+        # call (add_connection(None)), i.e. a login leak. Return the
+        # connection to the pool first, then release the borrow
+        # semaphore slot so the next waiter finds a free pool slot.
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            self._cnx.close()
+        except Exception:
+            pass
+        finally:
+            if self._slot_held:
+                self._slot_held = False
+                _MYSQL_BORROW_SEMAPHORE.release()
 
     def __enter__(self):
         return self
@@ -478,7 +621,7 @@ class _MySQLConnection:
                 else:
                     self._cnx.rollback()
         finally:
-            self._cnx.close()
+            self.close()
         return False
 
 
@@ -490,20 +633,33 @@ def get_connection():
     object is a plain sqlite3 connection, in MySQL mode it is a
     _MySQLConnection with the same API."""
     if mysql_enabled():
-        # Connect-time stalls happen on this link (read timeouts
-        # during the handshake); retry once with a fresh pool before
-        # giving up. Retrying a *connect* is always safe — unlike
-        # retrying a query, nothing has executed yet.
+        # Borrow through the semaphore gate: under thread bursts a
+        # 6th borrower WAITS for a free slot (up to
+        # _MYSQL_BORROW_SLOT_TIMEOUT) instead of failing. A PoolError
+        # here means "no slot freed in time" — fail cleanly, never
+        # rebuild the pool: resetting on exhaustion is what burned
+        # hundreds of logins/hour (see the header note).
         try:
-            return _MySQLConnection(_get_mysql_pool().get_connection())
-        except Exception:
+            return _MySQLConnection(_acquire_mysql_connection(), slot_held=True)
+        except Exception as exc:
             import mysql.connector as _mc
 
-            _reset_mysql_pool()
-            try:
-                return _MySQLConnection(_get_mysql_pool().get_connection())
-            except _mc.errors.Error:
+            if isinstance(exc, _mc.errors.PoolError):
                 raise
+            if _is_rate_limit_error(exc):
+                # 1226/1203: the server is refusing NEW logins. A
+                # retry or a pool rebuild would only burn more
+                # attempts — surface it immediately and let the
+                # caller log/fail; the remedy is to stop opening
+                # connections until the hourly window clears.
+                raise
+            # Genuine connect failure (e.g. handshake stall/timeout
+            # on this link): the pool may hold dead connections, so
+            # rebuild it once and retry once. Retrying a *connect*
+            # is always safe — unlike retrying a query, nothing has
+            # executed yet.
+            _reset_mysql_pool()
+            return _MySQLConnection(_acquire_mysql_connection(), slot_held=True)
     return sqlite3.connect(str(config.DB_PATH))
 
 

@@ -19,6 +19,7 @@ the public helpers against MySQL instead.
 import os
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from datetime import datetime, timedelta, timezone
@@ -238,10 +239,14 @@ class TestMySQLCore(unittest.TestCase):
     def test_session_wait_timeout_long(self):
         # Perf (2026-11-07): Hostinger kills idle sessions after 20s,
         # so each pooled connection gets SET SESSION wait_timeout=28800
-        # once. Both pool slots must carry the long timeout — and the
+        # once. Every pool slot must carry the long timeout — and the
         # SET must run once per PHYSICAL connection, not once per
         # borrow (the pool hands out a fresh wrapper every time, so
         # tracking the wrapper's id would re-run it on every block).
+        # The configured set can hold one id per PHYSICAL connection
+        # in the pool (at most _MYSQL_POOL_SIZE, accumulated across
+        # tests in this process — the pool grew 2 -> 5 in perf-round2,
+        # which is why the old <= 2 bound went stale).
         seen = set()
         held = []
         try:
@@ -256,7 +261,9 @@ class TestMySQLCore(unittest.TestCase):
             for conn in held:
                 conn.close()
         self.assertEqual(seen, {28800})
-        self.assertLessEqual(len(bot._MYSQL_SESSION_CONFIGURED), 2)
+        self.assertLessEqual(
+            len(bot._MYSQL_SESSION_CONFIGURED), bot._MYSQL_POOL_SIZE
+        )
 
     def test_cursor_creation_sends_no_ping(self):
         # Perf (2026-11-07): connection.cursor() calls is_connected(),
@@ -497,6 +504,155 @@ class TestMySQLCore(unittest.TestCase):
         # Batched multi-row restore must stay far under the ~1s/row
         # cost of row-by-row over this link.
         self.assertLess(dt, 120)
+
+
+@unittest.skipUnless(MYSQL_MODE, "MySQL mode not enabled (SIGMA_TEST_MYSQL=1 + MYSQL_*)")
+class TestPoolConcurrency(unittest.TestCase):
+    """Connection-burn regression (2026-11-08): under thread bursts
+    the old get_connection() dropped the whole pool on PoolError, so
+    every exhaustion abandoned 5 checked-out connections (they
+    returned to the orphaned pool and were never reused) and the
+    fresh pool opened 5 new logins — hundreds/hour, tripping the
+    server's max_connections_per_hour (1226) and killing the live
+    bot's writes. Borrows are now gated by a semaphore sized to the
+    pool: a 6th concurrent borrower WAITS for a free slot, and the
+    pool is never reset on exhaustion."""
+
+    def setUp(self):
+        # Fresh pool so the physical-login count starts at zero.
+        bot._reset_mysql_pool()
+
+    def tearDown(self):
+        bot._reset_mysql_pool()
+
+    def _counted_connects(self):
+        """Count physical logins: patch MySQLConnection.connect and
+        return (count_list, orig, patched). Restore in a finally."""
+        import mysql.connector.connection as _mc_conn
+
+        count = [0]
+        orig = _mc_conn.MySQLConnection.connect
+
+        def counted(self, *a, **k):
+            count[0] += 1
+            return orig(self, *a, **k)
+
+        return count, orig, counted
+
+    def test_burst_does_not_burn_connections(self):
+        import mysql.connector.connection as _mc_conn
+
+        count, orig, counted = self._counted_connects()
+        errors = []
+        done = [0]
+        lock = threading.Lock()
+        pool_before = None
+        try:
+            _mc_conn.MySQLConnection.connect = counted
+            # Warm up: one borrow creates the pool object to compare.
+            with bot.get_connection() as conn:
+                conn.execute("SELECT 1").fetchone()
+            pool_before = bot._MYSQL_POOL
+
+            def worker():
+                for _ in range(8):
+                    try:
+                        with bot.get_connection() as conn:
+                            conn.execute("SELECT 1").fetchone()
+                            time.sleep(0.05)
+                        with lock:
+                            done[0] += 1
+                    except Exception as exc:  # noqa: BLE001 - counted
+                        with lock:
+                            errors.append(str(exc)[:100])
+
+            threads = [threading.Thread(target=worker) for _ in range(20)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+        finally:
+            _mc_conn.MySQLConnection.connect = orig
+
+        self.assertEqual(errors, [])
+        self.assertEqual(done[0], 160)
+        # ~5 physical logins for 160 borrows (one spare allowed for
+        # a stray reconnect); the old code burned 300+ here.
+        self.assertLessEqual(count[0], bot._MYSQL_POOL_SIZE + 1)
+        # Same pool object throughout: no reset happened.
+        self.assertIs(bot._MYSQL_POOL, pool_before)
+
+    def test_rate_limit_error_never_resets_or_retries(self):
+        # 1226 (max_connections_per_hour): the server is refusing
+        # NEW logins. A retry or a pool rebuild would only burn more
+        # attempts — get_connection must surface it immediately,
+        # with no retry and no pool reset.
+        import db as _db
+        import mysql.connector as _mc
+
+        calls = [0]
+
+        class _FailingPool:
+            def get_connection(self):
+                calls[0] += 1
+                raise _mc.errors.DatabaseError(
+                    "User has exceeded the 'max_connections_per_hour' "
+                    "resource",
+                    errno=1226,
+                )
+
+        with _db.get_connection() as conn:
+            conn.execute("SELECT 1").fetchone()
+        pool_before = _db._MYSQL_POOL
+        orig = _db._get_mysql_pool
+        try:
+            _db._get_mysql_pool = lambda: _FailingPool()
+            with self.assertRaises(_mc.errors.DatabaseError):
+                _db.get_connection()
+        finally:
+            _db._get_mysql_pool = orig
+        self.assertEqual(calls[0], 1)  # no retry
+        self.assertIs(_db._MYSQL_POOL, pool_before)  # no reset
+
+    def test_exhaustion_waits_instead_of_failing(self):
+        # Hold every pool slot, then a 6th borrow must WAIT and
+        # succeed — not raise PoolError, and not trigger a reset.
+        holding = []
+        holding_lock = threading.Lock()
+
+        def holder():
+            with bot.get_connection() as conn:
+                with holding_lock:
+                    holding.append(True)
+                time.sleep(0.6)
+                conn.execute("SELECT 1").fetchone()
+
+        threads = [threading.Thread(target=holder) for _ in range(5)]
+        pool_before = None
+        try:
+            # Warm up so the pool object exists to compare.
+            with bot.get_connection() as conn:
+                conn.execute("SELECT 1").fetchone()
+            pool_before = bot._MYSQL_POOL
+            for t in threads:
+                t.start()
+            deadline = time.monotonic() + 10
+            while len(holding) < 5 and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertEqual(len(holding), 5)
+            t0 = time.monotonic()
+            with bot.get_connection() as conn:
+                conn.execute("SELECT 1").fetchone()
+            waited = time.monotonic() - t0
+        finally:
+            for t in threads:
+                t.join()
+
+        # It waited for a holder to release (not instant), but well
+        # inside the borrow timeout — and the pool was never reset.
+        self.assertGreater(waited, 0.2)
+        self.assertLess(waited, 10)
+        self.assertIs(bot._MYSQL_POOL, pool_before)
 
 
 if __name__ == "__main__":

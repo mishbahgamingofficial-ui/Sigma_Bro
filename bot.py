@@ -103,6 +103,7 @@ _FACADE = {
     "_MYSQL_DDL": "db",
     "_MYSQL_POOL": "db",
     "_MYSQL_POOL_AUTOCOMMIT": "db",
+    "_MYSQL_POOL_SIZE": "db",
     "_MYSQL_SESSION_CONFIGURED": "db",
     "_MySQLConnection": "db",
     "_MySQLCursor": "db",
