@@ -21,7 +21,7 @@ import os
 from buttons import _MEDIA_KINDS_WITHOUT_CAPTION, build_button_analytics_digest, build_custom_button_rows, button_window_status, format_window_ist, get_button_messages, get_growth_metrics, media_to_input_file, record_button_click, should_send_button_digest
 from db import build_backup_data, get_setting, increment_click, normalise_user_tier, save_user, set_setting, user_tier_label
 from emojis import PREMIUM_EMOJI, edit_premium, ibtn, premium_entities_for, render_button_message, reply_premium, respond_premium, send_premium, ubtn
-from tickets import close_ticket, create_ticket, get_open_ticket
+from tickets import close_stale_tickets, close_ticket, create_ticket, get_open_ticket
 from ui import admin_header, admin_section, get_uptime, make_bar, play_animation, ui_header
 
 
@@ -757,22 +757,45 @@ async def custom_button_tap(event):
 # ------------------ AUTO BACKUP (EVERY 6 HOURS & SEND TO ADMINS) ------------------
 async def daily_button_analytics_digest():
     """Once a day (~09:00 IST) send the admins yesterday's button
-    digest. The sent day (IST date) is stored in settings, so a
-    restart mid-day never double-sends, and a zero-tap day sends
-    nothing but still marks the day done. Checks every 10 minutes."""
+    digest, and auto-close stale open tickets (3+ days, no message).
+    The sent day (IST date) is stored in settings, so a restart
+    mid-day never double-sends, and a zero-tap day sends nothing but
+    still marks the day done. Checks every 10 minutes."""
     while True:
         try:
             now_ist = datetime.now(config.IST)
             last_sent = get_setting("button_digest_last_sent", "")
             if should_send_button_digest(now_ist, last_sent):
+                # Stale tickets: silent auto-close, once a day. The
+                # count is logged and reported to the admins below.
+                closed_n = close_stale_tickets(days=3)
+                if closed_n:
+                    config.logger.info(
+                        f"Stale tickets auto-closed: {closed_n}"
+                    )
                 digest = build_button_analytics_digest()
                 set_setting(
                     "button_digest_last_sent", now_ist.strftime("%Y-%m-%d")
                 )
                 if digest:
+                    if closed_n:
+                        digest += (
+                            f"\n\n🧹 *Stale tickets auto-closed: `{closed_n}` "
+                            f"(3+ din purane, bina reply ke).*"
+                        )
                     for admin_id in state.ADMIN_IDS:
                         try:
                             await send_premium(admin_id, digest)
+                        except Exception:
+                            pass
+                elif closed_n:
+                    note = (
+                        "🧹 **Stale tickets auto-closed:** "
+                        f"`{closed_n}` *(3+ din purane, bina reply ke).*"
+                    )
+                    for admin_id in state.ADMIN_IDS:
+                        try:
+                            await send_premium(admin_id, note)
                         except Exception:
                             pass
         except Exception as e:

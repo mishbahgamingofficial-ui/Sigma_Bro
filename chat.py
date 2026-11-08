@@ -9,13 +9,43 @@ import asyncio
 import re
 from db import increment_click, normalise_user_tier, save_user
 from emojis import PREMIUM_EMOJI, edit_premium, ibtn, reply_premium, send_premium
-from tickets import add_ticket_message, build_intercept_caption, create_ticket
+from tickets import add_ticket_message, build_intercept_caption, create_ticket, get_open_ticket
 from ui import ADMIN_KB_LABELS, check_rate_limit
 
 
 
 
 # ------------------ TWO-WAY CHAT & AUTO-REPLY ------------------
+_GREETINGS = {
+    "hi", "hii", "hy", "hyy", "hello", "helloo", "helo", "hellow",
+    "hallo", "hey", "heyy", "namaste", "namaskar", "salam", "salaam",
+    "assalamualaikum", "assalamu alaikum", "good morning",
+    "good afternoon", "good evening", "goodmorning", "goodafternoon",
+    "goodevening", "ram ram", "pranam", "sat sri akal",
+}
+
+GREETING_REPLY = (
+    "👋 **Hey!** Main **Harsh Bhai Help** bot hoon.\n\n"
+    "👉 *Menu dekhne ke liye /start dabao, ya apna sawal yahin likh do — "
+    "admin jald jawab dega.*"
+)
+
+
+def is_greeting(text: str) -> bool:
+    """True ONLY for a bare greeting — nothing else in the message.
+    Normalises (lowercase, strips punctuation/emoji, collapses 3+
+    repeated letters to 2) then matches the set above. Strict on
+    purpose: "hello mujhe hack chahiye" is a real request and must
+    still open a ticket; "helloooo" / "hiii 👋" are just greetings."""
+    if not text:
+        return False
+    s = text.lower()
+    s = re.sub(r"[^a-z ]", " ", s)
+    s = re.sub(r"(.)\1{2,}", r"\1\1", s)
+    s = re.sub(r"\s+", " ", s).strip()
+    return s in _GREETINGS
+
+
 @core.client.on(events.NewMessage(incoming=True, func=lambda e: e.is_private))
 async def seamless_chat_handler(event):
     if event.sender_id in state.banned_users or event.sender_id in state.admin_chat_state:
@@ -31,6 +61,17 @@ async def seamless_chat_handler(event):
         if check_rate_limit(event.sender_id):
             return
         # --- USER TO ADMIN ---
+        # Greeting flood guard (2026-11-08): most DMs are just "hy" /
+        # "hello" — each one opened a ticket (600+ and counting). A bare
+        # greeting with NO open ticket gets this short auto-reply and
+        # opens nothing; the next real message opens a ticket as usual.
+        # A greeting inside an open ticket still goes to the admins.
+        if is_greeting(text) and not get_open_ticket(event.sender_id):
+            try:
+                await send_premium(event.sender_id, GREETING_REPLY)
+            except Exception:
+                pass
+            return
         # No Contact Support button anymore: a user's first DM opens
         # the support session by itself, then the message is relayed.
         if not state.user_chat_state.get(event.sender_id):

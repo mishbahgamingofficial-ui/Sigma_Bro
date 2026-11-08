@@ -416,6 +416,30 @@ async def admin_callback_router(event):
         await edit_premium(event, text, buttons=btns)
         return
 
+    if data.startswith("adm_tickets_page_"):
+        # adm_tickets_page_<filter>_<n>, e.g. adm_tickets_page_open_2.
+        # Old in-flight keyboards (adm_tickets_page_<n>) still parse:
+        # they default to the open filter.
+        parts = data.split("_")
+        try:
+            page = int(parts[-1])
+        except ValueError:
+            return await event.answer("❌ Bad page.", alert=True)
+        status_filter = (
+            parts[3] if len(parts) > 4 and parts[3] in ("open", "all") else "open"
+        )
+        await event.answer()
+        text, btns = build_tickets_payload(page=page, status_filter=status_filter)
+        await edit_premium(event, text, buttons=btns)
+        return
+
+    if data in ("adm_tickets_filter_open", "adm_tickets_filter_all"):
+        status_filter = "open" if data == "adm_tickets_filter_open" else "all"
+        await event.answer()
+        text, btns = build_tickets_payload(page=0, status_filter=status_filter)
+        await edit_premium(event, text, buttons=btns)
+        return
+
     if data.startswith("adm_ticket_"):
         try:
             ticket_id = int(data.split("_")[-1])

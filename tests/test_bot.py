@@ -2835,6 +2835,175 @@ class TestSupportTickets(unittest.TestCase):
             for row in detail_btns for b in row
         ))
 
+    def test_tickets_payload_stays_within_telegram_limits(self):
+        # LIVE BUG (2026-11-08): the unbounded list broke the Tickets
+        # section once tickets passed ~75 — 196 tickets built 9,400
+        # chars / 198 buttons, over Telegram's 4,096 chars / 100
+        # buttons, so the edit threw and the tap did nothing.
+        # Tickets are now 600+ live, so both filters are checked.
+        for n in (200, 600):
+            for uid in range(2000, 2000 + n):
+                bot.create_ticket(uid)
+            last_page = n // 20 - 1
+            for status_filter in ("open", "all"):
+                for page in (0, last_page):
+                    text, btns = bot.build_tickets_payload(
+                        page=page, status_filter=status_filter
+                    )
+                    self.assertLessEqual(len(text), 4096)
+                    self.assertLessEqual(sum(len(r) for r in btns), 100)
+            with sqlite3.connect(self._tmp_db) as conn:
+                conn.execute("DELETE FROM support_ticket_messages")
+                conn.execute("DELETE FROM support_tickets")
+
+    def test_tickets_payload_pagination_slices(self):
+        # 45 tickets, all open, newest first: page 0 = #45..#26,
+        # page 1 = #25..#6, page 2 = #5..#1.
+        for uid in range(3000, 3000 + 45):
+            bot.create_ticket(uid)
+
+        def datas(btns):
+            return [b.type.data for row in btns for b in row]
+
+        text0, btns0 = bot.build_tickets_payload(page=0)
+        self.assertIn("Page — `1 / 3`", text0)
+        self.assertIn("`#45`", text0)
+        self.assertIn("`#26`", text0)
+        self.assertNotIn("`#25`", text0)
+        self.assertNotIn(b"adm_tickets_page_open_0", datas(btns0))
+        self.assertIn(b"adm_tickets_page_open_1", datas(btns0))
+
+        text1, btns1 = bot.build_tickets_payload(page=1)
+        self.assertIn("Page — `2 / 3`", text1)
+        self.assertIn("`#25`", text1)
+        self.assertIn("`#6`", text1)
+        self.assertNotIn("`#26`", text1)
+        self.assertNotIn("`#5`", text1)
+        self.assertIn(b"adm_tickets_page_open_0", datas(btns1))
+        self.assertIn(b"adm_tickets_page_open_2", datas(btns1))
+
+        text2, btns2 = bot.build_tickets_payload(page=2)
+        self.assertIn("Page — `3 / 3`", text2)
+        self.assertIn("`#5`", text2)
+        self.assertIn("`#1`", text2)
+        self.assertNotIn("`#6`", text2)
+        self.assertIn(b"adm_tickets_page_open_1", datas(btns2))
+        self.assertNotIn(b"adm_tickets_page_open_3", datas(btns2))
+
+    def test_tickets_payload_page_clamps(self):
+        for uid in range(4000, 4000 + 25):
+            bot.create_ticket(uid)
+        # Negative page -> first page; huge page -> last page.
+        text_low, _ = bot.build_tickets_payload(page=-5)
+        self.assertIn("Page — `1 / 2`", text_low)
+        self.assertIn("`#25`", text_low)
+        text_high, _ = bot.build_tickets_payload(page=999)
+        self.assertIn("Page — `2 / 2`", text_high)
+        self.assertIn("`#1`", text_high)
+        self.assertNotIn("`#25`", text_high)
+        # Defaults stay backward-compatible: no args = page 0.
+        text_def, _ = bot.build_tickets_payload()
+        self.assertIn("Page — `1 / 2`", text_def)
+
+    def test_tickets_payload_defaults_to_open_only(self):
+        # The list defaults to OPEN (what needs action); closed
+        # tickets hide behind the "All tickets" toggle.
+        a, _ = bot.create_ticket(5001)
+        b, _ = bot.create_ticket(5002)
+        c, _ = bot.create_ticket(5003)
+        bot.close_ticket(c["id"])
+        text, btns = bot.build_tickets_payload()
+        datas = [x.type.data for row in btns for x in row]
+        self.assertIn("**Open** — `2` · **Total** — `3`", text)
+        self.assertIn(f"`#{a['id']}`", text)
+        self.assertIn(f"`#{b['id']}`", text)
+        self.assertNotIn(f"`#{c['id']}`", text)
+        self.assertIn(b"adm_tickets_filter_all", datas)
+        self.assertNotIn(b"adm_tickets_filter_open", datas)
+        text_all, btns_all = bot.build_tickets_payload(status_filter="all")
+        self.assertIn(f"`#{c['id']}`", text_all)
+        datas_all = [x.type.data for row in btns_all for x in row]
+        self.assertIn(b"adm_tickets_filter_open", datas_all)
+        self.assertNotIn(b"adm_tickets_filter_all", datas_all)
+
+    def test_tickets_payload_open_filter_paginates(self):
+        # 25 open + 5 closed: the open filter has 2 pages of open
+        # tickets only; the all filter has 2 pages of everything.
+        closed_ids = []
+        for uid in range(6000, 6000 + 5):
+            t, _ = bot.create_ticket(uid)
+            bot.close_ticket(t["id"])
+            closed_ids.append(t["id"])
+        for uid in range(6100, 6100 + 25):
+            bot.create_ticket(uid)
+        text0, _ = bot.build_tickets_payload(page=0)
+        self.assertIn("Page — `1 / 2`", text0)
+        for cid in closed_ids:
+            self.assertNotIn(f"`#{cid}`", text0)
+        text1, _ = bot.build_tickets_payload(page=1)
+        self.assertIn("Page — `2 / 2`", text1)
+        for cid in closed_ids:
+            self.assertNotIn(f"`#{cid}`", text1)
+        text_all1, _ = bot.build_tickets_payload(page=1, status_filter="all")
+        self.assertIn("Page — `2 / 2`", text_all1)
+        self.assertTrue(any(f"`#{cid}`" in text_all1 for cid in closed_ids))
+
+    def test_close_stale_tickets_closes_only_stale_open(self):
+        from datetime import datetime, timedelta
+
+        old = (datetime.now() - timedelta(days=5)).strftime("%Y-%m-%d %H:%M")
+        stale, _ = bot.create_ticket(7001)
+        recent, _ = bot.create_ticket(7002)
+        closed, _ = bot.create_ticket(7003)
+        bot.close_ticket(closed["id"])
+        with sqlite3.connect(self._tmp_db) as conn:
+            conn.execute(
+                "UPDATE support_tickets SET last_message_at=? WHERE id=?",
+                (old, stale["id"]),
+            )
+            conn.execute(
+                "UPDATE support_tickets SET last_message_at=? WHERE id=?",
+                (old, closed["id"]),
+            )
+        bot.user_chat_state[7001] = True
+        closed_n = bot.close_stale_tickets(days=3)
+        self.assertEqual(closed_n, 1)
+        self.assertEqual(bot.get_ticket(stale["id"])["status"], "closed")
+        self.assertTrue(bot.get_ticket(stale["id"])["closed_at"])
+        self.assertEqual(bot.get_ticket(recent["id"])["status"], "open")
+        self.assertEqual(bot.get_ticket(closed["id"])["status"], "closed")
+        # Mirrors a manual close: the next DM opens a NEW ticket.
+        self.assertNotIn(7001, bot.user_chat_state)
+
+    def test_close_stale_tickets_sends_no_notification(self):
+        from datetime import datetime, timedelta
+
+        old = (datetime.now() - timedelta(days=5)).strftime("%Y-%m-%d %H:%M")
+        stale, _ = bot.create_ticket(7001)
+        with sqlite3.connect(self._tmp_db) as conn:
+            conn.execute(
+                "UPDATE support_tickets SET last_message_at=? WHERE id=?",
+                (old, stale["id"]),
+            )
+        sent = []
+
+        async def _fake_send(entity, text=None, **kwargs):
+            sent.append((entity, text))
+
+        old_send = bot.send_premium
+        bot.send_premium = _fake_send
+        try:
+            self.assertEqual(bot.close_stale_tickets(days=3), 1)
+        finally:
+            bot.send_premium = old_send
+        self.assertEqual(sent, [])
+
+    def test_close_stale_tickets_returns_zero_when_nothing_stale(self):
+        self.assertEqual(bot.close_stale_tickets(days=3), 0)
+        ticket, _ = bot.create_ticket(7001)
+        self.assertEqual(bot.close_stale_tickets(days=3), 0)
+        self.assertEqual(bot.get_ticket(ticket["id"])["status"], "open")
+
     def test_backup_restore_round_trips_tickets(self):
         ticket, _ = bot.create_ticket(999)
         bot.add_ticket_message(ticket["id"], "user", "pehla")
@@ -2870,6 +3039,139 @@ class TestSupportTickets(unittest.TestCase):
         bot.restore_from_dict(data)
         self.assertEqual(len(bot.list_tickets()), 1)
         self.assertEqual(bot.list_tickets()[0]["id"], ticket["id"])
+
+
+class TestIsGreeting(unittest.TestCase):
+    """is_greeting() matches ONLY a bare greeting — anything else in
+    the message means a real request that must open a ticket."""
+
+    def test_bare_greetings_match(self):
+        for text in (
+            "hy", "hello", "hellow", "hii", "hey", "namaste",
+            "HELLO", "Hello!", "hiii 👋", "👋 hello", "helloooo",
+            "heyy", "good morning", "Good Morning!", "assalamualaikum",
+            "salam", "helo", "hallo", "  hello  ", "GOOD EVENING",
+            "sat sri akal", "ram ram", "salaam",
+        ):
+            self.assertTrue(bot.is_greeting(text), text)
+
+    def test_anything_else_does_not_match(self):
+        for text in (
+            "", "hello mujhe hack chahiye", "hi bro help karo",
+            "mere paise", "hello bro", "hi, mujhe number hack chahiye",
+            "good morning sir mujhe help chahiye", "ok", "123",
+            "👋", "hellohello", "hiii bro", "namaste bhai",
+            "hey admin", "hi mujhe vip chahiye",
+        ):
+            self.assertFalse(bot.is_greeting(text), text)
+
+
+class TestGreetingAutoReply(unittest.IsolatedAsyncioTestCase):
+    """A bare "hy"/"hello" DM must NOT open a ticket (2026-11-08):
+    600+ tickets were mostly greetings. It gets one short auto-reply
+    instead; a real message still opens a ticket, and a greeting
+    inside an open ticket still goes to the admins."""
+
+    def setUp(self):
+        self._old_db_path = bot.DB_PATH
+        self._tmp_db = os.path.join(
+            tempfile.mkdtemp(prefix="sigma_bro_greet_"), "bot_data.db"
+        )
+        bot.DB_PATH = type(bot.DB_PATH)(self._tmp_db)
+        bot.custom_buttons.clear()
+        bot.tracked_users.clear()
+        bot.user_chat_state.clear()
+        bot.auto_replies.clear()
+        bot.rate_limit_bucket.clear()
+        bot.init_db()
+
+    def tearDown(self):
+        bot.custom_buttons.clear()
+        bot.tracked_users.clear()
+        bot.user_chat_state.clear()
+        bot.auto_replies.clear()
+        bot.rate_limit_bucket.clear()
+        bot.DB_PATH = self._old_db_path
+        try:
+            os.remove(self._tmp_db)
+        except OSError:
+            pass
+
+    async def _drive(self, sender_id, raw_text):
+        event = _FakeEvent()
+        event.sender_id = sender_id
+        event.raw_text = raw_text
+        event.media = None
+        event.is_reply = False
+
+        async def _get_sender():
+            return SimpleNamespace(first_name="Test")
+
+        event.get_sender = _get_sender
+        sent = []
+
+        async def _fake_send(entity, text=None, **kwargs):
+            sent.append((entity, text))
+
+        class _FakeMsg:
+            async def delete(self):
+                return None
+
+        async def _fake_reply(event_, text=None, **kwargs):
+            return _FakeMsg()
+
+        async def _fake_edit(target, text=None, **kwargs):
+            return None
+
+        old = (bot.send_premium, bot.reply_premium, bot.edit_premium)
+        bot.send_premium = _fake_send
+        bot.reply_premium = _fake_reply
+        bot.edit_premium = _fake_edit
+        try:
+            await bot.seamless_chat_handler(event)
+        finally:
+            bot.send_premium, bot.reply_premium, bot.edit_premium = old
+        return sent
+
+    async def test_greeting_variants_get_auto_reply_no_ticket(self):
+        variants = (
+            "hy", "hello", "hellow", "hii", "hey", "namaste",
+            "HELLO", "Hello!", "hiii 👋", "👋 hello", "helloooo",
+            "heyy", "good morning", "Good Morning!", "assalamualaikum",
+            "salam", "helo", "hallo",
+        )
+        for i, text in enumerate(variants):
+            uid = 8000 + i
+            sent = await self._drive(uid, text)
+            self.assertIsNone(bot.get_open_ticket(uid), text)
+            to_user = [t for e, t in sent if e == uid]
+            self.assertEqual(len(to_user), 1, text)
+            self.assertIn("/start", to_user[0], text)
+            self.assertFalse(
+                any(e in (111, 222) for e, _ in sent), text
+            )
+
+    async def test_greeting_plus_question_opens_ticket(self):
+        sent = await self._drive(8100, "hello mujhe hack chahiye")
+        ticket = bot.get_open_ticket(8100)
+        self.assertIsNotNone(ticket)
+        self.assertEqual(
+            [e for e, _ in sent if e == 8100], [],
+        )
+        self.assertTrue(any(e in (111, 222) for e, _ in sent))
+
+    async def test_non_greeting_opens_ticket(self):
+        sent = await self._drive(8101, "mere paise wapas chahiye")
+        self.assertIsNotNone(bot.get_open_ticket(8101))
+        self.assertEqual([e for e, _ in sent if e == 8101], [])
+
+    async def test_greeting_with_open_ticket_goes_to_ticket(self):
+        ticket, _ = bot.create_ticket(8102)
+        sent = await self._drive(8102, "hello")
+        self.assertEqual([e for e, _ in sent if e == 8102], [])
+        self.assertEqual(bot.get_ticket(ticket["id"])["status"], "open")
+        msgs = bot.get_ticket_messages(ticket["id"])
+        self.assertEqual([m["text"] for m in msgs], ["hello"])
 
 
 class TestSupportTicketsHandlers(unittest.IsolatedAsyncioTestCase):
@@ -2998,6 +3300,32 @@ class TestSupportTicketsHandlers(unittest.IsolatedAsyncioTestCase):
             b.type.data == f"adm_ticket_{ticket['id']}".encode()
             for row in replies[0][2]["buttons"] for b in row
         ))
+
+    async def test_tickets_list_paginates_via_router(self):
+        for uid in range(9000, 9000 + 25):
+            bot.create_ticket(uid)
+
+        async def _route(data: bytes):
+            event = _FakeEvent()
+            event.sender_id = 111
+            event.data = data
+            self._answering(event)
+            await bot.admin_callback_router(event)
+            edits = [c for c in event.calls if c[0] == "edit"]
+            self.assertEqual(len(edits), 1)
+            return edits[0][1]
+
+        text0 = await _route(b"adm_open_tickets")
+        # edit_premium renders markdown to plain text + entities,
+        # so the edited text has no ** or ` markers.
+        self.assertIn("Page — 1 / 2", text0)
+        text1 = await _route(b"adm_tickets_page_open_1")
+        self.assertIn("Page — 2 / 2", text1)
+        text_all = await _route(b"adm_tickets_filter_all")
+        self.assertIn("Total — 25", text_all)
+        # Out-of-range page clamps instead of erroring.
+        text_clamped = await _route(b"adm_tickets_page_open_99")
+        self.assertIn("Page — 2 / 2", text_clamped)
 
 
 class TestAdminDesignSystem(unittest.TestCase):
@@ -3142,7 +3470,12 @@ class TestAdminDesignSystem(unittest.TestCase):
     def test_tickets_payload_empty_state(self):
         text, btns = bot.build_tickets_payload()
         self.assertIn("Abhi koi ticket nahi hai.", text)
-        self.assertEqual(btns, [bot.HOME_BACK_ROW])
+        # Empty list still offers the All/Open filter toggle.
+        self.assertEqual(len(btns), 2)
+        self.assertEqual(btns[1], bot.HOME_BACK_ROW)
+        self.assertEqual(
+            [b.type.data for b in btns[0]], [b"adm_tickets_filter_all"]
+        )
 
     def test_ticket_detail_new_format(self):
         ticket, _ = bot.create_ticket(999)

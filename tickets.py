@@ -1,6 +1,7 @@
 """Support ticket system (split from bot.py)."""
 
-from datetime import datetime
+import state
+from datetime import datetime, timedelta
 from db import VIP_TIER_LABELS, _ticket_row_to_dict, get_connection, get_ticket_messages
 from emojis import PREMIUM_EMOJI, ibtn
 from ui import HOME_BACK_ROW, admin_empty, admin_header, admin_section
@@ -148,21 +149,66 @@ def reopen_ticket(ticket_id: int) -> dict | None:
 
 
 
-def build_tickets_payload() -> tuple[str, list]:
-    """Admin Tickets list: open tickets first, then closed, newest
-    first. Each row opens that ticket's detail."""
+def build_tickets_payload(
+    page: int = 0, per_page: int = 20, status_filter: str = "open"
+) -> tuple[str, list]:
+    """Admin Tickets list — OPEN tickets by default (they are the ones
+    needing action), newest first, 20 per page, with an "All tickets"
+    toggle. Telegram caps a message at 4,096 chars / 100 inline
+    buttons, and the old unbounded list broke the section once
+    tickets passed ~75 (196 tickets = 9,400 chars and 198 buttons,
+    so the edit threw and the tap did nothing). `status_filter` is
+    "open" or "all"; page numbers clamp to the valid range, never an
+    error. Header counts always cover ALL tickets."""
     tickets = list_tickets()
     open_n = sum(1 for t in tickets if t["status"] == "open")
+    shown = tickets if status_filter == "all" else [
+        t for t in tickets if t["status"] == "open"
+    ]
+    try:
+        per_page = int(per_page)
+    except (TypeError, ValueError):
+        per_page = 20
+    per_page = max(1, per_page)
+    total_pages = max(1, -(-len(shown) // per_page))
+    try:
+        page = int(page)
+    except (TypeError, ValueError):
+        page = 0
+    page = max(0, min(page, total_pages - 1))
+    if status_filter == "all":
+        filter_row = [
+            ibtn(
+                "Open only",
+                data=b"adm_tickets_filter_open",
+                icon=PREMIUM_EMOJI["check"],
+            )
+        ]
+    else:
+        filter_row = [
+            ibtn(
+                "All tickets",
+                data=b"adm_tickets_filter_all",
+                icon=PREMIUM_EMOJI["inbox"],
+            )
+        ]
     text = (
         f"{admin_header('🎫 SUPPORT TICKETS', 'CONTACT SUPPORT')}\n\n"
         f"**Open** — `{open_n}` · **Total** — `{len(tickets)}`\n\n"
     )
-    if not tickets:
-        text += admin_empty("Abhi koi ticket nahi hai.")
-        return text, [HOME_BACK_ROW]
+    if not shown:
+        text += admin_empty(
+            "Abhi koi ticket nahi hai."
+            if not tickets
+            else "Abhi koi OPEN ticket nahi hai."
+        )
+        return text, [filter_row, HOME_BACK_ROW]
+    if total_pages > 1:
+        text += f"Page — `{page + 1} / {total_pages}`\n\n"
+    page_tickets = shown[page * per_page:(page + 1) * per_page]
     lines = []
     btns = []
-    for t in tickets:
+    for t in page_tickets:
         mark = "🟢 OPEN" if t["status"] == "open" else "🔴 CLOSED"
         lines.append(
             f"• `#{t['id']}` — `{t['user_id']}` · {mark} · `{t['created_at']}`"
@@ -178,8 +224,73 @@ def build_tickets_payload() -> tuple[str, list]:
             ]
         )
     text += "\n".join(lines)
+    if total_pages > 1:
+        nav = []
+        if page > 0:
+            nav.append(
+                ibtn(
+                    "Prev",
+                    data=f"adm_tickets_page_{status_filter}_{page - 1}".encode(),
+                    icon=PREMIUM_EMOJI["left"],
+                )
+            )
+        if page < total_pages - 1:
+            nav.append(
+                ibtn(
+                    "Next",
+                    data=f"adm_tickets_page_{status_filter}_{page + 1}".encode(),
+                    icon=PREMIUM_EMOJI["right"],
+                )
+            )
+        btns.append(nav)
+    btns.append(filter_row)
     btns.append(HOME_BACK_ROW)
     return text, btns
+
+
+
+def close_stale_tickets(days: int = 3, now=None) -> int:
+    """Auto-close open tickets with no message for `days` days.
+    SILENT — no user notification (closing hundreds at once would
+    spam users and risk Telegram flood limits). Returns how many
+    were closed. Runs once a day from the ~09:00 IST digest job.
+    The manual close flow still notifies the user; this one never
+    does. A ticket counts as stale by last_message_at (created_at
+    when that is missing)."""
+    try:
+        days = int(days)
+    except (TypeError, ValueError):
+        days = 3
+    days = max(0, days)
+    ref = now or datetime.now()
+    cutoff = (ref - timedelta(days=days)).strftime("%Y-%m-%d %H:%M")
+    closed_at = ref.strftime("%Y-%m-%d %H:%M")
+    stale_where = (
+        "status='open' AND (last_message_at < ? OR "
+        "(last_message_at IS NULL AND created_at < ?))"
+    )
+    try:
+        with get_connection() as conn:
+            rows = conn.execute(
+                "SELECT user_id FROM support_tickets WHERE " + stale_where,
+                (cutoff, cutoff),
+            ).fetchall()
+            if not rows:
+                return 0
+            conn.execute(
+                "UPDATE support_tickets SET status='closed', closed_at=? "
+                "WHERE " + stale_where,
+                (closed_at, cutoff, cutoff),
+            )
+    except Exception:
+        return 0
+    # Mirror a manual close: the user's next DM opens a NEW ticket.
+    for (user_id,) in rows:
+        try:
+            state.user_chat_state.pop(int(user_id), None)
+        except Exception:
+            pass
+    return len(rows)
 
 
 
