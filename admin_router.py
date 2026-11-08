@@ -14,7 +14,7 @@ import os
 import time
 from admin import BROADCAST_AUDIENCES, _cb_more_prompt, _cb_state_messages, _cb_style_buttons, broadcast_targets, build_auto_replies_payload, build_broadcast_audience_payload, build_broadcast_hub_payload, build_force_join_payload, build_menu_banner_payload, build_set_tier_payload, build_stats_payload, build_theme_studio_payload, render_user_dossier
 from buttons import _media_tag, build_button_analytics_payload, build_button_click_detail_payload, build_custom_button_detail_payload, build_custom_buttons_payload, button_window_line, create_custom_button, delete_custom_button, extract_media_reference, get_button_messages, parse_button_window, preview_custom_button_multi, render_text_with_button_entities, set_button_window, validate_button_colour
-from db import VIP_TIERS, VIP_TIER_LABELS, get_connection, normalise_user_tier, restore_from_dict, save_message_step, save_user, set_setting, set_user_tier
+from db import VIP_TIERS, VIP_TIER_LABELS, get_connection, normalise_user_tier, restore_from_dict, run_db, save_message_step, save_user, schedule_db, set_setting, set_user_tier
 from emojis import PREMIUM_EMOJI, _shift_entity_objects, _utf16_len, button_icon_from_entities, edit_premium, extract_entities_for_text, ibtn, prepare_button_text, render_premium_with_name, reply_premium, respond_premium, send_premium
 from handlers import build_admin_home_text, get_admin_inline_hub, send_user_menu
 from tickets import build_ticket_detail_payload, build_tickets_payload, close_ticket, reopen_ticket
@@ -94,7 +94,7 @@ async def admin_callback_router(event):
     # --- Custom message buttons: manage / create / delete ---
     if data == "adm_open_cb":
         await event.answer()
-        text, ents, btns = build_custom_buttons_payload()
+        text, ents, btns = await run_db(build_custom_buttons_payload)
         await event.edit(text, formatting_entities=ents, buttons=btns)
         return
 
@@ -103,7 +103,7 @@ async def admin_callback_router(event):
             target_id = int(data.split("_")[-1])
         except ValueError:
             return await event.answer("❌ Bad button.", alert=True)
-        payload = build_custom_button_detail_payload(target_id)
+        payload = await run_db(build_custom_button_detail_payload, target_id)
         if payload is None:
             return await event.answer("❌ Ye button ab nahi hai.", alert=True)
         await event.answer()
@@ -217,11 +217,11 @@ async def admin_callback_router(event):
             )
         except ValueError as e:
             await event.answer(str(e), alert=True)
-            text, ents, btns = build_custom_buttons_payload()
+            text, ents, btns = await run_db(build_custom_buttons_payload)
             await event.edit(text, formatting_entities=ents, buttons=btns)
             return
         await event.answer("✅ Button created!", alert=True)
-        text, payload_ents, btns = build_custom_buttons_payload()
+        text, payload_ents, btns = await run_db(build_custom_buttons_payload)
         # Echo the name with the admin's OWN premium emoji, same as
         # BUTTON NAME LOCKED — not the map's version of it. The
         # payload's own entities (every button's name + preview)
@@ -239,7 +239,7 @@ async def admin_callback_router(event):
     if data == "adm_cb_cancel":
         state.admin_chat_state.pop(admin_id, None)
         await event.answer("Cancelled")
-        text, ents, btns = build_custom_buttons_payload()
+        text, ents, btns = await run_db(build_custom_buttons_payload)
         await event.edit(text, formatting_entities=ents, buttons=btns)
         return
 
@@ -287,7 +287,7 @@ async def admin_callback_router(event):
             await event.answer("🗑 Button deleted!", alert=True)
         else:
             await event.answer("❌ Ye button ab nahi hai.", alert=True)
-        text, payload_ents, btns = build_custom_buttons_payload()
+        text, payload_ents, btns = await run_db(build_custom_buttons_payload)
         head_plain, head_ents = render_premium_with_name(
             f"🗑 **Button delete ho gaya:** `{name}`\n\n",
             name,
@@ -300,7 +300,7 @@ async def admin_callback_router(event):
 
     if data == "adm_toggle_maint_inline":
         state.maintenance_mode = not state.maintenance_mode
-        set_setting("maintenance_mode", "1" if state.maintenance_mode else "0")
+        schedule_db(set_setting, "maintenance_mode", "1" if state.maintenance_mode else "0")
         await event.answer(
             f"🔴 Maintenance: {'ON' if state.maintenance_mode else 'OFF'}", alert=True
         )
@@ -323,7 +323,7 @@ async def admin_callback_router(event):
 
     if data == "adm_open_btn_analytics":
         await event.answer()
-        text, btns = build_button_analytics_payload()
+        text, btns = await run_db(build_button_analytics_payload)
         await edit_premium(event, text, buttons=btns)
         return
 
@@ -333,7 +333,7 @@ async def admin_callback_router(event):
         except ValueError:
             return await event.answer("❌ Bad button.", alert=True)
         await event.answer()
-        text, btns = build_button_click_detail_payload(btn_id)
+        text, btns = await run_db(build_button_click_detail_payload, btn_id)
         await edit_premium(event, text, buttons=btns)
         return
 
@@ -342,8 +342,8 @@ async def admin_callback_router(event):
         if chosen in ("royal_gold", "cyberpunk", "matrix", "quantum", "stealth"):
             state.anim_style = chosen
             state.animations_enabled = chosen != "stealth"
-            set_setting("anim_style", state.anim_style)
-            set_setting("animations_enabled", "1" if state.animations_enabled else "0")
+            schedule_db(set_setting, "anim_style", state.anim_style)
+            schedule_db(set_setting, "animations_enabled", "1" if state.animations_enabled else "0")
             await event.answer(f"🎬 Theme set to {state.anim_style.upper()}!", alert=True)
             text, btns = build_theme_studio_payload()
             try:
@@ -354,7 +354,7 @@ async def admin_callback_router(event):
 
     if data == "adm_mb_toggle_anim":
         state.animations_enabled = not state.animations_enabled
-        set_setting("animations_enabled", "1" if state.animations_enabled else "0")
+        schedule_db(set_setting, "animations_enabled", "1" if state.animations_enabled else "0")
         anim_stat = "🟢 ON" if state.animations_enabled else "🔴 OFF"
         await event.answer(f"🎬 Animations: {anim_stat}", alert=True)
         text, btns = build_menu_banner_payload()
@@ -412,7 +412,7 @@ async def admin_callback_router(event):
     # --- Support tickets: list / detail / close / reopen ---
     if data == "adm_open_tickets":
         await event.answer()
-        text, btns = build_tickets_payload()
+        text, btns = await run_db(build_tickets_payload)
         await edit_premium(event, text, buttons=btns)
         return
 
@@ -429,14 +429,14 @@ async def admin_callback_router(event):
             parts[3] if len(parts) > 4 and parts[3] in ("open", "all") else "open"
         )
         await event.answer()
-        text, btns = build_tickets_payload(page=page, status_filter=status_filter)
+        text, btns = await run_db(build_tickets_payload, page=page, status_filter=status_filter)
         await edit_premium(event, text, buttons=btns)
         return
 
     if data in ("adm_tickets_filter_open", "adm_tickets_filter_all"):
         status_filter = "open" if data == "adm_tickets_filter_open" else "all"
         await event.answer()
-        text, btns = build_tickets_payload(page=0, status_filter=status_filter)
+        text, btns = await run_db(build_tickets_payload, page=0, status_filter=status_filter)
         await edit_premium(event, text, buttons=btns)
         return
 
@@ -446,7 +446,7 @@ async def admin_callback_router(event):
         except ValueError:
             return await event.answer("❌ Bad ticket.", alert=True)
         await event.answer()
-        text, btns = build_ticket_detail_payload(ticket_id)
+        text, btns = await run_db(build_ticket_detail_payload, ticket_id)
         await edit_premium(event, text, buttons=btns)
         return
 
@@ -455,7 +455,7 @@ async def admin_callback_router(event):
             ticket_id = int(data.split("_")[-1])
         except ValueError:
             return await event.answer("❌ Bad ticket.", alert=True)
-        ticket = close_ticket(ticket_id)
+        ticket = await run_db(close_ticket, ticket_id)
         if not ticket:
             return await event.answer("❌ Ticket nahi mila.", alert=True)
         state.user_chat_state[ticket["user_id"]] = False
@@ -468,7 +468,7 @@ async def admin_callback_router(event):
         except Exception:
             pass
         await event.answer(f"🎫 Ticket #{ticket['id']} closed.")
-        text, btns = build_ticket_detail_payload(ticket_id)
+        text, btns = await run_db(build_ticket_detail_payload, ticket_id)
         await edit_premium(event, text, buttons=btns)
         return
 
@@ -477,7 +477,7 @@ async def admin_callback_router(event):
             ticket_id = int(data.split("_")[-1])
         except ValueError:
             return await event.answer("❌ Bad ticket.", alert=True)
-        ticket = reopen_ticket(ticket_id)
+        ticket = await run_db(reopen_ticket, ticket_id)
         if not ticket:
             return await event.answer("❌ Ticket nahi mila.", alert=True)
         state.user_chat_state[ticket["user_id"]] = True
@@ -490,7 +490,7 @@ async def admin_callback_router(event):
         except Exception:
             pass
         await event.answer(f"🎫 Ticket #{ticket['id']} reopened.")
-        text, btns = build_ticket_detail_payload(ticket_id)
+        text, btns = await run_db(build_ticket_detail_payload, ticket_id)
         await edit_premium(event, text, buttons=btns)
         return
 
@@ -670,7 +670,7 @@ async def admin_callback_router(event):
 
     if data == "adm_mb_delbanner":
         state.banner_config = {"msg_id": 0, "chat_id": 0}
-        set_setting("banner_config", json.dumps(state.banner_config))
+        schedule_db(set_setting, "banner_config", json.dumps(state.banner_config))
         await event.answer("🗑 Banner Removed!", alert=True)
         text, btns = build_menu_banner_payload()
         await edit_premium(event, text, buttons=btns)
@@ -710,7 +710,7 @@ async def admin_callback_router(event):
 
     if data == "adm_fj_clear":
         state.force_channels = []
-        set_setting("force_channel", "")
+        schedule_db(set_setting, "force_channel", "")
         await event.answer("🔓 Force Join Disabled!", alert=True)
         text, btns = build_force_join_payload()
         await edit_premium(event, text, buttons=btns)
@@ -1006,7 +1006,7 @@ async def execute_broadcast(
                 await asyncio.sleep(e.seconds)
             except UserIsBlockedError:
                 state.blocked_users.add(uid)
-                save_user(uid, old_hash, blocked=True)
+                schedule_db(save_user, uid, old_hash, blocked=True)
                 fail += 1
             except Exception:
                 fail += 1
@@ -1140,7 +1140,7 @@ async def handle_admin_chat_state(event):
             )
         except UserIsBlockedError:
             state.blocked_users.add(target_id)
-            save_user(target_id, state.tracked_users.get(target_id, 0), blocked=True)
+            schedule_db(save_user, target_id, state.tracked_users.get(target_id, 0), blocked=True)
             await respond_premium(event, 
                 "❌ **Delivery Failed:** User has blocked the bot.",
                 buttons=[HOME_BACK_ROW],
@@ -1202,7 +1202,7 @@ async def handle_admin_chat_state(event):
             )
         state.admin_chat_state.pop(admin_id, None)
         state.user_menu_text = raw_txt
-        set_setting("user_menu_text", state.user_menu_text)
+        schedule_db(set_setting, "user_menu_text", state.user_menu_text)
         await reply_premium(event, 
             f"✅ **User Menu Prompt Updated!**\n\nPreview:\n{state.user_menu_text}",
             buttons=[HOME_BACK_ROW],
@@ -1217,7 +1217,7 @@ async def handle_admin_chat_state(event):
             )
         state.admin_chat_state.pop(admin_id, None)
         state.banner_config = {"msg_id": event.id, "chat_id": event.chat_id}
-        set_setting("banner_config", json.dumps(state.banner_config))
+        schedule_db(set_setting, "banner_config", json.dumps(state.banner_config))
         await reply_premium(event, 
             "🖼️ **VIP Menu Banner Media Updated Successfully!**",
             buttons=[HOME_BACK_ROW],
@@ -1231,7 +1231,7 @@ async def handle_admin_chat_state(event):
             )
         state.admin_chat_state.pop(admin_id, None)
         state.support_username = raw_txt if raw_txt.startswith("@") else f"@{raw_txt}"
-        set_setting("support_username", state.support_username)
+        schedule_db(set_setting, "support_username", state.support_username)
         await reply_premium(event, 
             f"✅ **Concierge Handle Updated:** `{state.support_username}`",
             buttons=[HOME_BACK_ROW],
@@ -1253,7 +1253,7 @@ async def handle_admin_chat_state(event):
             if ch and ch not in parsed_channels:
                 parsed_channels.append(ch)
         state.force_channels = parsed_channels
-        set_setting("force_channel", json.dumps(state.force_channels))
+        schedule_db(set_setting, "force_channel", json.dumps(state.force_channels))
         ch_display = ", ".join(f"@{c}" for c in state.force_channels)
         await reply_premium(event, 
             f"🔒 **Force Subscribe Gate Enabled for:** `{ch_display}`",
@@ -1469,7 +1469,7 @@ async def handle_admin_chat_state(event):
         if raw_txt.strip().lower() == "clear":
             set_button_window(btn_id, None, None)
             state.admin_chat_state.pop(admin_id, None)
-            payload = build_custom_button_detail_payload(btn_id)
+            payload = await run_db(build_custom_button_detail_payload, btn_id)
             text, ents, btns = payload
             return await event.reply(text, formatting_entities=ents, buttons=btns)
         try:
@@ -1478,7 +1478,7 @@ async def handle_admin_chat_state(event):
             return await reply_premium(event, str(e), buttons=CANCEL_BTN)
         set_button_window(btn_id, live_from, live_until)
         state.admin_chat_state.pop(admin_id, None)
-        payload = build_custom_button_detail_payload(btn_id)
+        payload = await run_db(build_custom_button_detail_payload, btn_id)
         text, ents, btns = payload
         await event.reply(text, formatting_entities=ents, buttons=btns)
 

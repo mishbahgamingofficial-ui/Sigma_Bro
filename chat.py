@@ -7,7 +7,7 @@ from telethon.errors import UserIsBlockedError
 from telethon.tl.types import InputPeerUser
 import asyncio
 import re
-from db import increment_click, normalise_user_tier, save_user
+from db import increment_click_async, normalise_user_tier, run_db, save_user, schedule_db
 from emojis import PREMIUM_EMOJI, edit_premium, ibtn, reply_premium, send_premium
 from tickets import add_ticket_message, build_intercept_caption, create_ticket, get_open_ticket
 from ui import ADMIN_KB_LABELS, check_rate_limit
@@ -66,7 +66,7 @@ async def seamless_chat_handler(event):
         # greeting with NO open ticket gets this short auto-reply and
         # opens nothing; the next real message opens a ticket as usual.
         # A greeting inside an open ticket still goes to the admins.
-        if is_greeting(text) and not get_open_ticket(event.sender_id):
+        if is_greeting(text) and not await run_db(get_open_ticket, event.sender_id):
             try:
                 await send_premium(event.sender_id, GREETING_REPLY)
             except Exception:
@@ -76,7 +76,7 @@ async def seamless_chat_handler(event):
         # the support session by itself, then the message is relayed.
         if not state.user_chat_state.get(event.sender_id):
             state.user_chat_state[event.sender_id] = True
-            increment_click("support")
+            asyncio.create_task(increment_click_async("support"))
         if True:
             bot_auto_replied = False
             for kw, resp in state.auto_replies.items():
@@ -91,8 +91,11 @@ async def seamless_chat_handler(event):
             # Support ticket: a first DM (or a DM after the last
             # ticket was closed) opens a NEW ticket; a DM inside an
             # open ticket reuses it. Every user message is stored.
-            ticket, _ = create_ticket(event.sender_id)
-            add_ticket_message(
+            # Perf (2026-11-08): sync MySQL on the loop — run it in
+            # a worker thread so one DM never stalls other users.
+            ticket, _ = await run_db(create_ticket, event.sender_id)
+            await run_db(
+                add_ticket_message,
                 ticket["id"], "user", event.raw_text or "(media)"
             )
 
@@ -190,8 +193,9 @@ async def seamless_chat_handler(event):
                         await send_premium(peer, file=event.media)
 
                     # Store the admin reply on the user's ticket.
-                    admin_ticket, _ = create_ticket(target_uid)
-                    add_ticket_message(
+                    admin_ticket, _ = await run_db(create_ticket, target_uid)
+                    await run_db(
+                        add_ticket_message,
                         admin_ticket["id"],
                         "admin",
                         event.raw_text or "(media)",
@@ -209,7 +213,8 @@ async def seamless_chat_handler(event):
 
                 except UserIsBlockedError:
                     state.blocked_users.add(target_uid)
-                    save_user(
+                    schedule_db(
+                        save_user,
                         target_uid, state.tracked_users.get(target_uid, 0), blocked=True
                     )
                     await reply_premium(event, 
