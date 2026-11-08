@@ -6,6 +6,7 @@ import state
 from datetime import datetime
 from datetime import timedelta
 from datetime import timezone
+import asyncio
 import base64
 import json
 import os
@@ -28,16 +29,17 @@ from emojis import VALID_COLOUR_NAMES
 #   already writes (? placeholders, INSERT OR REPLACE / OR IGNORE)
 #   into MySQL at a single choke point, instead of touching 40+
 #   call sites. The SQLite path never sees the translation.
-# - mysql-connector-python connection POOL (2 warm connections):
+# - mysql-connector-python connection POOL (5 warm connections):
 #   every call site borrows one per operation, so without a pool
 #   each tiny query would pay a fresh TCP + auth round trip to
 #   Hostinger (Render -> Hostinger is a network hop; measured
 #   ~0.3-0.65s RTT from this VM, ~1.8s per fresh connection). The
 #   pool keeps connections warm; pool_reset_session is OFF because
 #   the reset costs an extra ~1.5s per borrow on this link and the
-#   code never leaves session state behind. Pool size 2 is already
-#   spare: all DB access runs on the single-threaded asyncio event
-#   loop, so at most one connection is ever borrowed at a time.
+#   code never leaves session state behind. Pool size 5 (was 2):
+#   DB work now runs in worker threads via run_db()/schedule_db()
+#   below, so several operations can be in flight at once and a
+#   2-connection pool would raise PoolError under concurrent taps.
 # - autocommit=True (perf, 2026-11-07): each statement costs a full
 #   round trip, and an explicit COMMIT would cost another one, so
 #   the pool commits nothing itself — see _mysql_config.
@@ -216,7 +218,7 @@ def _get_mysql_pool():
 
         _MYSQL_POOL = _pooling.MySQLConnectionPool(
             pool_name="sigma_bro",
-            pool_size=2,
+            pool_size=5,
             pool_reset_session=False,
             **_mysql_config(),
         )
@@ -503,6 +505,41 @@ def get_connection():
             except _mc.errors.Error:
                 raise
     return sqlite3.connect(str(config.DB_PATH))
+
+
+
+async def run_db(func, *args, **kwargs):
+    """Run a blocking sync DB call in a worker thread and await it.
+
+    Perf (2026-11-08): mysql-connector is synchronous and every
+    query costs a 0.3-0.65s round trip to Hostinger. Calling it
+    directly from an async handler blocks the bot's single event
+    loop for the whole query — every other user's tap, and even
+    /health, queues behind it (a trivial /health showed 0.4-0.6s
+    TTFB while the loop was busy). Awaiting run_db() keeps the
+    same wall time for this caller but frees the loop meanwhile.
+    """
+    return await asyncio.to_thread(func, *args, **kwargs)
+
+
+
+def schedule_db(func, *args, **kwargs):
+    """Fire-and-forget run_db() for best-effort persistence writes
+    (analytics counters, save_user): the caller never waits, and a
+    failed write is logged, never raised. Only for writes whose
+    in-memory state is already updated — never for reads or for
+    writes a later line depends on."""
+    async def _runner():
+        try:
+            await asyncio.to_thread(func, *args, **kwargs)
+        except Exception as exc:
+            config.logger.warning(f"Background DB write failed: {exc}")
+
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return None
+    return loop.create_task(_runner())
 
 
 
@@ -1077,6 +1114,22 @@ def get_setting(key: str, default: str = "") -> str:
 def increment_click(key: str):
     state.click_stats[key] = state.click_stats.get(key, 0) + 1
     set_setting("click_stats", json.dumps(state.click_stats))
+
+
+
+async def increment_click_async(key: str):
+    """Async increment_click: the in-memory counter updates on the
+    loop right now (so rapid taps count in order), only the
+    settings-table write runs in a worker thread. Never raises.
+    Use from async handlers; the sync version stays for tests and
+    sync callers."""
+    state.click_stats[key] = state.click_stats.get(key, 0) + 1
+    try:
+        await asyncio.to_thread(
+            set_setting, "click_stats", json.dumps(state.click_stats)
+        )
+    except Exception:
+        pass
 
 
 

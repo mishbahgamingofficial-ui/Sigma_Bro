@@ -18,8 +18,8 @@ import asyncio
 import functools
 import json
 import os
-from buttons import _MEDIA_KINDS_WITHOUT_CAPTION, build_button_analytics_digest, build_custom_button_rows, button_window_status, format_window_ist, get_button_messages, get_growth_metrics, media_to_input_file, record_button_click, should_send_button_digest
-from db import build_backup_data, get_setting, increment_click, normalise_user_tier, save_user, set_setting, user_tier_label
+from buttons import _MEDIA_KINDS_WITHOUT_CAPTION, build_button_analytics_digest, build_custom_button_rows, button_window_status, format_window_ist, get_button_messages, get_growth_metrics, media_to_input_file, record_button_click_async, should_send_button_digest
+from db import build_backup_data, get_setting, increment_click_async, normalise_user_tier, run_db, save_user, schedule_db, set_setting, user_tier_label
 from emojis import PREMIUM_EMOJI, edit_premium, ibtn, premium_entities_for, render_button_message, reply_premium, respond_premium, send_premium, ubtn
 from tickets import close_stale_tickets, close_ticket, create_ticket, get_open_ticket
 from ui import admin_header, admin_section, get_uptime, make_bar, play_animation, ui_header
@@ -360,7 +360,9 @@ async def send_welcome_sequence(user, ref_id: int = 0):
         if ref_meta["referrals"] >= 5:
             ref_meta["tier"] = "diamond"
             ref_meta["vip"] = 1
-        save_user(ref_id, state.tracked_users[ref_id], blocked=(ref_id in state.blocked_users))
+        # Persistence only — in-memory state above is already updated,
+        # so don't block the welcome on a MySQL round trip.
+        schedule_db(save_user, ref_id, state.tracked_users[ref_id], blocked=(ref_id in state.blocked_users))
         try:
             await send_premium(
                 ref_id,
@@ -381,7 +383,9 @@ async def send_welcome_sequence(user, ref_id: int = 0):
             "tier": "none",
         }
 
-    save_user(uid, access_hash, blocked=False)
+    # Persistence only — in-memory state above is already updated,
+    # so don't block the welcome on a MySQL round trip.
+    schedule_db(save_user, uid, access_hash, blocked=False)
     state.blocked_users.discard(uid)
 
     if is_new_user and uid not in state.ADMIN_IDS:
@@ -407,7 +411,7 @@ async def send_welcome_sequence(user, ref_id: int = 0):
             await asyncio.sleep(0.5)
         except UserIsBlockedError:
             state.blocked_users.add(uid)
-            save_user(uid, access_hash, blocked=True)
+            schedule_db(save_user, uid, access_hash, blocked=True)
             return
         except FloodWaitError as e:
             await asyncio.sleep(e.seconds)
@@ -476,7 +480,7 @@ async def start(event):
     if event.sender_id in state.blocked_users:
         state.blocked_users.discard(event.sender_id)
         access_hash = state.tracked_users.get(event.sender_id, 0)
-        save_user(event.sender_id, access_hash, blocked=False)
+        schedule_db(save_user, event.sender_id, access_hash, blocked=False)
 
     if event.sender_id in state.ADMIN_IDS:
         boot_frames = [
@@ -561,7 +565,7 @@ async def user_vip_profile_cmd(event):
     uid = event.sender_id
     if uid in state.banned_users:
         return
-    increment_click("vip_profile")
+    asyncio.create_task(increment_click_async("vip_profile"))
     text, btns = build_vip_lounge_card(uid)
     await reply_premium(event, text, buttons=btns)
 
@@ -625,8 +629,8 @@ async def user_support_cb(event):
     await event.answer()
     if not state.user_chat_state.get(event.sender_id):
         state.user_chat_state[event.sender_id] = True
-        increment_click("support")
-    ticket, is_new = create_ticket(event.sender_id)
+        asyncio.create_task(increment_click_async("support"))
+    ticket, is_new = await run_db(create_ticket, event.sender_id)
     if is_new:
         ticket_line = f"🎫 **Ticket #{ticket['id']} khul gaya!**\n\n"
     else:
@@ -655,9 +659,9 @@ async def user_support_cb(event):
 
 @core.client.on(events.CallbackQuery(pattern=b"^usr_end_support$"))
 async def user_end_support_cb(event):
-    ticket = get_open_ticket(event.sender_id)
+    ticket = await run_db(get_open_ticket, event.sender_id)
     if ticket:
-        close_ticket(ticket["id"])
+        await run_db(close_ticket, ticket["id"])
     state.user_chat_state[event.sender_id] = False
     await event.answer("🔒 Support tunnel closed.")
     try:
@@ -718,7 +722,18 @@ async def custom_button_tap(event):
             sender_name = getattr(_sender, "first_name", "") or ""
         except Exception:
             sender_name = ""
-    record_button_click(btn_id, event.sender_id, sender_name)
+    # Perf (2026-11-08): the analytics write used to run synchronously
+    # here — 2 MySQL round trips (~0.3-0.65s each) on the event loop
+    # BEFORE the first reply went out, so every tap felt slow and
+    # blocked every other user + /health meanwhile. It now runs in a
+    # worker thread while the messages go out, and is awaited after
+    # the last reply — the user already has their messages by then,
+    # and the tap is fully recorded before the handler returns. The
+    # in-memory counter updates synchronously inside the async
+    # helper, so rapid taps still count in order.
+    record_task = asyncio.create_task(
+        record_button_click_async(btn_id, event.sender_id, sender_name)
+    )
     # Same rendering path as the creation preview, per message: the
     # button's stored entities (the admin's original premium emojis)
     # + the 261-map for plain Unicode emojis, originals winning on
@@ -751,6 +766,10 @@ async def custom_button_tap(event):
                 f"Custom button tap: button {btn_id} message "
                 f"{idx + 1}/{len(get_button_messages(btn))} failed: {exc}"
             )
+    # The analytics write overlapped the replies above; wait for it
+    # so the tap is recorded before the handler returns. Never
+    # raises (the helper swallows DB errors).
+    await record_task
 
 
 
@@ -764,17 +783,23 @@ async def daily_button_analytics_digest():
     while True:
         try:
             now_ist = datetime.now(config.IST)
-            last_sent = get_setting("button_digest_last_sent", "")
+            # Perf (2026-11-08): these are sync MySQL calls — run
+            # them in a worker thread so the digest never stalls the
+            # event loop (and every user's tap) while it reads.
+            last_sent = await run_db(
+                get_setting, "button_digest_last_sent", ""
+            )
             if should_send_button_digest(now_ist, last_sent):
                 # Stale tickets: silent auto-close, once a day. The
                 # count is logged and reported to the admins below.
-                closed_n = close_stale_tickets(days=3)
+                closed_n = await run_db(close_stale_tickets, days=3)
                 if closed_n:
                     config.logger.info(
                         f"Stale tickets auto-closed: {closed_n}"
                     )
-                digest = build_button_analytics_digest()
-                set_setting(
+                digest = await run_db(build_button_analytics_digest)
+                await run_db(
+                    set_setting,
                     "button_digest_last_sent", now_ist.strftime("%Y-%m-%d")
                 )
                 if digest:
@@ -809,7 +834,9 @@ async def periodic_backup():
         await asyncio.sleep(6 * 3600)
         try:
             db_admins = [a for a in state.ADMIN_IDS if a not in config.ROOT_ADMINS]
-            data = build_backup_data()
+            # Perf (2026-11-08): a full-table backup read on the loop
+            # stalls every tap for seconds — run it in a thread.
+            data = await run_db(build_backup_data)
             file = "auto_backup.json"
             with open(file, "w") as f:
                 json.dump(data, f)

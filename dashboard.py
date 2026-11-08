@@ -12,7 +12,7 @@ import json
 import re
 import time
 from buttons import get_growth_metrics
-from db import _utc_iso, get_connection
+from db import _utc_iso, get_connection, run_db
 from emojis import send_premium
 from ui import admin_header, admin_section, get_uptime
 
@@ -334,6 +334,30 @@ async def verify_page_handler(request):
 
 
 
+def _submit_uid_once(tg_id: int, uid: str) -> str:
+    """Sync UID-submit check+insert (one connection, dedup within
+    the hour). Sync — the web handler runs it via run_db() so a
+    2-round-trip MySQL write never stalls the bot's event loop.
+    Returns "already_submitted" or "submitted"."""
+    with get_connection() as conn:
+        cur = conn.cursor()
+        one_hour_ago = _utc_iso(datetime.now(timezone.utc) - timedelta(hours=1))
+        cur.execute(
+            "SELECT id FROM uid_submissions WHERE telegram_id=? AND uid=? "
+            "AND status='pending' AND created_at > ?",
+            (tg_id, uid, one_hour_ago),
+        )
+        if cur.fetchone():
+            return "already_submitted"
+        cur.execute(
+            "INSERT INTO uid_submissions (telegram_id, uid, status, created_at) "
+            "VALUES (?, ?, 'pending', ?)",
+            (tg_id, uid, _utc_iso(datetime.now(timezone.utc))),
+        )
+    return "submitted"
+
+
+
 async def submit_uid_handler(request):
     try:
         payload = await request.json()
@@ -352,21 +376,11 @@ async def submit_uid_handler(request):
             {"ok": False, "error": "Telegram validation failed."}, status=401
         )
     tg_id = int(user["id"])
-    with get_connection() as conn:
-        cur = conn.cursor()
-        one_hour_ago = _utc_iso(datetime.now(timezone.utc) - timedelta(hours=1))
-        cur.execute(
-            "SELECT id FROM uid_submissions WHERE telegram_id=? AND uid=? "
-            "AND status='pending' AND created_at > ?",
-            (tg_id, uid, one_hour_ago),
-        )
-        if cur.fetchone():
-            return web.json_response({"ok": True, "status": "already_submitted"})
-        cur.execute(
-            "INSERT INTO uid_submissions (telegram_id, uid, status, created_at) "
-            "VALUES (?, ?, 'pending', ?)",
-            (tg_id, uid, _utc_iso(datetime.now(timezone.utc))),
-        )
+    # Perf (2026-11-08): the dedup SELECT + INSERT ran synchronously
+    # on the bot's event loop — 2 MySQL round trips stalling every
+    # tap while a UID was being submitted. Same queries, worker thread.
+    if await run_db(_submit_uid_once, tg_id, uid) == "already_submitted":
+        return web.json_response({"ok": True, "status": "already_submitted"})
     display = f"@{user['username']}" if user.get("username") else (
         user.get("first_name") or "User"
     )

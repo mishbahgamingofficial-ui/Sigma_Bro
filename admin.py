@@ -9,7 +9,7 @@ import json
 import os
 import time
 from buttons import get_growth_metrics
-from db import VIP_TIERS, VIP_TIER_LABELS, _clean_button_media, build_backup_data, get_connection, normalise_user_tier, set_setting, user_tier_label
+from db import VIP_TIERS, VIP_TIER_LABELS, _clean_button_media, build_backup_data, get_connection, normalise_user_tier, run_db, schedule_db, set_setting, user_tier_label
 from emojis import PREMIUM_EMOJI, edit_premium, ibtn, reply_premium, respond_premium
 from handlers import admin_only
 from ui import CANCEL_BTN, HOME_BACK_ROW, admin_header, admin_section, get_uptime, make_bar, play_animation
@@ -199,7 +199,7 @@ async def anim_theme_menu_btn(event):
 async def maintenance_toggle_btn(event):
     state.admin_chat_state.pop(event.sender_id, None)
     state.maintenance_mode = not state.maintenance_mode
-    set_setting("maintenance_mode", "1" if state.maintenance_mode else "0")
+    schedule_db(set_setting, "maintenance_mode", "1" if state.maintenance_mode else "0")
     status_str = (
         "🔴 ENABLED (Users Paused)" if state.maintenance_mode else "🟢 DISABLED (Bot Live)"
     )
@@ -216,7 +216,7 @@ async def maintenance_toggle_btn(event):
 async def toggle_welcome_btn(event):
     state.admin_chat_state.pop(event.sender_id, None)
     state.welcome_enabled = not state.welcome_enabled
-    set_setting("welcome_enabled", "1" if state.welcome_enabled else "0")
+    schedule_db(set_setting, "welcome_enabled", "1" if state.welcome_enabled else "0")
     await reply_premium(event, 
         f"{admin_header('👋 WELCOME SEQUENCE', 'ONBOARDING')}\n\n"
         f"**Welcome Sequence Protocol** — `{'🟢 ENABLED' if state.welcome_enabled else '🔴 DISABLED'}`",
@@ -267,7 +267,7 @@ async def backup_btn(event):
     ]
     b_msg = await play_animation(event, b_frames)
 
-    data = build_backup_data()
+    data = await run_db(build_backup_data)
     file = "backup.json"
     with open(file, "w") as f:
         json.dump(data, f)

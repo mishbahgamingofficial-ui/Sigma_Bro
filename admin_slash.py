@@ -11,7 +11,7 @@ import json
 import os
 from admin_router import execute_broadcast
 from buttons import _apply_stored_button_entities, create_custom_button, delete_custom_button, get_button_messages, parse_createbutton_args, resolve_custom_button
-from db import get_connection, list_custom_buttons, restore_from_dict, save_message_step, save_user
+from db import get_connection, list_custom_buttons, restore_from_dict, save_message_step, save_user, schedule_db
 from emojis import _utf16_len, button_icon_from_entities, extract_message_entities, pipe_part_starts, prepare_button_text, render_premium, render_premium_with_name, reply_premium, respond_premium, send_premium, shift_entities
 from handlers import admin_only
 from tickets import build_tickets_payload
@@ -90,7 +90,7 @@ async def send_dm_manual(event):
         await reply_premium(event, f"✅ **Message successfully delivered to `{target_uid}`!**")
     except UserIsBlockedError:
         state.blocked_users.add(target_uid)
-        save_user(target_uid, state.tracked_users.get(target_uid, 0), blocked=True)
+        schedule_db(save_user, target_uid, state.tracked_users.get(target_uid, 0), blocked=True)
         await reply_premium(event, "❌ `[Error] Delivery Failed: User blocked the bot.`")
     except Exception:
         await reply_premium(event, "❌ `[Error] Delivery Failed:` System issue ya invalid ID.")

@@ -12,6 +12,7 @@ from telethon.tl.types import DocumentAttributeSticker
 from telethon.tl.types import DocumentAttributeVideo
 from telethon.tl.types import InputDocument
 from telethon.tl.types import InputPhoto
+import asyncio
 import base64
 import json
 import sqlite3
@@ -568,31 +569,25 @@ def record_button_tap(btn_id: int, user_id: int, user_name: str = "", when=None)
 
 
 
-def record_button_click(btn_id: int, user_id: int, user_name: str = "", when=None) -> bool:
-    """Count one tap AND record its analytics event in a single DB
-    block (perf, 2026-11-07): the tap handler used to call
-    increment_button_clicks() then record_button_tap(), two separate
-    `with get_connection()` blocks — two borrows and (before
-    autocommit) two commits, ~2x the round trips for one tap. The
-    two writes stay independent best-effort, exactly as before: a
-    failed counter update must not drop the event, and vice versa.
-    Returns True when the event row was recorded. Never raises.
-    The two older helpers stay for tests/other callers."""
-    btn = state.custom_buttons.get(btn_id)
+def _record_button_click_db(btn_id: int, user_id: int, user_name: str = "",
+                            when=None, clicks: int | None = None) -> bool:
+    """The DB half of record_button_click: counter UPDATE + event
+    INSERT in one connection. Sync — call via run_db() /
+    record_button_click_async() from async code, never directly
+    from a handler: one tap used to pay 2 MySQL round trips
+    (~0.3-0.65s each) on the event loop before its reply went out.
+    Returns True when the event row was recorded. Never raises."""
     if when is None:
         when = datetime.now(timezone.utc)
     elif when.tzinfo is None:
         when = when.replace(tzinfo=timezone.utc)
-    recorded = False
-    if btn is not None:
-        btn["clicks"] = int(btn.get("clicks") or 0) + 1
     try:
         with get_connection() as conn:
-            if btn is not None:
+            if clicks is not None:
                 try:
                     conn.execute(
                         "UPDATE custom_buttons SET clicks=? WHERE id=?",
-                        (btn["clicks"], btn_id),
+                        (clicks, btn_id),
                     )
                 except Exception:
                     pass
@@ -602,12 +597,65 @@ def record_button_click(btn_id: int, user_id: int, user_name: str = "", when=Non
                     "(button_id, user_id, user_name, clicked_at) VALUES (?,?,?,?)",
                     (int(btn_id), int(user_id), str(user_name or ""), _utc_iso(when)),
                 )
-                recorded = True
+                return True
             except Exception:
                 pass
     except Exception:
         pass
-    return recorded
+    return False
+
+
+
+def record_button_click(btn_id: int, user_id: int, user_name: str = "", when=None) -> bool:
+    """Count one tap AND record its analytics event in a single DB
+    block (perf, 2026-11-07): the tap handler used to call
+    increment_button_clicks() then record_button_tap(), two separate
+    `with get_connection()` blocks — two borrows and (before
+    autocommit) two commits, ~2x the round trips for one tap. The
+    two writes stay independent best-effort, exactly as before: a
+    failed counter update must not drop the event, and vice versa.
+    Returns True when the event row was recorded. Never raises.
+    The two older helpers stay for tests/other callers.
+
+    Sync — async handlers must use record_button_click_async()
+    instead, so the tap reply never waits on MySQL (see below).
+    """
+    btn = state.custom_buttons.get(btn_id)
+    if when is None:
+        when = datetime.now(timezone.utc)
+    elif when.tzinfo is None:
+        when = when.replace(tzinfo=timezone.utc)
+    clicks = None
+    if btn is not None:
+        btn["clicks"] = int(btn.get("clicks") or 0) + 1
+        clicks = btn["clicks"]
+    return _record_button_click_db(btn_id, user_id, user_name, when, clicks)
+
+
+
+async def record_button_click_async(btn_id: int, user_id: int, user_name: str = "",
+                                   when=None) -> bool:
+    """Async record_button_click: the in-memory counter updates
+    synchronously (instant, so rapid taps still count in order),
+    the MySQL UPDATE + INSERT run in a worker thread. Never raises.
+    The tap handler fires this as a background task and replies
+    immediately — the analytics write is best-effort and must never
+    delay what the user sees."""
+    btn = state.custom_buttons.get(btn_id)
+    if when is None:
+        when = datetime.now(timezone.utc)
+    elif when.tzinfo is None:
+        when = when.replace(tzinfo=timezone.utc)
+    clicks = None
+    if btn is not None:
+        btn["clicks"] = int(btn.get("clicks") or 0) + 1
+        clicks = btn["clicks"]
+    try:
+        return await asyncio.to_thread(
+            _record_button_click_db, btn_id, user_id, user_name, when, clicks
+        )
+    except Exception:
+        return False
 
 
 
