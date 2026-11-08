@@ -9,41 +9,27 @@ import asyncio
 import re
 from db import increment_click_async, normalise_user_tier, run_db, save_user, schedule_db
 from emojis import PREMIUM_EMOJI, edit_premium, ibtn, reply_premium, send_premium
-from tickets import add_ticket_message, build_intercept_caption, create_ticket, get_open_ticket
+from tickets import (
+    add_ticket_message,
+    build_intercept_caption,
+    create_ticket,
+    get_open_ticket,
+    is_greeting,
+)
 from ui import ADMIN_KB_LABELS, check_rate_limit
 
 
 
 
 # ------------------ TWO-WAY CHAT & AUTO-REPLY ------------------
-_GREETINGS = {
-    "hi", "hii", "hy", "hyy", "hello", "helloo", "helo", "hellow",
-    "hallo", "hey", "heyy", "namaste", "namaskar", "salam", "salaam",
-    "assalamualaikum", "assalamu alaikum", "good morning",
-    "good afternoon", "good evening", "goodmorning", "goodafternoon",
-    "goodevening", "ram ram", "pranam", "sat sri akal",
-}
+# is_greeting() lives in tickets.py (shared with the ticket
+# cleanup) — see there for the greeting set + address words.
 
 GREETING_REPLY = (
     "👋 **Hey!** Main **Harsh Bhai Help** bot hoon.\n\n"
     "👉 *Menu dekhne ke liye /start dabao, ya apna sawal yahin likh do — "
     "admin jald jawab dega.*"
 )
-
-
-def is_greeting(text: str) -> bool:
-    """True ONLY for a bare greeting — nothing else in the message.
-    Normalises (lowercase, strips punctuation/emoji, collapses 3+
-    repeated letters to 2) then matches the set above. Strict on
-    purpose: "hello mujhe hack chahiye" is a real request and must
-    still open a ticket; "helloooo" / "hiii 👋" are just greetings."""
-    if not text:
-        return False
-    s = text.lower()
-    s = re.sub(r"[^a-z ]", " ", s)
-    s = re.sub(r"(.)\1{2,}", r"\1\1", s)
-    s = re.sub(r"\s+", " ", s).strip()
-    return s in _GREETINGS
 
 
 @core.client.on(events.NewMessage(incoming=True, func=lambda e: e.is_private))
@@ -62,8 +48,9 @@ async def seamless_chat_handler(event):
             return
         # --- USER TO ADMIN ---
         # Greeting flood guard (2026-11-08): most DMs are just "hy" /
-        # "hello" — each one opened a ticket (600+ and counting). A bare
-        # greeting with NO open ticket gets this short auto-reply and
+        # "hello sir" — each one opened a ticket (2,000+ and counting).
+        # A greeting (bare, or + one address word: "hy bro", "hello
+        # sir") with NO open ticket gets this short auto-reply and
         # opens nothing; the next real message opens a ticket as usual.
         # A greeting inside an open ticket still goes to the admins.
         if is_greeting(text) and not await run_db(get_open_ticket, event.sender_id):

@@ -3004,6 +3004,59 @@ class TestSupportTickets(unittest.TestCase):
         self.assertEqual(bot.close_stale_tickets(days=3), 0)
         self.assertEqual(bot.get_ticket(ticket["id"])["status"], "open")
 
+    def test_close_greeting_tickets_closes_only_greeting_only_open(self):
+        # Greeting-only open ticket: closed.
+        greet, _ = bot.create_ticket(7101)
+        bot.add_ticket_message(greet["id"], "user", "hy bro")
+        bot.add_ticket_message(greet["id"], "user", "hello sir")
+        # Real-question ticket: stays open.
+        real, _ = bot.create_ticket(7102)
+        bot.add_ticket_message(real["id"], "user", "mujhe hack chahiye")
+        # Mixed greeting + question: stays open.
+        mixed, _ = bot.create_ticket(7103)
+        bot.add_ticket_message(mixed["id"], "user", "hello sir")
+        bot.add_ticket_message(mixed["id"], "user", "mere paise kahan gaye")
+        # No messages at all: left alone.
+        empty, _ = bot.create_ticket(7104)
+        # Already-closed greeting ticket: not counted again.
+        done, _ = bot.create_ticket(7105)
+        bot.add_ticket_message(done["id"], "user", "hi bhai")
+        bot.close_ticket(done["id"])
+        bot.user_chat_state[7101] = True
+        closed_n = bot.close_greeting_tickets()
+        self.assertEqual(closed_n, 1)
+        self.assertEqual(bot.get_ticket(greet["id"])["status"], "closed")
+        self.assertTrue(bot.get_ticket(greet["id"])["closed_at"])
+        self.assertEqual(bot.get_ticket(real["id"])["status"], "open")
+        self.assertEqual(bot.get_ticket(mixed["id"])["status"], "open")
+        self.assertEqual(bot.get_ticket(empty["id"])["status"], "open")
+        self.assertEqual(bot.get_ticket(done["id"])["status"], "closed")
+        # Mirrors a manual close: the next DM opens a NEW ticket.
+        self.assertNotIn(7101, bot.user_chat_state)
+
+    def test_close_greeting_tickets_sends_no_notification(self):
+        greet, _ = bot.create_ticket(7101)
+        bot.add_ticket_message(greet["id"], "user", "hello sir")
+        sent = []
+
+        async def _fake_send(entity, text=None, **kwargs):
+            sent.append((entity, text))
+
+        old_send = bot.send_premium
+        bot.send_premium = _fake_send
+        try:
+            self.assertEqual(bot.close_greeting_tickets(), 1)
+        finally:
+            bot.send_premium = old_send
+        self.assertEqual(sent, [])
+
+    def test_close_greeting_tickets_returns_zero_when_nothing_to_close(self):
+        self.assertEqual(bot.close_greeting_tickets(), 0)
+        real, _ = bot.create_ticket(7101)
+        bot.add_ticket_message(real["id"], "user", "mujhe hack chahiye")
+        self.assertEqual(bot.close_greeting_tickets(), 0)
+        self.assertEqual(bot.get_ticket(real["id"])["status"], "open")
+
     def test_backup_restore_round_trips_tickets(self):
         ticket, _ = bot.create_ticket(999)
         bot.add_ticket_message(ticket["id"], "user", "pehla")
@@ -3052,16 +3105,28 @@ class TestIsGreeting(unittest.TestCase):
             "heyy", "good morning", "Good Morning!", "assalamualaikum",
             "salam", "helo", "hallo", "  hello  ", "GOOD EVENING",
             "sat sri akal", "ram ram", "salaam",
+            # 2026-11-08: greeting + ONE address word also counts —
+            # almost nobody writes a bare "hello" in this audience.
+            "hy bro", "hello sir", "hi bhai", "good morning sir",
+            "namaste bhai", "hello dost", "hey yaar", "hii boss",
+            "hello ji", "hiii bro", "hello bhaiya", "hi didi",
+            "hello madam", "Hello, sir", "good evening sir",
         ):
             self.assertTrue(bot.is_greeting(text), text)
 
     def test_anything_else_does_not_match(self):
         for text in (
             "", "hello mujhe hack chahiye", "hi bro help karo",
-            "mere paise", "hello bro", "hi, mujhe number hack chahiye",
+            "mere paise", "hi, mujhe number hack chahiye",
             "good morning sir mujhe help chahiye", "ok", "123",
-            "👋", "hellohello", "hiii bro", "namaste bhai",
+            "👋", "hellohello",
             "hey admin", "hi mujhe vip chahiye",
+            # Address word + a real request is still a request,
+            # even with the address word at the end or middle.
+            "hello sir mujhe hack chahiye", "hi bhai help karo",
+            "hello bro mere paise",
+            "good morning sir help chahiye",
+            "hello bro hello", "sir hello", "bro",
         ):
             self.assertFalse(bot.is_greeting(text), text)
 
@@ -3327,6 +3392,39 @@ class TestSupportTicketsHandlers(unittest.IsolatedAsyncioTestCase):
         text_clamped = await _route(b"adm_tickets_page_open_99")
         self.assertIn("Page — 2 / 2", text_clamped)
 
+    async def test_tickets_cleanup_via_router(self):
+        from datetime import datetime, timedelta
+
+        greet, _ = bot.create_ticket(9201)
+        bot.add_ticket_message(greet["id"], "user", "hy bro")
+        real, _ = bot.create_ticket(9202)
+        bot.add_ticket_message(real["id"], "user", "mujhe hack chahiye")
+        stale, _ = bot.create_ticket(9203)
+        bot.add_ticket_message(stale["id"], "user", "mere paise kahan gaye")
+        old = (datetime.now() - timedelta(days=5)).strftime("%Y-%m-%d %H:%M")
+        with sqlite3.connect(self._tmp_db) as conn:
+            conn.execute(
+                "UPDATE support_tickets SET last_message_at=? WHERE id=?",
+                (old, stale["id"]),
+            )
+        event = _FakeEvent()
+        event.sender_id = 111
+        event.data = b"adm_tickets_cleanup"
+        self._answering(event)
+        await bot.admin_callback_router(event)
+        answers = [c for c in event.calls if c[0] == "answer"]
+        self.assertEqual(len(answers), 1)
+        self.assertIn("1 purane + 1 greeting", answers[0][1])
+        edits = [c for c in event.calls if c[0] == "edit"]
+        self.assertEqual(len(edits), 1)
+        # edit_premium renders markdown to plain text + entities.
+        self.assertNotIn(f"#{greet['id']} —", edits[0][1])
+        self.assertNotIn(f"#{stale['id']} —", edits[0][1])
+        self.assertIn(f"#{real['id']} —", edits[0][1])
+        self.assertEqual(bot.get_ticket(greet["id"])["status"], "closed")
+        self.assertEqual(bot.get_ticket(stale["id"])["status"], "closed")
+        self.assertEqual(bot.get_ticket(real["id"])["status"], "open")
+
 
 class TestAdminDesignSystem(unittest.TestCase):
     """Full admin panel UI upgrade (2026-11-07): one slim design
@@ -3470,11 +3568,14 @@ class TestAdminDesignSystem(unittest.TestCase):
     def test_tickets_payload_empty_state(self):
         text, btns = bot.build_tickets_payload()
         self.assertIn("Abhi koi ticket nahi hai.", text)
-        # Empty list still offers the All/Open filter toggle.
-        self.assertEqual(len(btns), 2)
-        self.assertEqual(btns[1], bot.HOME_BACK_ROW)
+        # Empty list still offers the cleanup button + filter toggle.
+        self.assertEqual(len(btns), 3)
+        self.assertEqual(btns[2], bot.HOME_BACK_ROW)
         self.assertEqual(
-            [b.type.data for b in btns[0]], [b"adm_tickets_filter_all"]
+            [b.type.data for b in btns[0]], [b"adm_tickets_cleanup"]
+        )
+        self.assertEqual(
+            [b.type.data for b in btns[1]], [b"adm_tickets_filter_all"]
         )
 
     def test_ticket_detail_new_format(self):

@@ -1,5 +1,6 @@
 """Support ticket system (split from bot.py)."""
 
+import re
 import state
 from datetime import datetime, timedelta
 from db import VIP_TIER_LABELS, _ticket_row_to_dict, get_connection, get_ticket_messages
@@ -18,6 +19,48 @@ from ui import HOME_BACK_ROW, admin_empty, admin_header, admin_section
 # NEW ticket. All helpers are plain SQLite — no Telegram needed.
 def _ticket_now() -> str:
     return datetime.now().strftime("%Y-%m-%d %H:%M")
+
+
+# Greeting matching (moved here from chat.py 2026-11-08 so the
+# ticket-cleanup code can share it without a chat<->tickets import
+# cycle — chat.py imports this module).
+_GREETINGS = {
+    "hi", "hii", "hy", "hyy", "hello", "helloo", "helo", "hellow",
+    "hallo", "hey", "heyy", "namaste", "namaskar", "salam", "salaam",
+    "assalamualaikum", "assalamu alaikum", "good morning",
+    "good afternoon", "good evening", "goodmorning", "goodafternoon",
+    "goodevening", "ram ram", "pranam", "sat sri akal",
+}
+
+# One trailing address word is allowed after a bare greeting —
+# in this audience almost nobody writes a bare "hello", they write
+# "hy bro", "hello sir", "hi bhai", "good morning sir".
+_ADDRESS_WORDS = {
+    "bro", "sir", "bhai", "bhaiya", "boss", "dost", "yaar",
+    "didi", "madam", "ji",
+}
+
+
+def is_greeting(text: str) -> bool:
+    """True ONLY for a greeting — a bare greeting, or a greeting
+    followed by at most ONE address word. Normalises (lowercase,
+    strips punctuation/emoji, collapses 3+ repeated letters to 2)
+    then matches the set above. Strict on purpose: "hello mujhe
+    hack chahiye" and "hello sir mujhe hack chahiye" are real
+    requests and must still open a ticket; "helloooo" / "hiii 👋" /
+    "hy bro" / "good morning sir" are just greetings."""
+    if not text:
+        return False
+    s = text.lower()
+    s = re.sub(r"[^a-z ]", " ", s)
+    s = re.sub(r"(.)\1{2,}", r"\1\1", s)
+    s = re.sub(r"\s+", " ", s).strip()
+    if s in _GREETINGS:
+        return True
+    words = s.split(" ")
+    if len(words) > 1 and words[-1] in _ADDRESS_WORDS:
+        return " ".join(words[:-1]) in _GREETINGS
+    return False
 
 
 
@@ -192,6 +235,13 @@ def build_tickets_payload(
                 icon=PREMIUM_EMOJI["inbox"],
             )
         ]
+    cleanup_row = [
+        ibtn(
+            "🧹 Purane band karo",
+            data=b"adm_tickets_cleanup",
+            icon=PREMIUM_EMOJI["broom"],
+        )
+    ]
     text = (
         f"{admin_header('🎫 SUPPORT TICKETS', 'CONTACT SUPPORT')}\n\n"
         f"**Open** — `{open_n}` · **Total** — `{len(tickets)}`\n\n"
@@ -202,7 +252,7 @@ def build_tickets_payload(
             if not tickets
             else "Abhi koi OPEN ticket nahi hai."
         )
-        return text, [filter_row, HOME_BACK_ROW]
+        return text, [cleanup_row, filter_row, HOME_BACK_ROW]
     if total_pages > 1:
         text += f"Page — `{page + 1} / {total_pages}`\n\n"
     page_tickets = shown[page * per_page:(page + 1) * per_page]
@@ -243,6 +293,7 @@ def build_tickets_payload(
                 )
             )
         btns.append(nav)
+    btns.append(cleanup_row)
     btns.append(filter_row)
     btns.append(HOME_BACK_ROW)
     return text, btns
@@ -291,6 +342,51 @@ def close_stale_tickets(days: int = 3, now=None) -> int:
         except Exception:
             pass
     return len(rows)
+
+
+
+def close_greeting_tickets() -> int:
+    """Close open tickets whose stored messages are ALL greetings
+    (2026-11-08: 2,000+ tickets, most just "hy bro" / "hello sir" —
+    the greeting guard only matched bare greetings). SILENT — no
+    user notification. Tickets with no messages are left alone, so
+    an untouched ticket is never closed by this. Returns how many
+    were closed. Runs once a day from the ~09:00 IST digest job,
+    and on demand from the Tickets screen's cleanup button."""
+    try:
+        open_tickets = list_tickets("open")
+    except Exception:
+        return 0
+    to_close = []
+    for t in open_tickets:
+        try:
+            msgs = get_ticket_messages(t["id"])
+        except Exception:
+            continue
+        if not msgs:
+            continue
+        if all(is_greeting((m.get("text") or "")) for m in msgs):
+            to_close.append(t)
+    if not to_close:
+        return 0
+    closed_at = datetime.now().strftime("%Y-%m-%d %H:%M")
+    try:
+        with get_connection() as conn:
+            placeholders = ",".join("?" * len(to_close))
+            conn.execute(
+                "UPDATE support_tickets SET status='closed', closed_at=? "
+                f"WHERE id IN ({placeholders}) AND status='open'",
+                (closed_at, *[t["id"] for t in to_close]),
+            )
+    except Exception:
+        return 0
+    # Mirror a manual close: the user's next DM opens a NEW ticket.
+    for t in to_close:
+        try:
+            state.user_chat_state.pop(int(t["user_id"]), None)
+        except Exception:
+            pass
+    return len(to_close)
 
 
 

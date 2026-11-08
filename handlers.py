@@ -21,7 +21,7 @@ import os
 from buttons import _MEDIA_KINDS_WITHOUT_CAPTION, build_button_analytics_digest, build_custom_button_rows, button_window_status, format_window_ist, get_button_messages, get_growth_metrics, media_to_input_file, record_button_click_async, should_send_button_digest
 from db import build_backup_data, get_setting, increment_click_async, normalise_user_tier, run_db, save_user, schedule_db, set_setting, user_tier_label
 from emojis import PREMIUM_EMOJI, edit_premium, ibtn, premium_entities_for, render_button_message, reply_premium, respond_premium, send_premium, ubtn
-from tickets import close_stale_tickets, close_ticket, create_ticket, get_open_ticket
+from tickets import close_greeting_tickets, close_stale_tickets, close_ticket, create_ticket, get_open_ticket
 from ui import admin_header, admin_section, get_uptime, make_bar, play_animation, ui_header
 
 
@@ -792,10 +792,17 @@ async def daily_button_analytics_digest():
             if should_send_button_digest(now_ist, last_sent):
                 # Stale tickets: silent auto-close, once a day. The
                 # count is logged and reported to the admins below.
+                # Same for greeting-only tickets (2026-11-08): 2,000+
+                # tickets, most just "hy bro" / "hello sir".
                 closed_n = await run_db(close_stale_tickets, days=3)
+                greet_n = await run_db(close_greeting_tickets)
                 if closed_n:
                     config.logger.info(
                         f"Stale tickets auto-closed: {closed_n}"
+                    )
+                if greet_n:
+                    config.logger.info(
+                        f"Greeting tickets auto-closed: {greet_n}"
                     )
                 digest = await run_db(build_button_analytics_digest)
                 await run_db(
@@ -808,16 +815,29 @@ async def daily_button_analytics_digest():
                             f"\n\n🧹 *Stale tickets auto-closed: `{closed_n}` "
                             f"(3+ din purane, bina reply ke).*"
                         )
+                    if greet_n:
+                        digest += (
+                            f"\n\n👋 *Greeting tickets auto-closed: `{greet_n}` "
+                            f"(sirf hy/hello wale).*"
+                        )
                     for admin_id in state.ADMIN_IDS:
                         try:
                             await send_premium(admin_id, digest)
                         except Exception:
                             pass
-                elif closed_n:
-                    note = (
-                        "🧹 **Stale tickets auto-closed:** "
-                        f"`{closed_n}` *(3+ din purane, bina reply ke).*"
-                    )
+                elif closed_n or greet_n:
+                    parts = []
+                    if closed_n:
+                        parts.append(
+                            "🧹 **Stale tickets auto-closed:** "
+                            f"`{closed_n}` *(3+ din purane, bina reply ke).*"
+                        )
+                    if greet_n:
+                        parts.append(
+                            "👋 **Greeting tickets auto-closed:** "
+                            f"`{greet_n}` *(sirf hy/hello wale).*"
+                        )
+                    note = "\n".join(parts)
                     for admin_id in state.ADMIN_IDS:
                         try:
                             await send_premium(admin_id, note)

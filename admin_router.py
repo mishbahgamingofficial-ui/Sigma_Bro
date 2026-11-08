@@ -17,7 +17,7 @@ from buttons import _media_tag, build_button_analytics_payload, build_button_cli
 from db import VIP_TIERS, VIP_TIER_LABELS, get_connection, normalise_user_tier, restore_from_dict, run_db, save_message_step, save_user, schedule_db, set_setting, set_user_tier
 from emojis import PREMIUM_EMOJI, _shift_entity_objects, _utf16_len, button_icon_from_entities, edit_premium, extract_entities_for_text, ibtn, prepare_button_text, render_premium_with_name, reply_premium, respond_premium, send_premium
 from handlers import build_admin_home_text, get_admin_inline_hub, send_user_menu
-from tickets import build_ticket_detail_payload, build_tickets_payload, close_ticket, reopen_ticket
+from tickets import build_ticket_detail_payload, build_tickets_payload, close_greeting_tickets, close_stale_tickets, close_ticket, reopen_ticket
 from ui import ADMIN_KB_LABELS, ADMIN_RULE, CANCEL_BTN, HOME_BACK_ROW, SPINNER_FRAMES, admin_header, admin_section, format_eta, make_bar, play_animation, ui_divider
 
 
@@ -437,6 +437,20 @@ async def admin_callback_router(event):
         status_filter = "open" if data == "adm_tickets_filter_open" else "all"
         await event.answer()
         text, btns = await run_db(build_tickets_payload, page=0, status_filter=status_filter)
+        await edit_premium(event, text, buttons=btns)
+        return
+
+    if data == "adm_tickets_cleanup":
+        # Manual flood cleanup (2026-11-08): 2,000+ tickets, most
+        # just greetings. Runs the stale + greeting closes NOW
+        # instead of waiting for the 09:00 digest.
+        stale_n = await run_db(close_stale_tickets, days=3)
+        greet_n = await run_db(close_greeting_tickets)
+        await event.answer(
+            f"🧹 {stale_n} purane + {greet_n} greeting tickets band kiye.",
+            alert=True,
+        )
+        text, btns = await run_db(build_tickets_payload)
         await edit_premium(event, text, buttons=btns)
         return
 
