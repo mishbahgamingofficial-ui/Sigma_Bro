@@ -4621,21 +4621,33 @@ class TestButtonClicksAndSchedule(_TempDbTestCase):
         self.assertFalse([c for c in ev.calls if c[0] == "respond"])
 
     def test_manage_list_shows_clicks_and_window(self):
+        from datetime import datetime, timedelta, timezone
+
         bid = self._make_button()
         bot.increment_button_clicks(bid)
-        bot.set_button_window(bid, "2026-11-08T12:30:00Z", "2026-11-10T12:30:00Z")
+        now = datetime.now(timezone.utc)
+        start_dt = (now + timedelta(days=1)).replace(hour=12, minute=30, second=0, microsecond=0)
+        end_dt = start_dt + timedelta(days=2)
+        bot.set_button_window(bid, bot._utc_iso(start_dt), bot._utc_iso(end_dt))
         plain, _, _ = bot.build_custom_buttons_payload()
         self.assertIn("👆 1 tap", plain)
-        self.assertIn("08 Nov 2026", plain)
+        expected_date = start_dt.astimezone(bot.IST).strftime("%d %b %Y")
+        self.assertIn(expected_date, plain)
 
     def test_detail_payload_shows_clicks_window_and_actions(self):
+        from datetime import datetime, timedelta, timezone
+
         bid = self._make_button()
         bot.increment_button_clicks(bid)
         bot.increment_button_clicks(bid)
-        bot.set_button_window(bid, "2026-11-08T12:30:00Z", "2026-11-10T12:30:00Z")
+        now = datetime.now(timezone.utc)
+        start_dt = (now + timedelta(days=1)).replace(hour=12, minute=30, second=0, microsecond=0)
+        end_dt = start_dt + timedelta(days=2)
+        bot.set_button_window(bid, bot._utc_iso(start_dt), bot._utc_iso(end_dt))
         text, _ents, btns = bot.build_custom_button_detail_payload(bid)
         self.assertIn("👆 2 taps", text)
-        self.assertIn("08 Nov 2026", text)
+        expected_date = start_dt.astimezone(bot.IST).strftime("%d %b %Y")
+        self.assertIn(expected_date, text)
         self.assertIn("Hello", text)
         datas = [b.type.data for row in btns for b in row]
         self.assertIn(f"adm_cb_sched_{bid}".encode(), datas)

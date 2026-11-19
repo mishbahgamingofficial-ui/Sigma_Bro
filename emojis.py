@@ -665,6 +665,14 @@ def premium_emoji_id(name: str) -> int | None:
 
 
 
+# Precompile each placeholder regex once instead of recompiling 261
+# patterns on every outgoing message.
+_PLACEHOLDER_PATTERNS: list[tuple[re.Pattern, str]] = [
+    (re.compile(re.escape(placeholder) + r"\uFE0F?"), name)
+    for placeholder, name in PREMIUM_PLACEHOLDERS.items()
+]
+
+
 def premium_entities_for(text: str) -> list:
     """Build MessageEntityCustomEmoji entities for every Unicode
     placeholder in `text`. Offsets/lengths are UTF-16 code units.
@@ -672,11 +680,10 @@ def premium_entities_for(text: str) -> list:
     in the text, so it is the visible fallback if the custom emoji
     cannot render. Unknown or empty document IDs are skipped."""
     entities = []
-    for placeholder, name in PREMIUM_PLACEHOLDERS.items():
+    for pattern, name in _PLACEHOLDER_PATTERNS:
         doc_id = PREMIUM_EMOJI.get(name)
         if not doc_id:
             continue
-        pattern = re.compile(re.escape(placeholder) + r"\uFE0F?")
         for m in pattern.finditer(text):
             entities.append(
                 MessageEntityCustomEmoji(

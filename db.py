@@ -161,6 +161,8 @@ _MYSQL_DDL = {
 }
 
 
+MYSQL_POOL_SIZE = 5
+
 _MYSQL_POOL = None
 
 # Autocommit mode of the live pool (recorded at creation; see
@@ -218,7 +220,7 @@ def _get_mysql_pool():
 
         _MYSQL_POOL = _pooling.MySQLConnectionPool(
             pool_name="sigma_bro",
-            pool_size=5,
+            pool_size=MYSQL_POOL_SIZE,
             pool_reset_session=False,
             **_mysql_config(),
         )
@@ -497,13 +499,8 @@ def get_connection():
         try:
             return _MySQLConnection(_get_mysql_pool().get_connection())
         except Exception:
-            import mysql.connector as _mc
-
             _reset_mysql_pool()
-            try:
-                return _MySQLConnection(_get_mysql_pool().get_connection())
-            except _mc.errors.Error:
-                raise
+            return _MySQLConnection(_get_mysql_pool().get_connection())
     return sqlite3.connect(str(config.DB_PATH))
 
 
@@ -695,6 +692,62 @@ def set_user_tier(uid: int, tier: str) -> dict:
 
 
 # ------------------ DATABASE ENGINE ------------------
+def _parse_force_channels(raw) -> list[str]:
+    """Parse force_channel from a list, JSON array string, or CSV string."""
+    if isinstance(raw, list):
+        return [str(c).lstrip("@") for c in raw if c]
+    if isinstance(raw, str) and raw:
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, list):
+                return [str(c).lstrip("@") for c in parsed if c]
+            return [raw.lstrip("@")]
+        except Exception:
+            return [c.strip().lstrip("@") for c in raw.split(",") if c.strip()]
+    return []
+
+
+def _ensure_column_migrations(conn) -> None:
+    """Add newer columns to legacy SQLite/MySQL databases idempotently."""
+    table_migrations = (
+        (
+            "users",
+            (
+                ("referred_by", "INTEGER DEFAULT 0"),
+                ("referrals", "INTEGER DEFAULT 0"),
+                ("last_seen", "TEXT"),
+                ("vip", "INTEGER DEFAULT 0"),
+                ("tier", "TEXT DEFAULT 'none'"),
+            ),
+        ),
+        (
+            "custom_buttons",
+            (
+                ("icon", "INTEGER"),
+                ("entities_json", "TEXT NOT NULL DEFAULT '[]'"),
+                ("name_entities_json", "TEXT NOT NULL DEFAULT '[]'"),
+                ("clicks", "INTEGER NOT NULL DEFAULT 0"),
+                ("live_from", "TEXT"),
+                ("live_until", "TEXT"),
+            ),
+        ),
+        (
+            "custom_button_messages",
+            (("media_json", "TEXT NOT NULL DEFAULT ''"),),
+        ),
+    )
+    for table, cols in table_migrations:
+        existing = table_columns(conn, table)
+        for col_name, col_def in cols:
+            if col_name not in existing:
+                try:
+                    conn.execute(
+                        f"ALTER TABLE {table} ADD COLUMN {col_name} {_ddl_col_def(col_def)}"
+                    )
+                except Exception:
+                    pass
+
+
 def init_db():
     with get_connection() as conn:
         if mysql_enabled():
@@ -788,53 +841,7 @@ def init_db():
                 );
                 """
             )
-        cur = conn.cursor()
-        existing_cols = table_columns(conn, "users")
-        migrations = [
-            ("referred_by", "INTEGER DEFAULT 0"),
-            ("referrals", "INTEGER DEFAULT 0"),
-            ("last_seen", "TEXT"),
-            ("vip", "INTEGER DEFAULT 0"),
-            ("tier", "TEXT DEFAULT 'none'"),
-        ]
-        for col_name, col_def in migrations:
-            if col_name not in existing_cols:
-                try:
-                    conn.execute(f"ALTER TABLE users ADD COLUMN {col_name} {_ddl_col_def(col_def)}")
-                except Exception:
-                    pass
-        # Custom buttons gained icon + entities_json in 2026-11-07
-        # (premium-emoji preservation fix): existing DBs get them here.
-        # Clicks + live window came the same day (buttons advance):
-        # clicks counts every user tap; live_from/live_until are UTC
-        # ISO timestamps ("...Z") bounding when the button is live.
-        btn_cols = table_columns(conn, "custom_buttons")
-        for col_name, col_def in [
-            ("icon", "INTEGER"),
-            ("entities_json", "TEXT NOT NULL DEFAULT '[]'"),
-            ("name_entities_json", "TEXT NOT NULL DEFAULT '[]'"),
-            ("clicks", "INTEGER NOT NULL DEFAULT 0"),
-            ("live_from", "TEXT"),
-            ("live_until", "TEXT"),
-        ]:
-            if col_name not in btn_cols:
-                try:
-                    conn.execute(
-                        f"ALTER TABLE custom_buttons ADD COLUMN {col_name} {_ddl_col_def(col_def)}"
-                    )
-                except Exception:
-                    pass
-        # Button messages gained media_json in 2026-11-07 (video in
-        # buttons): existing DBs get the column here.
-        msg_cols = table_columns(conn, "custom_button_messages")
-        if "media_json" not in msg_cols:
-            try:
-                conn.execute(
-                    "ALTER TABLE custom_button_messages "
-                    "ADD COLUMN media_json TEXT NOT NULL DEFAULT ''"
-                )
-            except Exception:
-                pass
+        _ensure_column_migrations(conn)
 
 
 
@@ -878,7 +885,7 @@ def load_from_db():
                 "referrals": refs or 0,
                 "last_seen": lseen or (jdate[:10] if jdate else "Unknown"),
                 "vip": int(vip_flag or 0),
-                "tier": _tier if _tier is not None else ("diamond" if vip_flag else "none"),
+                "tier": _tier,
             }
 
         cur.execute("SELECT step, msg_type, text, msg_id, from_chat FROM messages")
@@ -906,19 +913,7 @@ def load_from_db():
                 if v in ("royal_gold", "cyberpunk", "matrix", "quantum", "stealth"):
                     state.anim_style = v
             elif k == "force_channel":
-                if v:
-                    try:
-                        parsed = json.loads(v)
-                        if isinstance(parsed, list):
-                            state.force_channels = [str(x).lstrip("@") for x in parsed if x]
-                        else:
-                            state.force_channels = [str(v).lstrip("@")]
-                    except Exception:
-                        state.force_channels = [
-                            ch.strip().lstrip("@") for ch in v.split(",") if ch.strip()
-                        ]
-                else:
-                    state.force_channels = []
+                state.force_channels = _parse_force_channels(v)
             elif k == "banner_config":
                 try:
                     state.banner_config = json.loads(v)
@@ -1155,28 +1150,6 @@ def list_uid_submissions() -> list[dict]:
 
 
 
-def list_uid_submissions() -> list[dict]:
-    """All UID verify submissions, oldest first (for backups)."""
-    try:
-        with get_connection() as conn:
-            rows = conn.execute(
-                "SELECT telegram_id, uid, status, created_at "
-                "FROM uid_submissions ORDER BY id"
-            ).fetchall()
-    except Exception:
-        return []
-    return [
-        {
-            "telegram_id": int(tg),
-            "uid": str(uid),
-            "status": str(st or "pending"),
-            "created_at": str(ca),
-        }
-        for tg, uid, st, ca in rows
-    ]
-
-
-
 def _ticket_row_to_dict(row) -> dict:
     return {
         "id": int(row[0]),
@@ -1213,19 +1186,37 @@ def get_ticket_messages(ticket_id: int) -> list[dict]:
 
 
 def list_support_tickets() -> list[dict]:
-    """All tickets with their messages, oldest first (for backups)."""
+    """All tickets with their messages, oldest first (for backups).
+
+    Fetches tickets and messages in two batched queries instead of an
+    N+1 query per ticket so remote MySQL backups stay fast.
+    """
     try:
         with get_connection() as conn:
-            rows = conn.execute(
+            ticket_rows = conn.execute(
                 "SELECT id, user_id, status, created_at, closed_at, last_message_at "
                 "FROM support_tickets ORDER BY id"
             ).fetchall()
+            msg_rows = conn.execute(
+                "SELECT id, ticket_id, sender, text, created_at "
+                "FROM support_ticket_messages ORDER BY id"
+            ).fetchall()
     except Exception:
         return []
+    msgs_by_ticket: dict[int, list[dict]] = {}
+    for mid, tid, sender, text, created_at in msg_rows:
+        msgs_by_ticket.setdefault(int(tid), []).append(
+            {
+                "id": int(mid),
+                "sender": str(sender),
+                "text": str(text),
+                "created_at": str(created_at or ""),
+            }
+        )
     out = []
-    for r in rows:
+    for r in ticket_rows:
         d = _ticket_row_to_dict(r)
-        d["messages"] = get_ticket_messages(d["id"])
+        d["messages"] = msgs_by_ticket.get(d["id"], [])
         out.append(d)
     return out
 
@@ -1393,23 +1384,7 @@ def restore_from_dict(data: dict):
     state.user_menu_text = data.get("user_menu_text", state.user_menu_text)
     state.support_username = data.get("support_username", state.support_username)
 
-    raw_fc = data.get("force_channel", "")
-    if isinstance(raw_fc, list):
-        state.force_channels = [str(c).lstrip("@") for c in raw_fc if c]
-    elif isinstance(raw_fc, str) and raw_fc:
-        try:
-            parsed = json.loads(raw_fc)
-            state.force_channels = (
-                [str(c).lstrip("@") for c in parsed if c]
-                if isinstance(parsed, list)
-                else [raw_fc.lstrip("@")]
-            )
-        except Exception:
-            state.force_channels = [
-                c.strip().lstrip("@") for c in raw_fc.split(",") if c.strip()
-            ]
-    else:
-        state.force_channels = []
+    state.force_channels = _parse_force_channels(data.get("force_channel", ""))
 
     state.banner_config = data.get("banner_config", {"msg_id": 0, "chat_id": 0})
     state.click_stats.update(
@@ -1433,51 +1408,12 @@ def restore_from_dict(data: dict):
                 "media_json TEXT NOT NULL DEFAULT '', UNIQUE(button_id, position))",
             )
         )
-        # Old DBs pre-date the icon/entities/name_entities columns;
-        # make sure they exist before the restore INSERTs use them.
-        # Same for clicks + live window (2026-11-07 buttons advance).
-        _btn_cols = table_columns(conn, "custom_buttons")
-        for _col, _def in [
-            ("icon", "INTEGER"),
-            ("entities_json", "TEXT NOT NULL DEFAULT '[]'"),
-            ("name_entities_json", "TEXT NOT NULL DEFAULT '[]'"),
-            ("clicks", "INTEGER NOT NULL DEFAULT 0"),
-            ("live_from", "TEXT"),
-            ("live_until", "TEXT"),
-        ]:
-            if _col not in _btn_cols:
-                try:
-                    conn.execute(
-                        f"ALTER TABLE custom_buttons ADD COLUMN {_col} {_ddl_col_def(_def)}"
-                    )
-                except Exception:
-                    pass
-        # Button messages gained media_json in 2026-11-07 (video in
-        # buttons): old DBs get the column before the INSERTs use it.
-        _msg_cols = table_columns(conn, "custom_button_messages")
-        if "media_json" not in _msg_cols:
-            try:
-                conn.execute(
-                    "ALTER TABLE custom_button_messages "
-                    "ADD COLUMN media_json TEXT NOT NULL DEFAULT ''"
-                )
-            except Exception:
-                pass
+        _ensure_column_migrations(conn)
         conn.execute("DELETE FROM users")
         conn.execute("DELETE FROM messages")
         conn.execute("DELETE FROM auto_replies")
         conn.execute("DELETE FROM admins")
         conn.execute("DELETE FROM banned")
-        # Users gained a tier column (2026-11-07 VIP tiers); old DBs
-        # get it before the INSERTs below use it.
-        _u_cols = table_columns(conn, "users")
-        if "tier" not in _u_cols:
-            try:
-                conn.execute(
-                    "ALTER TABLE users ADD COLUMN tier TEXT DEFAULT 'none'"
-                )
-            except Exception:
-                pass
 
         _user_rows = []
         for uid, hsh in state.tracked_users.items():

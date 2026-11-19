@@ -869,7 +869,8 @@ def build_button_analytics_digest(now=None) -> str | None:
             ist_now.year, ist_now.month, ist_now.day, tzinfo=config.IST
         ).astimezone(timezone.utc)
     )
-    events = [e for e in _fetch_button_events() if y_start <= e[3] < y_end]
+    all_events = _fetch_button_events()
+    events = [e for e in all_events if y_start <= e[3] < y_end]
     if not events:
         return None
     names = {b["id"]: b["name"] for b in list_custom_buttons()}
@@ -881,7 +882,7 @@ def build_button_analytics_digest(now=None) -> str | None:
         f"`{names.get(bid, f'Deleted button #{bid}')} ({n})`" for bid, n in top
     )
     earliest: dict[int, str] = {}
-    for bid, _uid, _uname, clicked_at in _fetch_button_events():
+    for bid, _uid, _uname, clicked_at in all_events:
         if bid not in earliest or clicked_at < earliest[bid]:
             earliest[bid] = clicked_at
     first_ever = sorted(
@@ -1154,13 +1155,14 @@ def build_custom_buttons_payload() -> tuple[str, list, list]:
     as plain Unicode, or the map's pack instead of the admin's
     (live bug 2026-11-07 2:20 PM: the list showed "Bak 🌸" /
     "Nuvvu🫶" while the admin had sent a ghost)."""
+    all_buttons = list_custom_buttons()
     btns = [
         [
             ibtn("Create Button", data=b"adm_cb_create", style="success", icon=PREMIUM_EMOJI["plus"]),
             ibtn("Refresh", data=b"adm_open_cb", icon=PREMIUM_EMOJI["refresh"]),
         ]
     ]
-    for btn in list_custom_buttons():
+    for btn in all_buttons:
         btns.append(
             [
                 ibtn(
@@ -1176,15 +1178,16 @@ def build_custom_buttons_payload() -> tuple[str, list, list]:
             ]
         )
     lines = []
-    if not state.custom_buttons:
+    if not all_buttons:
         lines.append(admin_empty("Abhi koi custom button nahi hai."))
     else:
-        for btn in list_custom_buttons():
-            first = get_button_messages(btn)[0]
+        for btn in all_buttons:
+            msgs = get_button_messages(btn)
+            first = msgs[0]
             preview = first["text"].replace("\n", " ")[:40]
             if not preview and first.get("media") is not None:
                 preview = _media_tag(first["media"])
-            n = len(get_button_messages(btn))
+            n = len(msgs)
             clicks = int(btn.get("clicks") or 0)
             win = button_window_line(btn)
             line = (
@@ -1196,14 +1199,14 @@ def build_custom_buttons_payload() -> tuple[str, list, list]:
             lines.append(line)
     text = (
         f"{admin_header('🔘 CUSTOM MESSAGE BUTTONS', 'ADMIN-CREATED MENU BUTTONS')}\n\n"
-        f"**Total Buttons** — `{len(state.custom_buttons)}`\n\n"
+        f"**Total Buttons** — `{len(all_buttons)}`\n\n"
         + "\n".join(lines)
         + "\n\n👇 *Create par tap karo — naam, ek ya zyada messages (text ya koi media) aur colour do — "
         "ya kisi button ko delete karne ke liye uske 🗑 button par tap karo.*"
     )
     btns.append(HOME_BACK_ROW)
     plain, entities = render_premium(text)
-    entities = _apply_stored_button_entities(plain, entities, list_custom_buttons())
+    entities = _apply_stored_button_entities(plain, entities, all_buttons)
     return plain, entities, btns
 
 

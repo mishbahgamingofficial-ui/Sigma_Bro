@@ -331,15 +331,18 @@ async def restore_slash(event):
     if not rep.file or not (rep.file.name or "").endswith(".json"):
         return await reply_premium(event, "❌ Invalid file format.")
     path = await core.client.download_media(rep.media)
+    if not path:
+        return await reply_premium(event, "❌ Restore failed: could not download the backup file.")
     try:
-        with open(path, "r") as f:
+        with open(path, "r", encoding="utf-8") as f:
             data = json.load(f)
         extra_adm = restore_from_dict(data)
-        await reply_premium(event, 
-            f"✅ **Restore Successful:** Loaded `{len(state.tracked_users)}` users and `{extra_adm}` extra admins."
+        await reply_premium(
+            event,
+            f"✅ **Restore Successful:** Loaded `{len(state.tracked_users)}` users and `{extra_adm}` extra admins.",
         )
     except Exception as e:
         await reply_premium(event, f"❌ Restore failed: {e}")
     finally:
-        if os.path.exists(path):
+        if path and os.path.exists(path):
             os.remove(path)

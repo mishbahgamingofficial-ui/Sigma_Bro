@@ -32,16 +32,12 @@ from handlers import daily_button_analytics_digest, periodic_backup
 
 # ------------------ MAIN ------------------
 async def main():
-    if (
-        not config.BOT_TOKEN
-        or config.API_ID == 0
-        or not config.API_HASH
-        or not state.ADMIN_IDS
-        or state.ADMIN_IDS == [0]
-    ):
+    missing = config.validate_config(state.ADMIN_IDS)
+    if missing:
         config.logger.error(
-            "Missing config: set API_ID, API_HASH, BOT_TOKEN and ADMIN_IDS "
-            "env vars (see .env.example) before starting."
+            "Missing required config (%s): set API_ID, API_HASH, BOT_TOKEN "
+            "and ADMIN_IDS env vars (see .env.example) before starting.",
+            ", ".join(missing),
         )
         raise SystemExit(1)
     await core.client.start(bot_token=config.BOT_TOKEN)
@@ -84,6 +80,7 @@ _FACADE = {
     "DB_PATH": "config",
     "HOME_BACK_ROW": "ui",
     "IST": "config",
+    "MYSQL_POOL_SIZE": "db",
     "MYSQL_TABLES": "db",
     "PORT": "config",
     "PREMIUM_EMOJI": "emojis",
@@ -342,6 +339,7 @@ _FACADE = {
     "usr_vip_back_cb": "handlers",
     "usr_vip_leaderboard_cb": "handlers",
     "validate_button_colour": "buttons",
+    "validate_config": "config",
     "validate_init_data": "dashboard",
     "verify_page_handler": "dashboard",
     "web_handler": "dashboard",

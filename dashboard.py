@@ -321,6 +321,7 @@ document.getElementById('go').onclick = async () => {
     ? 'Already submitted — an admin will check it.'
     : 'Submitted! An admin will check your UID shortly.')
     : ('Error: ' + (d.error || 'failed'));
+};
 document.getElementById('clear').onclick = () => {
   document.getElementById('uid').value = '';
   document.getElementById('msg').textContent = '';

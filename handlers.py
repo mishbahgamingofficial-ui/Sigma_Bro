@@ -332,93 +332,89 @@ async def send_welcome_sequence(user, ref_id: int = 0):
     if uid in state.recently_welcomed or uid in state.banned_users:
         return
     state.recently_welcomed.add(uid)
-
-    if getattr(user, "is_bot", False):
-        asyncio.create_task(remove_welcome_cooldown(uid))
-        return
-
     try:
-        full_user = await core.client.get_input_entity(uid)
-        if not isinstance(full_user, InputPeerUser):
-            asyncio.create_task(remove_welcome_cooldown(uid))
+        if getattr(user, "is_bot", False):
             return
-        access_hash = full_user.access_hash
-    except Exception:
-        asyncio.create_task(remove_welcome_cooldown(uid))
-        return
 
-    is_new_user = uid not in state.tracked_users
-    state.tracked_users[uid] = access_hash
+        try:
+            full_user = await core.client.get_input_entity(uid)
+            if not isinstance(full_user, InputPeerUser):
+                return
+            access_hash = full_user.access_hash
+        except Exception:
+            return
 
-    valid_ref = 0
-    if is_new_user and ref_id and ref_id != uid and ref_id in state.tracked_users:
-        valid_ref = ref_id
-        ref_meta = state.user_meta.setdefault(
-            ref_id, {"referred_by": 0, "referrals": 0, "last_seen": "Unknown", "vip": 0, "tier": "none"}
-        )
-        ref_meta["referrals"] = ref_meta.get("referrals", 0) + 1
-        if ref_meta["referrals"] >= 5:
-            ref_meta["tier"] = "diamond"
-            ref_meta["vip"] = 1
+        is_new_user = uid not in state.tracked_users
+        state.tracked_users[uid] = access_hash
+
+        valid_ref = 0
+        if is_new_user and ref_id and ref_id != uid and ref_id in state.tracked_users:
+            valid_ref = ref_id
+            ref_meta = state.user_meta.setdefault(
+                ref_id, {"referred_by": 0, "referrals": 0, "last_seen": "Unknown", "vip": 0, "tier": "none"}
+            )
+            ref_meta["referrals"] = ref_meta.get("referrals", 0) + 1
+            if ref_meta["referrals"] >= 5:
+                ref_meta["tier"] = "diamond"
+                ref_meta["vip"] = 1
+            # Persistence only — in-memory state above is already updated,
+            # so don't block the welcome on a MySQL round trip.
+            schedule_db(save_user, ref_id, state.tracked_users[ref_id], blocked=(ref_id in state.blocked_users))
+            try:
+                await send_premium(
+                    ref_id,
+                    f"{ui_header('NEW REFERRAL REWARD', 'VIP INVITE ENGINE')}\n\n"
+                    f"🎉 **A new member joined via your personal invite link!**\n"
+                    f"🏆 **Total Invites:** `{ref_meta['referrals']}`\n"
+                    f"💎 **VIP Status:** `{user_tier_label(ref_meta) + ' UNLOCKED' if normalise_user_tier(ref_meta) != 'none' else str(ref_meta['referrals']) + '/5 Invites'}`",
+                )
+            except Exception:
+                pass
+
+        if uid not in state.user_meta:
+            state.user_meta[uid] = {
+                "referred_by": valid_ref,
+                "referrals": 0,
+                "last_seen": datetime.now().strftime("%Y-%m-%d %H:%M"),
+                "vip": 0,
+                "tier": "none",
+            }
+
         # Persistence only — in-memory state above is already updated,
         # so don't block the welcome on a MySQL round trip.
-        schedule_db(save_user, ref_id, state.tracked_users[ref_id], blocked=(ref_id in state.blocked_users))
-        try:
-            await send_premium(
-                ref_id,
-                f"{ui_header('NEW REFERRAL REWARD', 'VIP INVITE ENGINE')}\n\n"
-                f"🎉 **A new member joined via your personal invite link!**\n"
-                f"🏆 **Total Invites:** `{ref_meta['referrals']}`\n"
-                f"💎 **VIP Status:** `{user_tier_label(ref_meta) + ' UNLOCKED' if normalise_user_tier(ref_meta) != 'none' else str(ref_meta['referrals']) + '/5 Invites'}`",
-            )
-        except Exception:
-            pass
+        schedule_db(save_user, uid, access_hash, blocked=False)
+        state.blocked_users.discard(uid)
 
-    if uid not in state.user_meta:
-        state.user_meta[uid] = {
-            "referred_by": valid_ref,
-            "referrals": 0,
-            "last_seen": datetime.now().strftime("%Y-%m-%d %H:%M"),
-            "vip": 0,
-            "tier": "none",
-        }
+        if is_new_user and uid not in state.ADMIN_IDS:
+            asyncio.create_task(notify_admins_new_user(user, referred_by=valid_ref))
 
-    # Persistence only — in-memory state above is already updated,
-    # so don't block the welcome on a MySQL round trip.
-    schedule_db(save_user, uid, access_hash, blocked=False)
-    state.blocked_users.discard(uid)
-
-    if is_new_user and uid not in state.ADMIN_IDS:
-        asyncio.create_task(notify_admins_new_user(user, referred_by=valid_ref))
-
-    if not state.welcome_enabled or uid in state.ADMIN_IDS:
-        asyncio.create_task(remove_welcome_cooldown(uid))
-        return
-
-    for step in sorted(state.saved_messages.keys()):
-        item = state.saved_messages[step]
-        try:
-            if item["type"] == "forward":
-                try:
-                    await core.client.get_messages(item["from_chat"], ids=item["msg_id"])
-                except Exception:
-                    continue
-                await core.client.forward_messages(
-                    full_user, item["msg_id"], item["from_chat"]
-                )
-            else:
-                await send_premium(full_user, item["text"])
-            await asyncio.sleep(0.5)
-        except UserIsBlockedError:
-            state.blocked_users.add(uid)
-            schedule_db(save_user, uid, access_hash, blocked=True)
+        if not state.welcome_enabled or uid in state.ADMIN_IDS:
             return
-        except FloodWaitError as e:
-            await asyncio.sleep(e.seconds)
-        except Exception:
-            continue
 
-    asyncio.create_task(remove_welcome_cooldown(uid))
+        for step in sorted(state.saved_messages.keys()):
+            item = state.saved_messages[step]
+            try:
+                if item["type"] == "forward":
+                    try:
+                        await core.client.get_messages(item["from_chat"], ids=item["msg_id"])
+                    except Exception:
+                        continue
+                    await core.client.forward_messages(
+                        full_user, item["msg_id"], item["from_chat"]
+                    )
+                else:
+                    await send_premium(full_user, item["text"])
+                await asyncio.sleep(0.5)
+            except UserIsBlockedError:
+                state.blocked_users.add(uid)
+                schedule_db(save_user, uid, access_hash, blocked=True)
+                return
+            except FloodWaitError as e:
+                await asyncio.sleep(e.seconds)
+            except Exception:
+                continue
+    finally:
+        asyncio.create_task(remove_welcome_cooldown(uid))
 
 
 
@@ -833,7 +829,6 @@ async def periodic_backup():
     while True:
         await asyncio.sleep(6 * 3600)
         try:
-            db_admins = [a for a in state.ADMIN_IDS if a not in config.ROOT_ADMINS]
             # Perf (2026-11-08): a full-table backup read on the loop
             # stalls every tap for seconds — run it in a thread.
             data = await run_db(build_backup_data)

@@ -1,6 +1,6 @@
 services:
   - type: web
-    name: sigma-bro
+    name: sigma-bro-neon-test
     env: python
     plan: free
     buildCommand: pip install -r requirements.txt

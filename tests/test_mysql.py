@@ -236,16 +236,18 @@ class TestMySQLCore(unittest.TestCase):
         self.assertEqual(row["unique_users"], 2)
 
     def test_session_wait_timeout_long(self):
-        # Perf (2026-11-07): Hostinger kills idle sessions after 20s,
-        # so each pooled connection gets SET SESSION wait_timeout=28800
-        # once. Both pool slots must carry the long timeout — and the
-        # SET must run once per PHYSICAL connection, not once per
-        # borrow (the pool hands out a fresh wrapper every time, so
-        # tracking the wrapper's id would re-run it on every block).
+        # Perf (2026-11-07, pool size bumped 2 -> 5 in perf-round2):
+        # Hostinger kills idle sessions after 20s, so each pooled
+        # connection gets SET SESSION wait_timeout=28800 once. Every
+        # pool slot must carry the long timeout — and the SET must run
+        # once per PHYSICAL connection, not once per borrow (the pool
+        # hands out a fresh wrapper every time, so tracking the
+        # wrapper's id would re-run it on every block).
+        pool_size = bot.MYSQL_POOL_SIZE
         seen = set()
         held = []
         try:
-            for _ in range(2):
+            for _ in range(pool_size):
                 conn = bot.get_connection()
                 held.append(conn)
                 val = conn.execute(
@@ -256,7 +258,7 @@ class TestMySQLCore(unittest.TestCase):
             for conn in held:
                 conn.close()
         self.assertEqual(seen, {28800})
-        self.assertLessEqual(len(bot._MYSQL_SESSION_CONFIGURED), 2)
+        self.assertLessEqual(len(bot._MYSQL_SESSION_CONFIGURED), pool_size)
 
     def test_cursor_creation_sends_no_ping(self):
         # Perf (2026-11-07): connection.cursor() calls is_connected(),
@@ -298,9 +300,9 @@ class TestMySQLCore(unittest.TestCase):
     def test_no_explicit_commit_on_block_exit(self):
         # Perf (2026-11-07): the pool runs in autocommit mode, so a
         # `with` block must NOT send COMMIT on exit — that was a whole
-        # wasted round trip per block. Com_commit is per-session; the
-        # pool is FIFO with size 2, so borrowing twice cycles back to
-        # the same physical connection.
+        # wasted round trip per block. Com_commit is per-session; cycle
+        # through the FIFO pool until we re-borrow the exact same
+        # physical connection (works for any MYSQL_POOL_SIZE).
         def _com_commit(conn):
             return int(
                 conn.execute(
@@ -308,7 +310,11 @@ class TestMySQLCore(unittest.TestCase):
                 ).fetchone()[1]
             )
 
+        def _phys_id(conn):
+            return id(getattr(conn._cnx, "_cnx", None) or conn._cnx)
+
         conn = bot.get_connection()
+        target_phys = _phys_id(conn)
         before = _com_commit(conn)
         conn.__enter__()
         conn.execute(
@@ -316,21 +322,33 @@ class TestMySQLCore(unittest.TestCase):
             "VALUES ('perf_probe','1')"
         )
         conn.__exit__(None, None, None)  # returns conn to the pool
-        # The other pooled connection must already see the row:
+        # Another pooled connection must already see the row:
         # autocommit persisted it without any explicit COMMIT.
-        other = bot.get_connection()
-        row = other.execute(
-            "SELECT value FROM settings WHERE `key`='perf_probe'"
-        ).fetchone()
-        self.assertEqual(row[0], "1")
-        # Cycle back to the first session: its Com_commit must be
-        # unchanged — the write block sent no COMMIT.
-        again = bot.get_connection()
+        held = []
+        again = None
         try:
+            other = bot.get_connection()
+            held.append(other)
+            row = other.execute(
+                "SELECT value FROM settings WHERE `key`='perf_probe'"
+            ).fetchone()
+            self.assertEqual(row[0], "1")
+            # Cycle through the remaining pool slots to get back to
+            # the exact same physical session.
+            if _phys_id(other) == target_phys:
+                again = other
+            else:
+                for _ in range(bot.MYSQL_POOL_SIZE):
+                    cand = bot.get_connection()
+                    held.append(cand)
+                    if _phys_id(cand) == target_phys:
+                        again = cand
+                        break
+            self.assertIsNotNone(again, "failed to cycle back to first session")
             self.assertEqual(_com_commit(again), before)
         finally:
-            other.close()
-            again.close()
+            for c in held:
+                c.close()
 
     def test_ticket_flow(self):
         ticket, created = bot.create_ticket(555)

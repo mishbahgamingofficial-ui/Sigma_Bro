@@ -613,7 +613,10 @@ async def admin_callback_router(event):
         return
 
     if data.startswith("adm_seq_set_"):
-        step_num = int(data.split("_")[-1])
+        try:
+            step_num = int(data.split("_")[-1])
+        except ValueError:
+            return await event.answer("❌ Bad callback data.", alert=True)
         await event.answer()
         await edit_premium(event, 
             f"{admin_header(f'🎬 WELCOME STEP {step_num}', 'ONBOARDING CONFIGURATOR')}\n\n"
@@ -635,7 +638,10 @@ async def admin_callback_router(event):
                 buttons=[HOME_BACK_ROW],
             )
         else:
-            step_num = int(target)
+            try:
+                step_num = int(target)
+            except ValueError:
+                return await event.answer("❌ Bad callback data.", alert=True)
             state.saved_messages.pop(step_num, None)
             with get_connection() as conn:
                 conn.execute("DELETE FROM messages WHERE step=?", (step_num,))
@@ -1490,20 +1496,29 @@ async def handle_admin_chat_state(event):
             )
         state.admin_chat_state.pop(admin_id, None)
         path = await core.client.download_media(event.media)
+        if not path:
+            return await reply_premium(
+                event,
+                "❌ **Restore Failed:** Could not download the backup file.",
+                buttons=[HOME_BACK_ROW],
+            )
         try:
-            with open(path, "r") as f:
+            with open(path, "r", encoding="utf-8") as f:
                 bdata = json.load(f)
             extra_adm = restore_from_dict(bdata)
-            await reply_premium(event, 
+            await reply_premium(
+                event,
                 f"✅ **Restore Complete!** Loaded `{len(state.tracked_users)}` peers and `{extra_adm}` sub-admins.",
                 buttons=[HOME_BACK_ROW],
             )
         except Exception as e:
-            await reply_premium(event, 
-                f"❌ **Restore Failed:** `{e}`", buttons=[HOME_BACK_ROW]
+            await reply_premium(
+                event,
+                f"❌ **Restore Failed:** `{e}`",
+                buttons=[HOME_BACK_ROW],
             )
         finally:
-            if os.path.exists(path):
+            if path and os.path.exists(path):
                 os.remove(path)
 
     raise events.StopPropagation

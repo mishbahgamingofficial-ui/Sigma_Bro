@@ -679,7 +679,6 @@ async def render_user_dossier(event, target_uid: int, is_edit: bool = True):
     meta = state.user_meta.get(
         target_uid, {"referred_by": 0, "referrals": 0, "last_seen": "Unknown", "vip": 0, "tier": "none"}
     )
-    tier = normalise_user_tier(meta)
 
     u_name = "Unknown"
     u_handle = "None"
