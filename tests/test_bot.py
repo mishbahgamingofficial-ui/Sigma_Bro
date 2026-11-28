@@ -4,6 +4,7 @@ No network, no Telegram login. Importing bot.py only builds the
 Telethon client object; it never connects. Tests run in a temp dir so
 the bot_session file and bot_data.db never land in the repo.
 """
+import asyncio
 import hashlib
 import hmac
 import json
@@ -5086,6 +5087,232 @@ class TestBroadcastAudience(_TempDbTestCase):
             bot.animations_enabled = old_anim
         sent_to = [e for (e, _t, _k) in fake_client.sent]
         self.assertEqual(sorted(sent_to), [2001, 2002, 2003, 2004, 2005])
+
+class _FlakyBcClient(_FakeBcClient):
+    """Fake broadcast client that fails for chosen users, so the
+    send-error handling can be tested without Telegram."""
+
+    def __init__(self, fail_with=None, flood_then_ok=None):
+        super().__init__()
+        self.fail_with = fail_with or {}  # uid -> exception to raise
+        self.flood_then_ok = flood_then_ok or {}  # uid -> floods before success
+        self.attempts = {}
+
+    async def get_input_entity(self, uid):
+        self.attempts[uid] = self.attempts.get(uid, 0) + 1
+        if uid in self.fail_with:
+            raise self.fail_with[uid]
+        return uid
+
+    async def send_message(self, entity, text, **kwargs):
+        if entity in self.flood_then_ok:
+            if self.attempts.get(entity, 0) <= self.flood_then_ok[entity]:
+                from telethon.errors import FloodWaitError
+
+                raise FloodWaitError(request=None, capture=0)
+        return await super().send_message(entity, text, **kwargs)
+
+
+class _CancellingBcClient(_FakeBcClient):
+    """Fake broadcast client that aborts the run on the first send
+    (like the admin tapping Abort mid-transmission). The sleep(0)
+    stands in for network latency: without it the first send would
+    finish synchronously and the other in-flight sends would never
+    start, so the concurrency window could not be observed."""
+
+    async def send_message(self, entity, text, **kwargs):
+        await asyncio.sleep(0)
+        bot.broadcast_cancel_flag = True
+        return await super().send_message(entity, text, **kwargs)
+
+
+class TestBroadcastSendErrors(_TempDbTestCase):
+    """Broadcast send hardening (2026-11-28): after the 19-day
+    suspension the live logs filled with PeerIdInvalidError /
+    UserIsBlockedError on button taps, support replies and menu
+    sends, and broadcasts crawled at ~4 msg/s. A bad peer must be
+    marked blocked (state + DB) and counted, never raise out of a
+    handler; FloodWait backs off and retries; sends run in parallel
+    with a live Abort."""
+
+    def _seed_users(self):
+        # uid: tier (same seed as TestBroadcastAudience).
+        for uid, tier in (
+            (2001, "none"),
+            (2002, "silver"),
+            (2003, "gold"),
+            (2004, "diamond"),
+            (2005, "gold"),
+        ):
+            bot.tracked_users[uid] = 1000 + uid
+            bot.user_meta[uid] = {
+                "referred_by": 0,
+                "referrals": 0,
+                "last_seen": "2026-11-07",
+                "vip": 1 if tier == "diamond" else 0,
+                "tier": tier,
+            }
+            bot.user_join_dates[uid] = "2026-11-07"
+
+    async def _run_broadcast(self, fake_client, **kwargs):
+        old_client = bot.client
+        old_anim = bot.animations_enabled
+        bot.client = fake_client
+        bot.animations_enabled = False
+        try:
+            ev = _FakeBroadcastEvent()
+            await bot.execute_broadcast(ev, False, **kwargs)
+            return ev
+        finally:
+            bot.client = old_client
+            bot.animations_enabled = old_anim
+
+    def _summary(self, ev):
+        return ev.msg.calls[-1][1] if ev.msg.calls else ""
+
+    async def _wait_for_blocked_rows(self, uids, timeout=2.0):
+        """Poll the temp DB until the background mark-blocked writes
+        land (schedule_db is fire-and-forget)."""
+        import asyncio
+        import sqlite3
+
+        deadline = time.time() + timeout
+        rows = {}
+        while time.time() < deadline:
+            with sqlite3.connect(str(bot.DB_PATH), timeout=5) as conn:
+                rows = {
+                    r[0]: r[1]
+                    for r in conn.execute(
+                        "SELECT user_id, blocked FROM users WHERE user_id IN (%s)"
+                        % ",".join("?" * len(uids)),
+                        list(uids),
+                    ).fetchall()
+                }
+            if all(rows.get(uid) == 1 for uid in uids):
+                return rows
+            await asyncio.sleep(0.1)
+        return rows
+
+    async def test_broadcast_marks_unreachable_peers_blocked(self):
+        self._seed_users()
+        from telethon.errors import PeerIdInvalidError, UserIsBlockedError
+
+        fake_client = _FlakyBcClient(
+            fail_with={
+                2002: PeerIdInvalidError(request=None),
+                2004: UserIsBlockedError(request=None),
+            }
+        )
+        ev = await self._run_broadcast(
+            fake_client, manual_text="Hello!", audience="all"
+        )
+        sent_to = [e for (e, _t, _k) in fake_client.sent]
+        self.assertEqual(sorted(sent_to), [2001, 2003, 2005])
+        # Both unreachable peers are blocked in memory at once, and
+        # the next broadcast never targets them again.
+        self.assertIn(2002, bot.blocked_users)
+        self.assertIn(2004, bot.blocked_users)
+        self.assertEqual(
+            sorted(bot.broadcast_targets("all")), [2001, 2003, 2005]
+        )
+        summary = self._summary(ev)
+        self.assertIn("Delivered — 3", summary)
+        self.assertIn("Blocked — 2", summary)
+        self.assertIn("Failed — 0", summary)
+        # ... and the blocked flag reaches the DB.
+        rows = await self._wait_for_blocked_rows([2002, 2004])
+        self.assertEqual(rows.get(2002), 1)
+        self.assertEqual(rows.get(2004), 1)
+
+    async def test_broadcast_flood_wait_retries_and_succeeds(self):
+        self._seed_users()
+        fake_client = _FlakyBcClient(flood_then_ok={2003: 1})
+        ev = await self._run_broadcast(
+            fake_client, manual_text="Hello!", audience="all"
+        )
+        sent_to = [e for (e, _t, _k) in fake_client.sent]
+        self.assertEqual(sorted(sent_to), [2001, 2002, 2003, 2004, 2005])
+        self.assertEqual(fake_client.attempts[2003], 2)
+        summary = self._summary(ev)
+        self.assertIn("Delivered — 5", summary)
+        self.assertIn("Flood-limited — 0", summary)
+        self.assertNotIn(2003, bot.blocked_users)
+
+    async def test_broadcast_flood_wait_exhausted_counts_as_flood(self):
+        self._seed_users()
+        fake_client = _FlakyBcClient(flood_then_ok={2003: 5})
+        ev = await self._run_broadcast(
+            fake_client, manual_text="Hello!", audience="all"
+        )
+        sent_to = [e for (e, _t, _k) in fake_client.sent]
+        self.assertEqual(sorted(sent_to), [2001, 2002, 2004, 2005])
+        summary = self._summary(ev)
+        self.assertIn("Delivered — 4", summary)
+        self.assertIn("Flood-limited — 1", summary)
+        self.assertIn("Failed — 0", summary)
+        self.assertNotIn(2003, bot.blocked_users)
+
+    async def test_broadcast_cancel_stops_after_current_chunk(self):
+        for uid in range(3001, 3031):
+            bot.tracked_users[uid] = 1000 + uid
+            bot.user_meta[uid] = {
+                "referred_by": 0,
+                "referrals": 0,
+                "last_seen": "2026-11-07",
+                "vip": 0,
+                "tier": "none",
+            }
+            bot.user_join_dates[uid] = "2026-11-07"
+        fake_client = _CancellingBcClient()
+        ev = await self._run_broadcast(
+            fake_client, manual_text="Hello!", audience="all"
+        )
+        summary = self._summary(ev)
+        self.assertIn("TRANSMISSION ABORTED", summary)
+        # Only the sends already in flight when Abort landed go out
+        # (at most the 5-way concurrency window); the rest cancel.
+        self.assertEqual(len(fake_client.sent), 5)
+        self.assertIn("Processed — 5 / 30", summary)
+
+    def test_mark_user_blocked_is_idempotent(self):
+        self._seed_users()
+        bot.mark_user_blocked(2001)
+        bot.mark_user_blocked(2001)
+        self.assertIn(2001, bot.blocked_users)
+        self.assertEqual(
+            sorted(bot.broadcast_targets("all")), [2002, 2003, 2004, 2005]
+        )
+
+    async def test_support_callback_unreachable_peer_marks_blocked(self):
+        from telethon.errors import PeerIdInvalidError
+
+        ev = _FakeCallbackEvent(b"usr_support", sender_id=999)
+        ev.is_private = True
+
+        async def _respond(text=None, **kwargs):
+            raise PeerIdInvalidError(request=None)
+
+        ev.respond = _respond
+        # Must not raise: before the fix this escaped to Telethon as
+        # "Unhandled exception on user_support_cb" with a traceback.
+        await bot.user_support_cb(ev)
+        self.assertIn(999, bot.blocked_users)
+
+    async def test_menu_send_to_blocked_user_marks_blocked(self):
+        from telethon.errors import UserIsBlockedError
+
+        class _BlockingClient(_FakeBcClient):
+            async def send_message(self, entity, text, **kwargs):
+                raise UserIsBlockedError(request=None)
+
+        old_client = bot.client
+        bot.client = _BlockingClient()
+        try:
+            await bot.send_user_menu(999)
+        finally:
+            bot.client = old_client
+        self.assertIn(999, bot.blocked_users)
+
 
 class TestButtonAnalytics(_TempDbTestCase):
     """Button analytics (2026-11-07): every tap is recorded as an
