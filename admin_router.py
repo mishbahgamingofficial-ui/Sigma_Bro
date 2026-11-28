@@ -5,8 +5,7 @@ import config
 import core
 import state
 from telethon import events
-from telethon.errors import FloodWaitError
-from telethon.errors import UserIsBlockedError
+from telethon.errors import FloodWaitError, PeerIdInvalidError, UserIsBlockedError
 from telethon.tl.types import InputPeerUser
 import asyncio
 import json
@@ -14,7 +13,7 @@ import os
 import time
 from admin import BROADCAST_AUDIENCES, _cb_more_prompt, _cb_state_messages, _cb_style_buttons, broadcast_targets, build_auto_replies_payload, build_broadcast_audience_payload, build_broadcast_hub_payload, build_force_join_payload, build_menu_banner_payload, build_set_tier_payload, build_stats_payload, build_theme_studio_payload, render_user_dossier
 from buttons import _media_tag, build_button_analytics_payload, build_button_click_detail_payload, build_custom_button_detail_payload, build_custom_buttons_payload, button_window_line, create_custom_button, delete_custom_button, extract_media_reference, get_button_messages, parse_button_window, preview_custom_button_multi, render_text_with_button_entities, set_button_window, validate_button_colour
-from db import VIP_TIERS, VIP_TIER_LABELS, get_connection, normalise_user_tier, restore_from_dict, run_db, save_message_step, save_user, schedule_db, set_setting, set_user_tier
+from db import VIP_TIERS, VIP_TIER_LABELS, get_connection, mark_user_blocked, normalise_user_tier, restore_from_dict, run_db, save_message_step, save_user, schedule_db, set_setting, set_user_tier
 from emojis import PREMIUM_EMOJI, _shift_entity_objects, _utf16_len, button_icon_from_entities, edit_premium, extract_entities_for_text, ibtn, prepare_button_text, render_premium_with_name, reply_premium, respond_premium, send_premium
 from handlers import build_admin_home_text, get_admin_inline_hub, send_user_menu
 from tickets import build_ticket_detail_payload, build_tickets_payload, close_greeting_tickets, close_stale_tickets, close_ticket, reopen_ticket
@@ -917,6 +916,83 @@ async def admin_callback_router(event):
 # =====================================================================
 # 🚀 BROADCAST ENGINE 4.0 (LUXURY TELEMETRY + EVERY 3 USERS + SCHEDULER)
 # =====================================================================
+# Broadcast send tuning (2026-11-28): the old loop sent 1-by-1
+# with a 0.25s sleep after every send and a live status edit every
+# 3 users — ~4 msg/s, so 9,426 users took ~40 min, and every edit
+# was another API round trip in the hot loop. Now: up to 5 parallel
+# sends, no per-send sleep (the semaphore + network RTT pace it),
+# and live edits at most once a second. FloodWait backoff is the
+# rate-limit guard — never removed.
+_BC_CONCURRENCY = 5
+_BC_CHUNK = 25
+_BC_PROGRESS_MIN_INTERVAL = 1.0
+_BC_FLOOD_MAX_RETRIES = 2
+
+
+async def _bc_send_one(uid, *, should_pin, reply_msg_obj, manual_text, event, sem):
+    """Send one broadcast message. Returns 'sent' | 'blocked' |
+    'failed' | 'flood' | 'cancelled'. Never raises: one bad peer
+    must never kill a broadcast or spam a traceback into the logs.
+    A peer Telegram will not deliver to (blocked the bot / invalid)
+    is marked blocked, so future broadcasts skip it instead of
+    retrying it forever."""
+    if state.broadcast_cancel_flag:
+        return "cancelled"
+    async with sem:
+        if state.broadcast_cancel_flag:
+            return "cancelled"
+        for attempt in range(_BC_FLOOD_MAX_RETRIES + 1):
+            try:
+                peer = await core.client.get_input_entity(uid)
+                if reply_msg_obj:
+                    sent = await core.client.forward_messages(
+                        peer, reply_msg_obj.id, reply_msg_obj.chat_id
+                    )
+                elif manual_text is not None:
+                    sent = await send_premium(peer, manual_text)
+                elif event.fwd_from:
+                    sent = await core.client.forward_messages(peer, event.id, event.chat_id)
+                else:
+                    sent = await send_premium(
+                        peer, event.text or "", file=event.media
+                    )
+
+                if should_pin and sent:
+                    try:
+                        msg_to_pin = sent[0].id if isinstance(sent, list) else sent.id
+                        await core.client.pin_message(peer, msg_to_pin, notify=True)
+                    except Exception:
+                        pass
+
+                return "sent"
+            except FloodWaitError as e:
+                wait = max(int(getattr(e, "seconds", 0) or 0), 1)
+                if attempt < _BC_FLOOD_MAX_RETRIES:
+                    config.logger.warning(
+                        f"Broadcast: FloodWait {wait}s for {uid} — backing off, "
+                        f"retry {attempt + 1}/{_BC_FLOOD_MAX_RETRIES}"
+                    )
+                    await asyncio.sleep(wait)
+                    continue
+                config.logger.warning(
+                    f"Broadcast: FloodWait for {uid} still failing after {wait}s — skipping"
+                )
+                return "flood"
+            except (UserIsBlockedError, PeerIdInvalidError):
+                mark_user_blocked(uid)
+                config.logger.info(
+                    f"Broadcast: peer {uid} unreachable — marked blocked"
+                )
+                return "blocked"
+            except Exception as e:
+                config.logger.warning(
+                    f"Broadcast: send to {uid} failed "
+                    f"({type(e).__name__}: {e})"
+                )
+                return "failed"
+    return "cancelled"
+
+
 async def execute_broadcast(
     event,
     should_pin: bool,
@@ -978,84 +1054,106 @@ async def execute_broadcast(
     ]
     status_msg = await play_animation(event, launch_frames)
 
-    success = fail = skip = 0
+    # Counters: sent / failed / blocked / flood-limited / skipped.
+    success = fail = skip = blocked_n = flood_n = 0
     processed = 0
     bc_start_time = time.time()
     spin_idx = 0
+    last_progress_edit = 0.0
+    sem = asyncio.Semaphore(_BC_CONCURRENCY)
 
-    for uid in targets:
+    async def _update_progress():
+        # Live telemetry, but at most once a second: the old code
+        # edited the status message every 3 users, and every edit is
+        # an awaited API round trip in the hot loop — that alone
+        # capped the broadcast at a few msg/s.
+        nonlocal spin_idx, last_progress_edit
+        now = time.time()
+        if now - last_progress_edit < _BC_PROGRESS_MIN_INTERVAL:
+            return
+        last_progress_edit = now
+        pct = int((processed / total_targets) * 100) if total_targets else 100
+        bar = make_bar(pct, style="gold")
+        spinner = SPINNER_FRAMES[spin_idx % len(SPINNER_FRAMES)]
+        spin_idx += 1
+
+        elapsed = max(time.time() - bc_start_time, 0.1)
+        speed = processed / elapsed
+        remaining_users = total_targets - processed
+        eta_str = format_eta(remaining_users / speed) if speed > 0 else "..."
+
+        try:
+            await edit_premium(status_msg,
+                f"**{spinner} LIVE TRANSMISSION**\n"
+                f"`{bar} {pct}%`\n"
+                f"{ADMIN_RULE}\n\n"
+                + admin_section(
+                    "📊 TELEMETRY STREAM",
+                    [
+                        f"Processed — `{processed} / {total_targets}`",
+                        f"Delivered — `{success}`",
+                        f"Failed — `{fail}`",
+                        f"Blocked — `{blocked_n}`",
+                        f"Flood-limited — `{flood_n}`",
+                        f"Skipped — `{skip}`",
+                        f"Velocity — `{speed:.1f} peers/s` · ETA — `{eta_str}`",
+                    ],
+                ),
+                buttons=stop_btn,
+            )
+        except Exception:
+            pass
+
+    # Sends go out in chunks of _BC_CHUNK with at most
+    # _BC_CONCURRENCY in flight. The Abort button stays responsive:
+    # the flag is checked before every chunk and inside every send,
+    # so a stop lands within one chunk (seconds), never at the end.
+    for start in range(0, total_targets, _BC_CHUNK):
         if state.broadcast_cancel_flag:
             break
-
-        old_hash = state.tracked_users.get(uid, 0)
-        processed += 1
-        if uid in state.blocked_users:
-            skip += 1
-        else:
-            try:
-                peer = await core.client.get_input_entity(uid)
-                if reply_msg_obj:
-                    sent = await core.client.forward_messages(
-                        peer, reply_msg_obj.id, reply_msg_obj.chat_id
-                    )
-                elif manual_text is not None:
-                    sent = await send_premium(peer, manual_text)
-                elif event.fwd_from:
-                    sent = await core.client.forward_messages(peer, event.id, event.chat_id)
-                else:
-                    sent = await send_premium(
-                        peer, event.text or "", file=event.media
-                    )
-
-                if should_pin and sent:
-                    try:
-                        msg_to_pin = sent[0].id if isinstance(sent, list) else sent.id
-                        await core.client.pin_message(peer, msg_to_pin, notify=True)
-                    except Exception:
-                        pass
-
-                success += 1
-                await asyncio.sleep(0.25)
-            except FloodWaitError as e:
-                await asyncio.sleep(e.seconds)
-            except UserIsBlockedError:
-                state.blocked_users.add(uid)
-                schedule_db(save_user, uid, old_hash, blocked=True)
-                fail += 1
-            except Exception:
-                fail += 1
-
-        # 🔥 UPDATE EVERY 3 USERS (OR FINAL USER)
-        if processed % 3 == 0 or processed == total_targets:
-            pct = int((processed / total_targets) * 100)
-            bar = make_bar(pct, style="gold")
-            spinner = SPINNER_FRAMES[spin_idx % len(SPINNER_FRAMES)]
-            spin_idx += 1
-
-            elapsed = max(time.time() - bc_start_time, 0.1)
-            speed = processed / elapsed
-            remaining_users = total_targets - processed
-            eta_str = format_eta(remaining_users / speed) if speed > 0 else "..."
-
-            try:
-                await edit_premium(status_msg, 
-                    f"**{spinner} LIVE TRANSMISSION**\n"
-                    f"`{bar} {pct}%`\n"
-                    f"{ADMIN_RULE}\n\n"
-                    + admin_section(
-                        "📊 TELEMETRY STREAM",
-                        [
-                            f"Processed — `{processed} / {total_targets}`",
-                            f"Delivered — `{success}`",
-                            f"Failed/Blocked — `{fail}`",
-                            f"Skipped — `{skip}`",
-                            f"Velocity — `{speed:.1f} peers/s` · ETA — `{eta_str}`",
-                        ],
-                    ),
-                    buttons=stop_btn,
+        chunk = targets[start:start + _BC_CHUNK]
+        # broadcast_targets() already filters blocked users, but a
+        # user can be marked blocked mid-run (e.g. by a tap handler)
+        # — skip them here instead of sending.
+        pending = []
+        for uid in chunk:
+            if uid in state.blocked_users:
+                skip += 1
+                processed += 1
+            else:
+                pending.append(uid)
+        if not pending:
+            await _update_progress()
+            continue
+        results = await asyncio.gather(
+            *(
+                _bc_send_one(
+                    uid,
+                    should_pin=should_pin,
+                    reply_msg_obj=reply_msg_obj,
+                    manual_text=manual_text,
+                    event=event,
+                    sem=sem,
                 )
-            except Exception:
-                pass
+                for uid in pending
+            )
+        )
+        for result in results:
+            if result == "cancelled":
+                # Not counted: the run stops after this chunk.
+                continue
+            processed += 1
+            if result == "sent":
+                success += 1
+            elif result == "blocked":
+                blocked_n += 1
+            elif result == "flood":
+                flood_n += 1
+            else:  # "failed"
+                fail += 1
+        if state.broadcast_cancel_flag:
+            break
+        await _update_progress()
 
     total_time = format_eta(time.time() - bc_start_time)
     header_title = (
@@ -1063,7 +1161,7 @@ async def execute_broadcast(
         if state.broadcast_cancel_flag
         else "✅ TRANSMISSION COMPLETE"
     )
-    await edit_premium(status_msg, 
+    await edit_premium(status_msg,
         f"{admin_header(header_title, 'BROADCAST SUMMARY REPORT')}\n\n"
         + admin_section(
             "📈 FINAL METRICS",
@@ -1072,7 +1170,9 @@ async def execute_broadcast(
                 f"Matched — `{total_targets}`",
                 f"Processed — `{processed} / {total_targets}`",
                 f"Delivered — `{success}`",
-                f"Failed/Blocked — `{fail}`",
+                f"Failed — `{fail}`",
+                f"Blocked — `{blocked_n}`",
+                f"Flood-limited — `{flood_n}`",
                 f"Skipped — `{skip}`",
                 f"Elapsed Time — `{total_time}`",
                 f"Auto-Pinned — `{'Yes' if should_pin else 'No'}`",
