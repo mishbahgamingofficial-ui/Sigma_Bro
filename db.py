@@ -1231,6 +1231,19 @@ def save_user(uid: int, access_hash: int, blocked: bool = False):
 
 
 
+def mark_user_blocked(uid: int):
+    """One unreachable peer: skip it in every future broadcast /
+    menu send (state + DB). A send that raises UserIsBlockedError
+    or PeerIdInvalidError means Telegram will not deliver to this
+    peer — retrying it on every broadcast only spams the logs.
+    Idempotent. Self-heals: /start un-blocks a user who messages
+    again (see handlers.start)."""
+    if uid in state.blocked_users:
+        return
+    state.blocked_users.add(uid)
+    schedule_db(save_user, uid, state.tracked_users.get(uid, 0), blocked=True)
+
+
 def save_message_step(step: int, data: dict):
     with get_connection() as conn:
         conn.execute(

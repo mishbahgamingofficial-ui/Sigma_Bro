@@ -8,6 +8,7 @@ from datetime import datetime
 from telethon import Button
 from telethon import events
 from telethon.errors import FloodWaitError
+from telethon.errors import PeerIdInvalidError
 from telethon.errors import UserIsBlockedError
 from telethon.errors import UserNotParticipantError
 from telethon.tl.functions.channels import GetParticipantRequest
@@ -19,7 +20,7 @@ import functools
 import json
 import os
 from buttons import _MEDIA_KINDS_WITHOUT_CAPTION, build_button_analytics_digest, build_custom_button_rows, button_window_status, format_window_ist, get_button_messages, get_growth_metrics, media_to_input_file, record_button_click_async, should_send_button_digest
-from db import build_backup_data, get_setting, increment_click_async, normalise_user_tier, run_db, save_user, schedule_db, set_setting, user_tier_label
+from db import build_backup_data, get_setting, increment_click_async, mark_user_blocked, normalise_user_tier, run_db, save_user, schedule_db, set_setting, user_tier_label
 from emojis import PREMIUM_EMOJI, edit_premium, ibtn, premium_entities_for, render_button_message, reply_premium, respond_premium, send_premium, ubtn
 from tickets import close_greeting_tickets, close_stale_tickets, close_ticket, create_ticket, get_open_ticket
 from ui import admin_header, admin_section, get_uptime, make_bar, play_animation, ui_header
@@ -322,6 +323,17 @@ async def send_user_menu(entity):
                 config.logger.warning(f"Banner load failed, falling back to text: {banner_err}")
 
         await core.client.send_message(entity, safe_text, buttons=btns, formatting_entities=premium_entities_for(safe_text))
+    except (UserIsBlockedError, PeerIdInvalidError) as e:
+        # Telegram will not deliver to this peer (blocked the bot /
+        # account gone): mark them blocked so the next menu send or
+        # broadcast skips them instead of erroring again. `entity`
+        # is the target peer itself (uid or User), so it is safe to
+        # mark here — unlike a tap reply, where the failing peer
+        # might be a group.
+        uid = entity if isinstance(entity, int) else getattr(entity, "id", None)
+        if uid:
+            mark_user_blocked(uid)
+        config.logger.info(f"Menu send to {uid} failed ({type(e).__name__}) — marked blocked")
     except Exception as e:
         config.logger.error(f"Menu error: {e}")
 
@@ -409,9 +421,8 @@ async def send_welcome_sequence(user, ref_id: int = 0):
             else:
                 await send_premium(full_user, item["text"])
             await asyncio.sleep(0.5)
-        except UserIsBlockedError:
-            state.blocked_users.add(uid)
-            schedule_db(save_user, uid, access_hash, blocked=True)
+        except (UserIsBlockedError, PeerIdInvalidError):
+            mark_user_blocked(uid)
             return
         except FloodWaitError as e:
             await asyncio.sleep(e.seconds)
@@ -637,23 +648,43 @@ async def user_support_cb(event):
         ticket_line = (
             f"🎫 **Ticket #{ticket['id']} pehle se khula hai.**\n\n"
         )
-    await respond_premium(
-        event,
-        f"{ui_header('SUPPORT', 'CONTACT ADMIN')}\n\n"
-        f"{ticket_line}"
-        "👉 *Apna message yahin bhejo — admin ko forward ho jayega, "
-        "aur admin ka jawab yahin wapas aayega.*",
-        buttons=[
-            [
-                ibtn(
-                    "End Support",
-                    data=b"usr_end_support",
-                    style="danger",
-                    icon=PREMIUM_EMOJI["lock"],
-                )
-            ]
-        ],
-    )
+    try:
+        await respond_premium(
+            event,
+            f"{ui_header('SUPPORT', 'CONTACT ADMIN')}\n\n"
+            f"{ticket_line}"
+            "👉 *Apna message yahin bhejo — admin ko forward ho jayega, "
+            "aur admin ka jawab yahin wapas aayega.*",
+            buttons=[
+                [
+                    ibtn(
+                        "End Support",
+                        data=b"usr_end_support",
+                        style="danger",
+                        icon=PREMIUM_EMOJI["lock"],
+                    )
+                ]
+            ],
+        )
+    except (UserIsBlockedError, PeerIdInvalidError):
+        # The user blocked the bot (or the peer is gone) between
+        # tapping and replying. Before this fix the error escaped
+        # to Telethon as "Unhandled exception on user_support_cb"
+        # with a full traceback, every time. Mark them blocked so
+        # future menu/broadcast sends skip them; the ticket above
+        # is already open. Only mark when the tap came from a
+        # private chat — in a group the failing peer is the group,
+        # not the user.
+        if getattr(event, "is_private", False):
+            mark_user_blocked(event.sender_id)
+        config.logger.info(
+            f"Support reply to {event.sender_id} failed: peer unreachable — marked blocked"
+        )
+    except Exception as e:
+        config.logger.warning(
+            f"Support reply to {event.sender_id} failed "
+            f"({type(e).__name__}: {e})"
+        )
 
 
 
@@ -762,10 +793,23 @@ async def custom_button_tap(event):
             else:
                 await event.respond(plain, formatting_entities=entities)
         except Exception as exc:
-            config.logger.error(
-                f"Custom button tap: button {btn_id} message "
-                f"{idx + 1}/{len(get_button_messages(btn))} failed: {exc}"
-            )
+            if isinstance(exc, (UserIsBlockedError, PeerIdInvalidError)):
+                # Telegram will not deliver to this peer: mark them
+                # blocked so future menu/broadcast sends skip them
+                # instead of failing on every tap. Only in a private
+                # chat — in a group the failing peer is the group,
+                # not the user.
+                if getattr(event, "is_private", False):
+                    mark_user_blocked(event.sender_id)
+                config.logger.info(
+                    f"Custom button tap: button {btn_id} — user "
+                    f"{event.sender_id} unreachable ({type(exc).__name__}), marked blocked"
+                )
+            else:
+                config.logger.error(
+                    f"Custom button tap: button {btn_id} message "
+                    f"{idx + 1}/{len(get_button_messages(btn))} failed: {exc}"
+                )
     # The analytics write overlapped the replies above; wait for it
     # so the tap is recorded before the handler returns. Never
     # raises (the helper swallows DB errors).
