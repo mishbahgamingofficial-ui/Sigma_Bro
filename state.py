@@ -50,6 +50,12 @@ anim_style = "royal_gold"  # royal_gold | cyberpunk | matrix | quantum | stealth
 
 recently_welcomed: set[int] = set()
 
+# Monthly subscription (subscription.py): single row, keys payer_id /
+# due_date / cycle_start / last_paid_date / months_paid / status /
+# last_reminder_date / last_reminder_kind. Defaults live in
+# subscription.DEFAULT_SUBSCRIPTION; db.load_from_db() fills this.
+subscription: dict = {}
+
 user_chat_state: dict[int, bool] = {}
 
 admin_chat_state: dict[int, dict] = {}

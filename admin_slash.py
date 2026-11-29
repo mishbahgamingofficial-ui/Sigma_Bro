@@ -3,6 +3,7 @@
 import config
 import core
 import state
+import subscription
 from telethon import events
 from telethon.errors import UserIsBlockedError
 from telethon.tl.types import InputPeerUser
@@ -182,6 +183,82 @@ async def list_admins_slash(event):
         role = "⭐ (Root Admin)" if aid in config.ROOT_ADMINS else "🔹 (Sub Admin)"
         msg += f"{role} `{aid}`\n"
     await reply_premium(event, msg)
+
+
+
+# =====================================================================
+# 💳 SUBSCRIPTION — Mishbah-only (2026-11-29)
+# /paid [months] — mark payment received, advance due date 30d/month.
+# /substatus — payer / due date / amount / status.
+# /subremind — send the reminder + month-choice + QR now (testing).
+# /subdemo — DEMO month-choice + sample Rs 300 QR ONLY to Mishbah;
+#   the payer gets NOTHING. First real reminder: 26 Dec 2026
+#   (first due date 29 Dec 2026).
+# =====================================================================
+@core.client.on(events.NewMessage(pattern=r"^/paid(?:\s+(\d+))?$"))
+@admin_only
+async def paid_cmd(event):
+    from db import run_db
+
+    months = int(event.pattern_match.group(1) or 1)
+    months = max(1, min(months, 12))
+    sub = subscription.get_subscription()
+    subscription.mark_paid(sub, months)
+    await run_db(subscription.save_subscription, dict(sub))
+    await reply_premium(
+        event,
+        f"✅ **Payment received — {months} month{'s' if months > 1 else ''} "
+        f"(₹{subscription.amount_for_months(months)}).**\n\n"
+        + subscription.build_status_text(sub),
+    )
+
+
+
+@core.client.on(events.NewMessage(pattern=r"^/substatus$"))
+@admin_only
+async def substatus_cmd(event):
+    await reply_premium(
+        event, subscription.build_status_text(subscription.get_subscription())
+    )
+
+
+
+@core.client.on(events.NewMessage(pattern=r"^/subremind$"))
+@admin_only
+async def subremind_cmd(event):
+    from db import run_db
+
+    sub = subscription.get_subscription()
+    # Force-send even if the daily throttle already fired today.
+    sub["last_reminder_date"] = ""
+    sub["last_reminder_kind"] = ""
+    await run_db(subscription.save_subscription, dict(sub))
+    sent = await subscription.send_subscription_reminder()
+    await subscription.send_month_choice()
+    await reply_premium(
+        event,
+        "✅ Reminder bhej diya gaya." if sent else
+        "ℹ️ Aaj ka reminder pehle hi bheja ja chuka hai ya due nahi hai — "
+        "month-choice phir bhi bhej diya gaya hai.",
+    )
+
+
+
+@core.client.on(events.NewMessage(pattern=r"^/subdemo$"))
+@admin_only
+async def subdemo_cmd(event):
+    # DEMO ONLY: month-choice + sample Rs 300 QR to Mishbah alone.
+    # The payer (8669862297) gets NOTHING from this command.
+    sent = await subscription.send_demo_to_owner()
+    await reply_premium(
+        event,
+        "✅ **Demo bhej diya — sirf aapko.**\n\n"
+        "Month-choice + ₹300 sample QR upar aaya hoga. "
+        "Payer ko kuch nahi bheja gaya.\n"
+        "Asli reminder pehli baar **26 Dec 2026** ko jayega "
+        "(due date 29 Dec 2026)." if sent else
+        "❌ Demo bhejne me problem hui — logs check karo.",
+    )
 
 
 
