@@ -1016,7 +1016,11 @@ async def system_group_btn(event):
 @admin_only
 async def payment_menu_btn(event):
     state.admin_chat_state.pop(event.sender_id, None)
-    text, btns = subscription.build_payment_admin_payload()
+    # Owner-only confirmation page: any other admin/payer gets the
+    # payer payment flow instead (29 Nov 15:50 IST fix).
+    text, btns = subscription.build_payment_admin_payload(
+        viewer_id=event.sender_id
+    )
     await reply_premium(event, text, buttons=btns)
 
 
