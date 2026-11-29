@@ -4436,8 +4436,12 @@ class TestAdminEasyToUseRouter(_TempDbTestCase):
             due_date="2099-01-01",
             payer_id=9123256058,
         )
+        owner = subscription.OWNER_ID
+        owner_added = owner not in state.ADMIN_IDS
+        if owner_added:
+            state.ADMIN_IDS.append(owner)
         try:
-            ev = await self._drive_router(b"adm_open_pay")
+            ev = await self._drive_router(b"adm_open_pay", sender_id=owner)
             text = self._edit_text(ev)
             self.assertIn("SUBSCRIPTION", text)
             self.assertIn("9123256058", text)
@@ -4445,16 +4449,75 @@ class TestAdminEasyToUseRouter(_TempDbTestCase):
             self.assertIn("2099-01-01", text)
             datas = [
                 b.type.data
-                for row in bot.build_payment_admin_payload()[1]
+                for row in bot.build_payment_admin_payload(viewer_id=owner)[1]
                 for b in row
             ]
             self.assertIn(b"adm_pay_1", datas)
-            ev = await self._drive_router(b"adm_pay_1")
+            ev = await self._drive_router(b"adm_pay_1", sender_id=owner)
             answers = [c for c in ev.calls if c[0] == "answer"]
             self.assertTrue(any("1 month paid" in (a[1] or "") for a in answers))
             self.assertEqual(state.subscription["due_date"], "2099-01-31")
             self.assertEqual(state.subscription["months_paid"], 1)
             self.assertIn("SUBSCRIPTION", self._edit_text(ev))
+        finally:
+            state.subscription = old_sub
+            if owner_added and owner in state.ADMIN_IDS:
+                state.ADMIN_IDS.remove(owner)
+
+    async def test_open_pay_page_non_owner_gets_payment_flow(self):
+        """29 Nov 15:50 IST fix: a non-owner admin tapping Payment
+        must see the payer payment flow (month-choice + QR), never
+        the mark-paid confirmation page."""
+        import state
+        import subscription
+
+        old_sub = state.subscription
+        state.subscription = dict(
+            subscription.DEFAULT_SUBSCRIPTION,
+            due_date="2026-12-29",
+            payer_id=9123256058,
+        )
+        try:
+            ev = await self._drive_router(b"adm_open_pay", sender_id=111)
+            text = self._edit_text(ev)
+            self.assertIn("₹300", text)
+            self.assertNotIn("SUBSCRIPTION", text)
+            edits = [c for c in ev.calls if c[0] == "edit"]
+            btns = edits[-1][2].get("buttons") or []
+            datas = [b.type.data for row in btns for b in row]
+            self.assertIn(b"sub_pay_1", datas)
+            self.assertIn(b"sub_pay_custom", datas)
+            self.assertNotIn(b"adm_pay_1", datas)
+            self.assertNotIn(b"adm_pay_2", datas)
+            self.assertNotIn(b"adm_pay_3", datas)
+        finally:
+            state.subscription = old_sub
+
+    async def test_mark_paid_button_rejected_for_non_owner(self):
+        """A non-owner tapping a stale adm_pay_* button changes
+        NOTHING and gets the owner-only alert."""
+        import state
+        import subscription
+
+        old_sub = state.subscription
+        state.subscription = dict(
+            subscription.DEFAULT_SUBSCRIPTION,
+            due_date="2026-12-29",
+            payer_id=9123256058,
+            months_paid=0,
+        )
+        try:
+            ev = await self._drive_router(b"adm_pay_3", sender_id=111)
+            answers = [c for c in ev.calls if c[0] == "answer"]
+            self.assertTrue(
+                any("sirf owner" in (a[1] or "") for a in answers)
+            )
+            self.assertEqual(state.subscription["due_date"], "2026-12-29")
+            self.assertEqual(state.subscription["months_paid"], 0)
+            # The stale confirmation page is replaced by the payer flow.
+            text = self._edit_text(ev)
+            self.assertIn("₹300", text)
+            self.assertNotIn("SUBSCRIPTION", text)
         finally:
             state.subscription = old_sub
 
