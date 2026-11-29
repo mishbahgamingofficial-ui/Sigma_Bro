@@ -248,7 +248,7 @@ async def subremind_cmd(event):
 @admin_only
 async def subdemo_cmd(event):
     # DEMO ONLY: month-choice + sample Rs 300 QR to Mishbah alone.
-    # The payer (8669862297) gets NOTHING from this command.
+    # The payer (9123256058) gets NOTHING from this command.
     sent = await subscription.send_demo_to_owner()
     await reply_premium(
         event,

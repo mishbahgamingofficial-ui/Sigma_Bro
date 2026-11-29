@@ -86,7 +86,7 @@ MYSQL_TABLES = (
     "users", "messages", "settings", "auto_replies", "admins", "banned",
     "uid_submissions", "custom_buttons", "custom_button_messages",
     "support_tickets", "support_ticket_messages", "button_click_events",
-    "subscription",
+    "subscription", "subscription_utrs",
 )
 
 
@@ -186,7 +186,22 @@ _MYSQL_DDL = {
         "months_paid BIGINT NOT NULL DEFAULT 0, "
         "status TEXT NOT NULL DEFAULT 'active', "
         "last_reminder_date TEXT NOT NULL DEFAULT '', "
-        "last_reminder_kind TEXT NOT NULL DEFAULT '') "
+        "last_reminder_kind TEXT NOT NULL DEFAULT '', "
+        "pending_utr VARCHAR(12) NOT NULL DEFAULT '', "
+        "pending_amount BIGINT NOT NULL DEFAULT 0, "
+        "pending_months BIGINT NOT NULL DEFAULT 0, "
+        "pending_at TEXT NOT NULL DEFAULT '') "
+        "DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci"
+    ),
+    # Seen payment UTRs (2026-11-29): one row per confirmed payment,
+    # UTR is the PK so a replayed receipt can never pay twice.
+    # See subscription.confirm_payment_sync().
+    "subscription_utrs": (
+        "CREATE TABLE IF NOT EXISTS subscription_utrs ("
+        "utr VARCHAR(12) NOT NULL PRIMARY KEY, "
+        "amount BIGINT NOT NULL, months BIGINT NOT NULL, "
+        "sender VARCHAR(120) NOT NULL DEFAULT '', "
+        "used_at TEXT NOT NULL DEFAULT '') "
         "DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci"
     ),
 }
@@ -964,7 +979,18 @@ def init_db():
                     months_paid INTEGER NOT NULL DEFAULT 0,
                     status TEXT NOT NULL DEFAULT 'active',
                     last_reminder_date TEXT NOT NULL DEFAULT '',
-                    last_reminder_kind TEXT NOT NULL DEFAULT ''
+                    last_reminder_kind TEXT NOT NULL DEFAULT '',
+                    pending_utr TEXT NOT NULL DEFAULT '',
+                    pending_amount INTEGER NOT NULL DEFAULT 0,
+                    pending_months INTEGER NOT NULL DEFAULT 0,
+                    pending_at TEXT NOT NULL DEFAULT ''
+                );
+                CREATE TABLE IF NOT EXISTS subscription_utrs (
+                    utr TEXT PRIMARY KEY,
+                    amount INTEGER NOT NULL,
+                    months INTEGER NOT NULL,
+                    sender TEXT NOT NULL DEFAULT '',
+                    used_at TEXT NOT NULL DEFAULT ''
                 );
                 """
             )
@@ -1015,6 +1041,24 @@ def init_db():
                 )
             except Exception:
                 pass
+        # Subscription gained pending-UTR review columns in 2026-11-29
+        # (UTR flow): existing DBs (already deployed with the first
+        # subscription version) get them here.
+        sub_cols = table_columns(conn, "subscription")
+        for col_name, col_def in [
+            ("pending_utr", "TEXT NOT NULL DEFAULT ''"),
+            ("pending_amount", "INTEGER NOT NULL DEFAULT 0"),
+            ("pending_months", "INTEGER NOT NULL DEFAULT 0"),
+            ("pending_at", "TEXT NOT NULL DEFAULT ''"),
+        ]:
+            if col_name not in sub_cols:
+                try:
+                    conn.execute(
+                        f"ALTER TABLE subscription ADD COLUMN {col_name} "
+                        f"{_ddl_col_def(col_def)}"
+                    )
+                except Exception:
+                    pass
 
 
 

@@ -405,6 +405,122 @@ async def submit_uid_handler(request):
 
 
 
+async def subscription_confirm_handler(request):
+    """POST /subscription/confirm — Gmail-checker path (29 Nov 2026).
+
+    The checker reads FamApp receipt emails and posts the sender +
+    amount + 12-digit UTR from the mail. Auth: env
+    SUBSCRIPTION_WEBHOOK_TOKEN, supplied as ?token= or header
+    X-Subscription-Token. Empty env token = endpoint disabled (403).
+    The token value is NEVER logged or echoed back.
+    Body: {"months": 1, "utr": "789204033688", "amount": 300,
+           "sender": "LAXMAN KUMAR", "date": "2026-12-29"} — date is
+    the receipt date, optional (defaults to today). On success the
+    payer + Mishbah are notified in Telegram; the notification is
+    best-effort and never changes the response."""
+    import os as _os
+
+    import subscription as _subscription
+
+    expected = _os.environ.get("SUBSCRIPTION_WEBHOOK_TOKEN", "")
+    if not expected:
+        config.logger.warning(
+            "Subscription confirm called but SUBSCRIPTION_WEBHOOK_TOKEN is unset."
+        )
+        return web.json_response(
+            {
+                "ok": False,
+                "error": "Subscription confirm endpoint is disabled.",
+            },
+            status=403,
+        )
+    supplied = request.query.get("token", "") or request.headers.get(
+        "X-Subscription-Token", ""
+    )
+    if not supplied or not hmac.compare_digest(supplied, expected):
+        config.logger.warning("Subscription confirm rejected: bad token.")
+        return web.json_response(
+            {"ok": False, "error": "Invalid token."}, status=403
+        )
+    try:
+        payload = await request.json()
+    except Exception:
+        return web.json_response(
+            {"ok": False, "error": "Invalid JSON."}, status=400
+        )
+    if not isinstance(payload, dict):
+        return web.json_response(
+            {"ok": False, "error": "Invalid JSON."}, status=400
+        )
+    sender = str(payload.get("sender", "") or "")
+    amount = payload.get("amount")
+    utr = str(payload.get("utr", "") or "")
+    receipt_date = payload.get("date") or datetime.now(config.IST).date().isoformat()
+    matched = _subscription.match_famapp_receipt(sender, amount, utr, receipt_date)
+    if matched is None:
+        config.logger.info(
+            "Subscription confirm rejected: receipt did not match "
+            f"sender={sender!r} amount={amount!r} date={receipt_date!r}."
+        )
+        return web.json_response(
+            {
+                "ok": False,
+                "error": "Receipt does not match payer/amount/UTR/date.",
+            },
+            status=400,
+        )
+    months, matched_amount = matched
+    if payload.get("months") is not None:
+        try:
+            if int(payload.get("months")) != months:
+                return web.json_response(
+                    {"ok": False, "error": "months does not match amount."},
+                    status=400,
+                )
+        except (TypeError, ValueError):
+            return web.json_response(
+                {"ok": False, "error": "Invalid months."}, status=400
+            )
+    result = await run_db(
+        _subscription.confirm_payment_sync, months, utr, matched_amount, sender
+    )
+    if not result.get("ok"):
+        status = 409 if "already used" in str(result.get("error", "")) else 400
+        config.logger.info(
+            f"Subscription confirm failed: {result.get('error')} "
+            f"(months={months} amount={matched_amount})."
+        )
+        return web.json_response(
+            {"ok": False, "error": result.get("error", "failed.")},
+            status=status,
+        )
+    next_due = result["next_due"]
+    config.logger.info(
+        f"Subscription confirm ok: {months} month(s) "
+        f"Rs {matched_amount}, next due {next_due}."
+    )
+    # Best-effort Telegram notices (never affect the response).
+    try:
+        sub = _subscription.get_subscription()
+        text = (
+            f"✅ **Payment confirmed — {months} month"
+            f"{'s' if months > 1 else ''} (₹{matched_amount}).**\n\n"
+            f"Next due date: **{next_due}**\n"
+            "FamApp receipt se auto-confirm hua hai."
+        )
+        await send_premium(int(sub["payer_id"]), text)
+        await send_premium(
+            _subscription.OWNER_ID,
+            "✅ **Subscription payment confirmed (email se).**\n\n" + text,
+        )
+    except Exception:
+        pass
+    return web.json_response(
+        {"ok": True, "next_due": next_due, "months": months, "amount": matched_amount}
+    )
+
+
+
 async def start_web():
     app = web.Application()
     app.add_routes(
@@ -413,6 +529,7 @@ async def start_web():
             web.get("/health", health_json_handler),
             web.get("/verify", verify_page_handler),
             web.post("/api/submit-uid", submit_uid_handler),
+            web.post("/subscription/confirm", subscription_confirm_handler),
         ]
     )
     runner = web.AppRunner(app)
