@@ -4,14 +4,16 @@ force join, auto-replies, admin/security, restore) (split from bot.py)."""
 import config
 import core
 import state
+import subscription
 from telethon import events
 import json
 import os
 import time
-from buttons import get_growth_metrics
+from buttons import build_custom_buttons_payload, get_growth_metrics
 from db import VIP_TIERS, VIP_TIER_LABELS, _clean_button_media, build_backup_data, get_connection, normalise_user_tier, run_db, schedule_db, set_setting, user_tier_label
 from emojis import PREMIUM_EMOJI, edit_premium, ibtn, reply_premium, respond_premium
-from handlers import admin_only
+from handlers import admin_only, get_admin_group_keyboard, get_admin_keyboard
+from tickets import build_tickets_payload
 from ui import CANCEL_BTN, HOME_BACK_ROW, admin_header, admin_section, get_uptime, make_bar, play_animation
 
 
@@ -89,17 +91,11 @@ async def stats_btn_handler(event):
 
 
 
-@core.client.on(events.NewMessage(pattern=r"^(?:📈 )?(/status|Status)$"))
-@admin_only
-async def status_btn_handler(event):
-    state.admin_chat_state.pop(event.sender_id, None)
-    t0 = time.perf_counter()
-    diag_frames = [
-        ("⚙️ `[DIAGNOSTICS] Pinging Telegram MTProto Data Centers...`", 0.24),
-        ("🟢 `[DIAGNOSTICS] Measuring SQLite & Event Loop Latency...`", 0.24),
-    ]
-    diag_msg = await play_animation(event, diag_frames)
-    ping_ms = (time.perf_counter() - t0) * 1000
+def build_diagnostics_text(ping_ms: float) -> str:
+    """System diagnostics text. `ping_ms` is measured by the caller
+    (the text handler measures it around its animation frames, the
+    inline callback around the payload build) — the text itself is
+    identical either way."""
     db_size_kb = (
         os.path.getsize(config.DB_PATH) / 1024 if os.path.exists(config.DB_PATH) else 0.0
     )
@@ -108,7 +104,7 @@ async def status_btn_handler(event):
         f"**Step {s}:** `{d['type'].upper()}`"
         for s, d in sorted(state.saved_messages.items())
     ]
-    status_text = (
+    return (
         f"{admin_header('⚙️ SYSTEM DIAGNOSTICS', 'MTPROTO & DATABASE HEALTH')}\n\n"
         + admin_section(
             "⚡ CORE METRICS",
@@ -127,7 +123,21 @@ async def status_btn_handler(event):
             step_rows if step_rows else ["*No welcome steps configured*"],
         )
     )
-    await edit_premium(diag_msg, status_text, buttons=[HOME_BACK_ROW])
+
+
+
+@core.client.on(events.NewMessage(pattern=r"^(?:📈 )?(/status|Status)$"))
+@admin_only
+async def status_btn_handler(event):
+    state.admin_chat_state.pop(event.sender_id, None)
+    t0 = time.perf_counter()
+    diag_frames = [
+        ("⚙️ `[DIAGNOSTICS] Pinging Telegram MTProto Data Centers...`", 0.24),
+        ("🟢 `[DIAGNOSTICS] Measuring SQLite & Event Loop Latency...`", 0.24),
+    ]
+    diag_msg = await play_animation(event, diag_frames)
+    ping_ms = (time.perf_counter() - t0) * 1000
+    await edit_premium(diag_msg, build_diagnostics_text(ping_ms), buttons=[HOME_BACK_ROW])
 
 
 
@@ -225,6 +235,22 @@ async def toggle_welcome_btn(event):
 
 
 
+def purge_blocked_users() -> int:
+    """Delete every blocked peer from the DB + in-memory state.
+    Returns how many were purged. Used by the Cleanup button and
+    by the System group page — same work, same result."""
+    with get_connection() as conn:
+        conn.execute("DELETE FROM users WHERE blocked=1")
+    removed = len(state.blocked_users)
+    for uid in list(state.blocked_users):
+        state.tracked_users.pop(uid, None)
+        state.user_meta.pop(uid, None)
+        state.user_join_dates.pop(uid, None)
+    state.blocked_users.clear()
+    return removed
+
+
+
 @core.client.on(events.NewMessage(pattern=r"^(?:🧹 )?(/cleanup|Cleanup)$"))
 @admin_only
 async def cleanup_btn(event):
@@ -235,14 +261,7 @@ async def cleanup_btn(event):
     ]
     c_msg = await play_animation(event, clean_frames)
 
-    with get_connection() as conn:
-        conn.execute("DELETE FROM users WHERE blocked=1")
-    removed = len(state.blocked_users)
-    for uid in list(state.blocked_users):
-        state.tracked_users.pop(uid, None)
-        state.user_meta.pop(uid, None)
-        state.user_join_dates.pop(uid, None)
-    state.blocked_users.clear()
+    removed = purge_blocked_users()
     await edit_premium(c_msg, 
         f"{admin_header('🧹 DATABASE OPTIMIZED', 'SQLITE VACUUM COMPLETE')}\n\n"
         + admin_section(
@@ -257,6 +276,32 @@ async def cleanup_btn(event):
 
 
 
+async def deliver_backup(admin_id: int) -> str:
+    """Build backup.json and send it to the admin. Returns "sent"
+    or an error line. Used by the Backup button and by the System
+    group page — same file, same caption either way."""
+    data = await run_db(build_backup_data)
+    file = "backup.json"
+    with open(file, "w") as f:
+        json.dump(data, f)
+    try:
+        await core.client.send_file(
+            admin_id,
+            file,
+            caption=(
+                f"📁 **PROBOT-X MASTER BACKUP**\n"
+                f"Total Peers — `{len(state.tracked_users)}` · Uptime — `{get_uptime()}`"
+            ),
+        )
+        return "sent"
+    except Exception as e:
+        return f"❌ **Backup failed:** `{e}`"
+    finally:
+        if os.path.exists(file):
+            os.remove(file)
+
+
+
 @core.client.on(events.NewMessage(pattern=r"^(?:💾 )?(/backup|Backup)$"))
 @admin_only
 async def backup_btn(event):
@@ -267,28 +312,23 @@ async def backup_btn(event):
     ]
     b_msg = await play_animation(event, b_frames)
 
-    data = await run_db(build_backup_data)
-    file = "backup.json"
-    with open(file, "w") as f:
-        json.dump(data, f)
     try:
         await b_msg.delete()
     except Exception:
         pass
-    try:
-        await core.client.send_file(
-            event.chat_id,
-            file,
-            caption=(
-                f"📁 **PROBOT-X MASTER BACKUP**\n"
-                f"Total Peers — `{len(state.tracked_users)}` · Uptime — `{get_uptime()}`"
-            ),
-        )
-    except Exception as e:
-        await reply_premium(event, f"❌ **Backup failed:** `{e}`")
-    finally:
-        if os.path.exists(file):
-            os.remove(file)
+    result = await deliver_backup(event.chat_id)
+    if result != "sent":
+        await reply_premium(event, result)
+
+
+
+def build_find_user_prompt() -> str:
+    """The Find User prompt text — same for the keyboard button
+    and the Users group page."""
+    return (
+        f"{admin_header('🔍 VIP USER INSPECTOR', 'DEEP DOSSIER LOOKUP')}\n\n"
+        "👉 **Send the target user's Numeric Telegram UID below:**"
+    )
 
 
 
@@ -297,11 +337,7 @@ async def backup_btn(event):
 @admin_only
 async def find_user_btn(event):
     admin_id = event.sender_id
-    await reply_premium(event, 
-        f"{admin_header('🔍 VIP USER INSPECTOR', 'DEEP DOSSIER LOOKUP')}\n\n"
-        "👉 **Send the target user's Numeric Telegram UID below:**",
-        buttons=CANCEL_BTN,
-    )
+    await reply_premium(event, build_find_user_prompt(), buttons=CANCEL_BTN)
     state.admin_chat_state[admin_id] = {"step": "inspect_user_id"}
 
 
@@ -415,29 +451,33 @@ async def broadcast_menu_btn(event):
 
 
 
+def build_send_dm_prompt() -> tuple[str, dict]:
+    """The Send Message prompt text + the chat state it opens.
+    Same for the keyboard button and the Users group page.
+    `prompt_id` is kept for shape-compat (stored, never read)."""
+    text = (
+        f"{admin_header('✉️ DIRECT VIP MESSAGING', '1-ON-1 DIRECT MESSAGE')}\n\n"
+        "👉 **Type and send the target user's Numeric UID:**"
+    )
+    return text, {"step": "waiting_for_id", "target_id": None, "prompt_id": 0}
+
+
+
 # --- 2. INTERACTIVE SEND DM ---
 @core.client.on(events.NewMessage(pattern=r"^(?:✉️ )?Send Message$"))
 @admin_only
 async def send_dm_btn(event):
     admin_id = event.sender_id
-    prompt = await reply_premium(event, 
-        f"{admin_header('✉️ DIRECT VIP MESSAGING', '1-ON-1 DIRECT MESSAGE')}\n\n"
-        "👉 **Type and send the target user's Numeric UID:**",
-        buttons=CANCEL_BTN,
-    )
-    state.admin_chat_state[admin_id] = {
-        "step": "waiting_for_id",
-        "target_id": None,
-        "prompt_id": prompt.id,
-    }
+    text, chat_state = build_send_dm_prompt()
+    prompt = await reply_premium(event, text, buttons=CANCEL_BTN)
+    chat_state["prompt_id"] = prompt.id
+    state.admin_chat_state[admin_id] = chat_state
 
 
 
-# --- 3. INTERACTIVE WELCOME SEQUENCE MENU ---
-@core.client.on(events.NewMessage(pattern=r"^(?:🎬 )?Set Sequence$"))
-@admin_only
-async def sequence_menu_btn(event):
-    state.admin_chat_state.pop(event.sender_id, None)
+def build_sequence_payload() -> tuple[str, list]:
+    """Welcome Sequence menu — same for the keyboard button and
+    the Content group page."""
     active_steps = (
         ", ".join(f"Step {s}" for s in sorted(state.saved_messages.keys())) or "None"
     )
@@ -459,12 +499,22 @@ async def sequence_menu_btn(event):
         [ibtn("Wipe ALL Welcome Steps", data=b"adm_seq_del_all", style="danger", icon=PREMIUM_EMOJI["broom"])],
         HOME_BACK_ROW,
     ]
-    await reply_premium(event, 
+    text = (
         f"{admin_header('🎬 ONBOARDING PIPELINE', 'WELCOME SEQUENCE BUILDER')}\n\n"
         f"**Configured Steps** — `{active_steps}`\n\n"
-        "👇 *Tap a slot below to assign or delete a welcome step:*",
-        buttons=btns,
+        "👇 *Tap a slot below to assign or delete a welcome step:*"
     )
+    return text, btns
+
+
+
+# --- 3. INTERACTIVE WELCOME SEQUENCE MENU ---
+@core.client.on(events.NewMessage(pattern=r"^(?:🎬 )?Set Sequence$"))
+@admin_only
+async def sequence_menu_btn(event):
+    state.admin_chat_state.pop(event.sender_id, None)
+    text, btns = build_sequence_payload()
+    await reply_premium(event, text, buttons=btns)
 
 
 
@@ -569,11 +619,9 @@ async def auto_replies_menu_btn(event):
 
 
 
-# --- 7. INTERACTIVE ADMIN & SECURITY MENU ---
-@core.client.on(events.NewMessage(pattern=r"^(?:👑 )?Manage Admins$"))
-@admin_only
-async def manage_admins_menu_btn(event):
-    state.admin_chat_state.pop(event.sender_id, None)
+def build_manage_admins_payload() -> tuple[str, list]:
+    """Admin & security menu — same for the keyboard button and
+    the Users group page."""
     btns = [
         [
             ibtn("Promote Admin", data=b"adm_sec_addadmin", style="success", icon=PREMIUM_EMOJI["plus"]),
@@ -594,20 +642,28 @@ async def manage_admins_menu_btn(event):
         ],
         HOME_BACK_ROW,
     ]
-    await reply_premium(event, 
+    text = (
         f"{admin_header('👑 SECURITY & CLEARANCE', 'ADMIN & BAN MANAGEMENT')}\n\n"
         f"**Authorized Admins** — `{len(state.ADMIN_IDS)}` · **Banned Peers** — `{len(state.banned_users)}`\n\n"
-        "👇 *Select a security action below:*",
-        buttons=btns,
+        "👇 *Select a security action below:*"
     )
+    return text, btns
 
 
 
-# --- 8. INTERACTIVE RESTORE MENU ---
-@core.client.on(events.NewMessage(pattern=r"^(?:🔄 )?Restore$"))
+# --- 7. INTERACTIVE ADMIN & SECURITY MENU ---
+@core.client.on(events.NewMessage(pattern=r"^(?:👑 )?Manage Admins$"))
 @admin_only
-async def restore_menu_btn(event):
+async def manage_admins_menu_btn(event):
     state.admin_chat_state.pop(event.sender_id, None)
+    text, btns = build_manage_admins_payload()
+    await reply_premium(event, text, buttons=btns)
+
+
+
+def build_restore_payload() -> tuple[str, list]:
+    """Recovery Center menu — same for the keyboard button and
+    the System group page."""
     has_auto = os.path.exists("auto_backup.json")
     btns = [
         [ibtn("Upload Backup (.json) File", data=b"adm_res_upload", style="primary", icon=PREMIUM_EMOJI["inbox"])],
@@ -623,12 +679,21 @@ async def restore_menu_btn(event):
             ],
         )
     btns.append(HOME_BACK_ROW)
-
-    await reply_premium(event, 
+    text = (
         f"{admin_header('🔄 RECOVERY CENTER', 'DATABASE SNAPSHOT RESTORE')}\n\n"
-        "👇 *Select a recovery source to restore your users & settings:*",
-        buttons=btns,
+        "👇 *Select a recovery source to restore your users & settings:*"
     )
+    return text, btns
+
+
+
+# --- 8. INTERACTIVE RESTORE MENU ---
+@core.client.on(events.NewMessage(pattern=r"^(?:🔄 )?Restore$"))
+@admin_only
+async def restore_menu_btn(event):
+    state.admin_chat_state.pop(event.sender_id, None)
+    text, btns = build_restore_payload()
+    await reply_premium(event, text, buttons=btns)
 
 
 
@@ -801,3 +866,175 @@ def _cb_style_buttons() -> list:
         ],
         CANCEL_BTN[0],
     ]
+
+
+# =====================================================================
+# 🧭 ADMIN GROUP PAGES (2026-11-29 easy-to-use rework)
+# The inline hub's Content / Users / System openers land here.
+# Every button below reuses callback data that already existed —
+# these pages only gather them in one place, nothing is renamed
+# or removed, so old inline buttons in already-sent messages
+# keep working exactly as before.
+# =====================================================================
+def build_content_group_payload() -> tuple[str, list]:
+    """Content group page: menu, buttons, theme, welcome, analytics."""
+    btns = [
+        [
+            ibtn("Menu & Banner", data=b"adm_open_mb", icon=PREMIUM_EMOJI["frame"]),
+            ibtn("Theme Studio", data=b"adm_open_theme", icon=PREMIUM_EMOJI["palette"]),
+        ],
+        [
+            ibtn("Manage Buttons", data=b"adm_open_cb", style="primary", icon=PREMIUM_EMOJI["label"]),
+            ibtn("Create Button", data=b"adm_cb_create", style="success", icon=PREMIUM_EMOJI["plus"]),
+        ],
+        [
+            ibtn("Welcome Sequence", data=b"adm_open_seq", icon=PREMIUM_EMOJI["numbers"]),
+            ibtn("Button Analytics", data=b"adm_open_btn_analytics", icon=PREMIUM_EMOJI["chart"]),
+        ],
+        [
+            ibtn("User Preview", data=b"adm_mb_preview", icon=PREMIUM_EMOJI["eye"]),
+        ],
+        HOME_BACK_ROW,
+    ]
+    text = (
+        f"{admin_header('🎨 CONTENT', 'MENU · BUTTONS · THEME')}\n\n"
+        "👇 *User ko kya dikhta hai — wahi sab yahan hai:*"
+    )
+    return text, btns
+
+
+
+def build_users_group_payload() -> tuple[str, list]:
+    """Users group page: find, admins, force join, send message."""
+    btns = [
+        [
+            ibtn("Find User", data=b"adm_open_find", icon=PREMIUM_EMOJI["magnifier"]),
+            ibtn("Manage Admins", data=b"adm_open_admins", icon=PREMIUM_EMOJI["crown"]),
+        ],
+        [
+            ibtn("Force Join", data=b"adm_open_fj", icon=PREMIUM_EMOJI["link"]),
+            ibtn("Send Message", data=b"adm_open_senddm", style="primary", icon=PREMIUM_EMOJI["mail"]),
+        ],
+        HOME_BACK_ROW,
+    ]
+    text = (
+        f"{admin_header('👥 USERS', 'FIND · ADMINS · MESSAGES')}\n\n"
+        "👇 *Kisi user ko dhoondo, admin banao, ya message bhejo:*"
+    )
+    return text, btns
+
+
+
+def build_system_group_payload() -> tuple[str, list]:
+    """System group page: status, backup, restore, toggles, cleanup."""
+    btns = [
+        [
+            ibtn("Status", data=b"adm_open_status", icon=PREMIUM_EMOJI["chart_up"]),
+            ibtn("Backup", data=b"adm_open_backup", icon=PREMIUM_EMOJI["package"]),
+        ],
+        [
+            ibtn("Restore", data=b"adm_open_restore", icon=PREMIUM_EMOJI["refresh"]),
+            ibtn(
+                f"Maintenance: {'ON' if state.maintenance_mode else 'OFF'}",
+                data=b"adm_toggle_maint_inline",
+                style="danger" if state.maintenance_mode else "success",
+                icon=PREMIUM_EMOJI["tools"],
+            ),
+        ],
+        [
+            ibtn(
+                f"Welcome: {'ON' if state.welcome_enabled else 'OFF'}",
+                data=b"adm_open_welcome",
+                style="success" if state.welcome_enabled else "danger",
+                icon=PREMIUM_EMOJI["bell"],
+            ),
+            ibtn("Cleanup", data=b"adm_open_cleanup", icon=PREMIUM_EMOJI["broom"]),
+        ],
+        [
+            ibtn("Auto-Replies", data=b"adm_open_ar", icon=PREMIUM_EMOJI["chat"]),
+        ],
+        HOME_BACK_ROW,
+    ]
+    text = (
+        f"{admin_header('⚙️ SYSTEM', 'STATUS · BACKUP · SETTINGS')}\n\n"
+        "👇 *Bot ki health, backup aur settings yahan hai:*"
+    )
+    return text, btns
+
+
+
+# =====================================================================
+# 🧭 GROUP OPENERS + BACK + TICKETS + BUTTONS + PAYMENT (2026-11-29)
+# Reply-keyboard taps for the new home keyboard. Group openers swap
+# the keyboard to that group's sub-keyboard; Back restores home.
+# Every action label below is the SAME text the old 16-button
+# keyboard used, so the existing handlers keep routing them.
+# =====================================================================
+@core.client.on(events.NewMessage(pattern=r"^(?:🎫 )?Tickets$"))
+@admin_only
+async def tickets_btn(event):
+    state.admin_chat_state.pop(event.sender_id, None)
+    text, btns = build_tickets_payload()
+    await reply_premium(event, text, buttons=btns)
+
+
+
+@core.client.on(events.NewMessage(pattern=r"^(?:🎨 )?Content$"))
+@admin_only
+async def content_group_btn(event):
+    state.admin_chat_state.pop(event.sender_id, None)
+    await reply_premium(event,
+        "🎨 **Content** — user ko kya dikhta hai, wahi sab yahan hai.\n\n👇 *Neeche se chuno:*",
+        buttons=get_admin_group_keyboard("content"),
+    )
+
+
+
+@core.client.on(events.NewMessage(pattern=r"^(?:👥 )?Users$"))
+@admin_only
+async def users_group_btn(event):
+    state.admin_chat_state.pop(event.sender_id, None)
+    await reply_premium(event,
+        "👥 **Users** — admins, force join aur messages.\n\n👇 *Neeche se chuno:*",
+        buttons=get_admin_group_keyboard("users"),
+    )
+
+
+
+@core.client.on(events.NewMessage(pattern=r"^(?:⚙️ )?System$"))
+@admin_only
+async def system_group_btn(event):
+    state.admin_chat_state.pop(event.sender_id, None)
+    await reply_premium(event,
+        "⚙️ **System** — backup, restore aur bot ki settings.\n\n👇 *Neeche se chuno:*",
+        buttons=get_admin_group_keyboard("system"),
+    )
+
+
+
+@core.client.on(events.NewMessage(pattern=r"^(?:💳 )?Payment$"))
+@admin_only
+async def payment_menu_btn(event):
+    state.admin_chat_state.pop(event.sender_id, None)
+    text, btns = subscription.build_payment_admin_payload()
+    await reply_premium(event, text, buttons=btns)
+
+
+
+@core.client.on(events.NewMessage(pattern=r"^(?:🔘 )?Buttons$"))
+@admin_only
+async def buttons_menu_btn(event):
+    state.admin_chat_state.pop(event.sender_id, None)
+    text, ents, btns = await run_db(build_custom_buttons_payload)
+    await event.reply(text, formatting_entities=ents, buttons=btns)
+
+
+
+@core.client.on(events.NewMessage(pattern=r"^(?:⬅ )?Back$"))
+@admin_only
+async def admin_back_btn(event):
+    state.admin_chat_state.pop(event.sender_id, None)
+    await reply_premium(event,
+        "🏠 **Admin Home** — kya karna hai?",
+        buttons=get_admin_keyboard(),
+    )

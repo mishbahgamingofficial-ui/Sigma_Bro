@@ -4,6 +4,7 @@
 import config
 import core
 import state
+import subscription
 from telethon import events
 from telethon.errors import FloodWaitError, PeerIdInvalidError, UserIsBlockedError
 from telethon.tl.types import InputPeerUser
@@ -11,7 +12,7 @@ import asyncio
 import json
 import os
 import time
-from admin import BROADCAST_AUDIENCES, _cb_more_prompt, _cb_state_messages, _cb_style_buttons, broadcast_targets, build_auto_replies_payload, build_broadcast_audience_payload, build_broadcast_hub_payload, build_force_join_payload, build_menu_banner_payload, build_set_tier_payload, build_stats_payload, build_theme_studio_payload, render_user_dossier
+from admin import BROADCAST_AUDIENCES, _cb_more_prompt, _cb_state_messages, _cb_style_buttons, broadcast_targets, build_auto_replies_payload, build_broadcast_audience_payload, build_broadcast_hub_payload, build_content_group_payload, build_find_user_prompt, build_force_join_payload, build_manage_admins_payload, build_menu_banner_payload, build_restore_payload, build_send_dm_prompt, build_sequence_payload, build_set_tier_payload, build_stats_payload, build_diagnostics_text, build_system_group_payload, build_theme_studio_payload, build_users_group_payload, deliver_backup, purge_blocked_users, render_user_dossier
 from buttons import _media_tag, build_button_analytics_payload, build_button_click_detail_payload, build_custom_button_detail_payload, build_custom_buttons_payload, button_window_line, create_custom_button, delete_custom_button, extract_media_reference, get_button_messages, parse_button_window, preview_custom_button_multi, render_text_with_button_entities, set_button_window, validate_button_colour
 from db import VIP_TIERS, VIP_TIER_LABELS, get_connection, mark_user_blocked, normalise_user_tier, restore_from_dict, run_db, save_message_step, save_user, schedule_db, set_setting, set_user_tier
 from emojis import PREMIUM_EMOJI, _shift_entity_objects, _utf16_len, button_icon_from_entities, edit_premium, extract_entities_for_text, ibtn, prepare_button_text, render_premium_with_name, reply_premium, respond_premium, send_premium
@@ -88,6 +89,131 @@ async def admin_callback_router(event):
         await event.answer()
         text, btns = build_auto_replies_payload()
         await edit_premium(event, text, buttons=btns)
+        return
+
+    # --- Admin group pages (2026-11-29 easy-to-use rework): the
+    # inline hub's Content / Users / System / Payment openers.
+    # Every button on these pages reuses callback data that already
+    # existed — these branches only gather them in one place.
+    if data == "adm_open_content":
+        await event.answer()
+        text, btns = build_content_group_payload()
+        await edit_premium(event, text, buttons=btns)
+        return
+
+    if data == "adm_open_users":
+        await event.answer()
+        text, btns = build_users_group_payload()
+        await edit_premium(event, text, buttons=btns)
+        return
+
+    if data == "adm_open_system":
+        await event.answer()
+        text, btns = build_system_group_payload()
+        await edit_premium(event, text, buttons=btns)
+        return
+
+    if data == "adm_open_pay":
+        await event.answer()
+        text, btns = subscription.build_payment_admin_payload()
+        await edit_premium(event, text, buttons=btns)
+        return
+
+    if data.startswith("adm_pay_"):
+        try:
+            months = int(data.split("_")[-1])
+        except ValueError:
+            return await event.answer("❌ Bad button.", alert=True)
+        if months < 1 or months > 3:
+            return await event.answer("❌ 1, 2 ya 3 months chuno.", alert=True)
+        sub = subscription.get_subscription()
+        subscription.mark_paid(sub, months)
+        await run_db(subscription.save_subscription, dict(sub))
+        await event.answer(
+            f"✅ {months} month paid — next due {sub['due_date']}.", alert=True
+        )
+        text, btns = subscription.build_payment_admin_payload()
+        await edit_premium(event, text, buttons=btns)
+        return
+
+    if data == "adm_open_find":
+        await event.answer()
+        state.admin_chat_state[admin_id] = {"step": "inspect_user_id"}
+        await edit_premium(event, build_find_user_prompt(), buttons=CANCEL_BTN)
+        return
+
+    if data == "adm_open_admins":
+        await event.answer()
+        text, btns = build_manage_admins_payload()
+        await edit_premium(event, text, buttons=btns)
+        return
+
+    if data == "adm_open_seq":
+        await event.answer()
+        text, btns = build_sequence_payload()
+        await edit_premium(event, text, buttons=btns)
+        return
+
+    if data == "adm_open_senddm":
+        await event.answer()
+        text, chat_state = build_send_dm_prompt()
+        state.admin_chat_state[admin_id] = chat_state
+        await edit_premium(event, text, buttons=CANCEL_BTN)
+        return
+
+    if data == "adm_open_status":
+        await event.answer("⚡ Checking status...")
+        t0 = time.perf_counter()
+        text = build_diagnostics_text((time.perf_counter() - t0) * 1000)
+        await edit_premium(event, text, buttons=[HOME_BACK_ROW])
+        return
+
+    if data == "adm_open_backup":
+        await event.answer("📦 Backup ban raha hai...")
+        result = await deliver_backup(admin_id)
+        if result == "sent":
+            await edit_premium(
+                event,
+                "✅ **Backup bhej diya gaya.**\n\n"
+                "backup.json upar aaya hoga — save karke rakh lo.",
+                buttons=[HOME_BACK_ROW],
+            )
+        else:
+            await edit_premium(event, result, buttons=[HOME_BACK_ROW])
+        return
+
+    if data == "adm_open_restore":
+        await event.answer()
+        text, btns = build_restore_payload()
+        await edit_premium(event, text, buttons=btns)
+        return
+
+    if data == "adm_open_welcome":
+        state.welcome_enabled = not state.welcome_enabled
+        schedule_db(set_setting, "welcome_enabled", "1" if state.welcome_enabled else "0")
+        await event.answer(
+            f"👋 Welcome Sequence: {'ON' if state.welcome_enabled else 'OFF'}",
+            alert=True,
+        )
+        text, btns = build_system_group_payload()
+        await edit_premium(event, text, buttons=btns)
+        return
+
+    if data == "adm_open_cleanup":
+        await event.answer("🧹 Cleaning...")
+        removed = purge_blocked_users()
+        await edit_premium(
+            event,
+            f"{admin_header('🧹 DATABASE OPTIMIZED', 'SQLITE VACUUM COMPLETE')}\n\n"
+            + admin_section(
+                "🗑 PURGE REPORT",
+                [
+                    f"Purged Dead Peers — `{removed}`",
+                    f"Active Clean Peers — `{len(state.tracked_users)}`",
+                ],
+            ),
+            buttons=[HOME_BACK_ROW],
+        )
         return
 
     # --- Custom message buttons: manage / create / delete ---

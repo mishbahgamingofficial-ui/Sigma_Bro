@@ -486,6 +486,51 @@ def build_month_choice_text() -> str:
     )
 
 
+def build_payment_admin_payload() -> tuple[str, list]:
+    """Admin Payment page: status + mark-paid buttons. The admin
+    panel's Payment opener (keyboard + inline hub) lands here.
+    Same work as /substatus + /paid, without typing a command —
+    tapping a months button marks that many months paid and
+    advances the due date by the same 30-days-per-month rule."""
+    from emojis import PREMIUM_EMOJI, ibtn
+    from ui import HOME_BACK_ROW, admin_header, admin_section
+
+    sub = get_subscription()
+    today = date.today().isoformat()
+    state_label = "✅ Paid" if sub["due_date"] > today else "⚠️ Due"
+    return (
+        f"{admin_header('💳 SUBSCRIPTION', 'PAYMENT STATUS')}\n\n"
+        + admin_section(
+            "📅 CURRENT CYCLE",
+            [
+                f"Status — `{state_label}`",
+                f"Due date — `{sub['due_date']}`",
+                f"Paid months — `{sub['months_paid']}`",
+                f"Suspended — `{'YES' if sub.get('status') == 'suspended' else 'NO'}`",
+                f"Payer — `{sub['payer_id']}`",
+            ],
+        )
+        + "\n\n👇 *Payment aa gaya ho to months chuno:*",
+        [
+            [
+                ibtn("✅ 1 Month Paid", data=b"adm_pay_1", style="success", icon=PREMIUM_EMOJI["check"]),
+                ibtn("✅ 2 Months Paid", data=b"adm_pay_2", style="success", icon=PREMIUM_EMOJI["check"]),
+                ibtn("✅ 3 Months Paid", data=b"adm_pay_3", style="success", icon=PREMIUM_EMOJI["check"]),
+            ],
+            [
+                ibtn(
+                    "🔄 Status Refresh",
+                    data=b"adm_open_pay",
+                    style="primary",
+                    icon=PREMIUM_EMOJI["refresh"],
+                )
+            ],
+            HOME_BACK_ROW,
+        ],
+    )
+
+
+
 def month_choice_buttons() -> list:
     from emojis import PREMIUM_EMOJI, ibtn
 
@@ -498,6 +543,8 @@ def month_choice_buttons() -> list:
               icon=PREMIUM_EMOJI["calendar"])],
         [ibtn("3 Months — ₹900", data=b"sub_pay_3", style="success",
               icon=PREMIUM_EMOJI["calendar"])],
+        [ibtn("⬅ Back", data=b"sub_back_home",
+              icon=PREMIUM_EMOJI["left"])],
     ]
 
 
@@ -699,13 +746,18 @@ _awaiting_utr: dict[int, dict] = {}
 
 
 def paid_button() -> list:
-    """'I Paid' button under a payer QR photo."""
+    """'I Paid' button under a payer QR photo, plus a Back row
+    to the main menu so the payer is never stuck on the QR."""
     from emojis import PREMIUM_EMOJI, ibtn
 
     # Every ibtn() call site must carry a literal icon=PREMIUM_EMOJI[...]
     # (repo style test counts call sites vs icon= occurrences).
-    return [[ibtn("✅ Maine Payment Kar Diya", data=b"sub_paid",
-                  style="success", icon=PREMIUM_EMOJI["check"])]]
+    return [
+        [ibtn("✅ Maine Payment Kar Diya", data=b"sub_paid",
+              style="success", icon=PREMIUM_EMOJI["check"])],
+        [ibtn("⬅ Back", data=b"sub_back_home",
+              icon=PREMIUM_EMOJI["left"])],
+    ]
 
 
 def utr_review_buttons(utr: str) -> list:
@@ -836,12 +888,10 @@ async def subscription_pay_cb(event):
     await event.answer()
     caption = (
         f"💳 **Payment — {months} month{'s' if months > 1 else ''} — ₹{amount}**\n\n"
-        f"Ye QR scan karke ₹{amount} pay karo.\n"
+        f"👉 **QR scan karo → ₹{amount} pay karo → neeche "
+        "'Maine Payment Kar Diya' dabao → 12-digit UTR bhejo.**\n\n"
         f"UPI ID: `{UPI_ID}` ({PAYEE_NAME})\n\n"
-        "Payment karne ke baad neeche **'Maine Payment Kar Diya'** "
-        "dabao aur apna 12-digit UTR bhejo — Mishbah confirm karega "
-        "aur due date aage badh jayegi. (FamApp ki receipt mail se "
-        "payment auto-confirm bhi ho sakta hai.)"
+        "_(Mishbah confirm karte hi due date aage badh jayegi.)_"
     )
     _last_qr[sender] = {"months": months, "amount": amount}
     msg = await _send_qr_photo(sender, amount, caption,
@@ -850,6 +900,24 @@ async def subscription_pay_cb(event):
         # Labelled copy for Mishbah (he is not the payer).
         copy_caption = COPY_PREFIX + caption + COPY_NOTE
         await _send_qr_photo(OWNER_ID, amount, copy_caption)
+
+
+@core.client.on(events.CallbackQuery(pattern=rb"^sub_back_home$"))
+async def subscription_back_home_cb(event):
+    """⬅ Back from the payment flow (month choice / QR): clear any
+    pending UTR wait, then show the main user menu. Local import
+    of handlers avoids a circular import (handlers imports this
+    module at top level)."""
+    from handlers import send_user_menu
+
+    _awaiting_utr.pop(event.sender_id, None)
+    await event.answer()
+    try:
+        await event.delete()
+    except Exception:
+        pass
+    await send_user_menu(event.sender_id)
+
 
 
 @core.client.on(events.CallbackQuery(pattern=rb"^sub_paid$"))
