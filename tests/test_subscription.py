@@ -196,20 +196,64 @@ class TestSuspendedGating(unittest.TestCase):
         sub = _sub(due="2026-11-29")
         text = subscription.build_status_text(sub, date(2026, 11, 29))
         self.assertIn("9123256058", text)
+        self.assertIn("7056291013", text)
         self.assertIn("2026-11-29", text)
         self.assertIn("₹300", text)
         self.assertIn("ACTIVE", text)
 
 
 class TestRecipients(unittest.TestCase):
-    def test_payer_gets_plain_owner_gets_labelled_copy(self):
-        recipients = subscription._recipients(_sub(payer_id=9123256058))
-        self.assertEqual(recipients, [(9123256058, False), (8455891912, True)])
+    """Two payers (29 Nov 15:24 IST): 9123256058 AND 7056291013 —
+    either one's payment covers the month."""
 
-    def test_payer_is_confirmed_id(self):
+    def test_payers_get_plain_owner_gets_labelled_copy(self):
+        recipients = subscription._recipients(_sub())
+        self.assertEqual(
+            recipients,
+            [(9123256058, False), (7056291013, False), (8455891912, True)],
+        )
+
+    def test_recipients_single_payer_only(self):
+        recipients = subscription._recipients(_sub(), only_payer=7056291013)
+        self.assertEqual(
+            recipients, [(7056291013, False), (8455891912, True)]
+        )
+
+    def test_resolve_returns_both_by_default(self):
+        self.assertEqual(
+            subscription.resolve_payer_ids(), [9123256058, 7056291013]
+        )
         self.assertEqual(subscription.resolve_payer_id(), 9123256058)
-        self.assertNotEqual(subscription.resolve_payer_id(), 7132153590)
-        self.assertNotEqual(subscription.resolve_payer_id(), 6097181868)
+        self.assertNotIn(7132153590, subscription.resolve_payer_ids())
+        self.assertNotIn(6097181868, subscription.resolve_payer_ids())
+
+    def test_resolve_env_list_wins(self):
+        old = os.environ.get("SUBSCRIPTION_PAYER_IDS")
+        os.environ["SUBSCRIPTION_PAYER_IDS"] = "111, 222"
+        try:
+            self.assertEqual(subscription.resolve_payer_ids(), [111, 222])
+        finally:
+            if old is None:
+                os.environ.pop("SUBSCRIPTION_PAYER_IDS", None)
+            else:
+                os.environ["SUBSCRIPTION_PAYER_IDS"] = old
+
+    def test_resolve_legacy_single_env_fallback(self):
+        old_list = os.environ.get("SUBSCRIPTION_PAYER_IDS")
+        old_single = os.environ.get("SUBSCRIPTION_PAYER_ID")
+        os.environ.pop("SUBSCRIPTION_PAYER_IDS", None)
+        os.environ["SUBSCRIPTION_PAYER_ID"] = "333"
+        try:
+            self.assertEqual(subscription.resolve_payer_ids(), [333])
+        finally:
+            if old_list is None:
+                os.environ.pop("SUBSCRIPTION_PAYER_IDS", None)
+            else:
+                os.environ["SUBSCRIPTION_PAYER_IDS"] = old_list
+            if old_single is None:
+                os.environ.pop("SUBSCRIPTION_PAYER_ID", None)
+            else:
+                os.environ["SUBSCRIPTION_PAYER_ID"] = old_single
 
 
 class TestQrGeneration(unittest.TestCase):
@@ -245,12 +289,16 @@ class TestPersistence(unittest.TestCase):
         db.init_db()
         db.load_from_db()
         sub = _sub(due="2026-11-29", months_paid=2, last_paid_date="2026-11-29")
-        subscription.mark_paid(sub, 1, today=date(2026, 11, 29))
+        subscription.mark_paid(
+            sub, 1, today=date(2026, 11, 29), paid_by=7056291013
+        )
         asyncio.run(db.run_db(subscription.save_subscription, dict(sub)))
         state.subscription = {}
         db.load_from_db()
         loaded = state.subscription
         self.assertEqual(loaded["payer_id"], 9123256058)
+        self.assertEqual(loaded["payer_ids"], [9123256058, 7056291013])
+        self.assertEqual(loaded["last_paid_by"], 7056291013)
         self.assertEqual(loaded["due_date"], "2026-12-29")
         self.assertEqual(loaded["months_paid"], 3)
         self.assertEqual(loaded["status"], "active")
@@ -261,10 +309,31 @@ class TestPersistence(unittest.TestCase):
         db.load_from_db()
         sub = subscription.get_subscription()
         self.assertEqual(sub["payer_id"], 9123256058)
+        self.assertEqual(sub["payer_ids"], [9123256058, 7056291013])
         # First due date is 2026-12-29 (changed 29 Nov 13:59 IST —
         # NOT 2026-11-29); cycle still starts 2026-11-29.
         self.assertEqual(sub["cycle_start"], "2026-11-29")
         self.assertEqual(sub["due_date"], "2026-12-29")
+
+    def test_load_old_row_without_payer_ids_gets_both(self):
+        """A row saved before the multi-payer change has no payer_ids
+        column value — the default list (both payers) must apply,
+        NOT a silent fallback to the single stored payer_id."""
+        db.init_db()
+        with db.get_connection() as conn:
+            conn.execute("DELETE FROM subscription")
+            conn.execute(
+                "INSERT OR REPLACE INTO subscription "
+                "(id, payer_id, due_date, cycle_start, last_paid_date, "
+                "months_paid, status, last_reminder_date, "
+                "last_reminder_kind) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (1, 9123256058, "2026-12-29", "2026-11-29", "", 0,
+                 "active", "", ""),
+            )
+        state.subscription = {}
+        db.load_from_db()
+        sub = subscription.get_subscription()
+        self.assertEqual(sub["payer_ids"], [9123256058, 7056291013])
 
 
 class TestFirstDueDate(unittest.TestCase):
@@ -304,8 +373,8 @@ class TestFirstDueDate(unittest.TestCase):
 
 
 class TestSubdemo(unittest.IsolatedAsyncioTestCase):
-    """ /subdemo sends ONLY to Mishbah (8455891912) — the payer
-    (9123256058) is never contacted. """
+    """ /subdemo sends ONLY to Mishbah (8455891912) — NEITHER payer
+    (9123256058, 7056291013) is contacted. """
 
     async def test_demo_goes_only_to_owner(self):
         import core
@@ -338,6 +407,7 @@ class TestSubdemo(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(contacted)
         self.assertEqual(set(contacted), {8455891912})
         self.assertNotIn(9123256058, contacted)
+        self.assertNotIn(7056291013, contacted)
 
     def test_demo_text_is_labelled(self):
         text = subscription.build_demo_text()
@@ -346,6 +416,7 @@ class TestSubdemo(unittest.IsolatedAsyncioTestCase):
         self.assertIn("₹600", text)
         self.assertIn("₹900", text)
         self.assertIn("9123256058", text)
+        self.assertIn("7056291013", text)
 
 
 class TestValidateUtr(unittest.TestCase):
@@ -577,8 +648,9 @@ class TestConfirmEndpoint(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(body["ok"])
         self.assertEqual(body["next_due"], "2027-01-28")
         self.assertEqual(body["months"], 1)
-        # Payer + owner notified.
+        # BOTH payers + owner notified.
         self.assertIn(9123256058, {p for p, _ in self.sent})
+        self.assertIn(7056291013, {p for p, _ in self.sent})
         self.assertIn(8455891912, {p for p, _ in self.sent})
 
     async def test_duplicate_utr_rejected(self):
@@ -711,10 +783,11 @@ class TestUtrReviewCallback(unittest.IsolatedAsyncioTestCase):
 
         return _FakeEvent(sender_id, data)
 
-    async def _set_pending(self):
+    async def _set_pending(self, payer_id=9123256058):
         sub = subscription.get_subscription()
         subscription.set_pending_utr(
-            sub, "789204033688", 300, 1, today=date(2026, 12, 29)
+            sub, "789204033688", 300, 1, today=date(2026, 12, 29),
+            payer_id=payer_id,
         )
         await db.run_db(subscription.save_subscription, dict(sub))
 
@@ -725,8 +798,25 @@ class TestUtrReviewCallback(unittest.IsolatedAsyncioTestCase):
         sub = subscription.get_subscription()
         self.assertEqual(sub["due_date"], "2027-01-28")
         self.assertEqual(sub["pending_utr"], "")
+        self.assertEqual(sub["last_paid_by"], 9123256058)
+        # BOTH payers notified, not just the one who paid.
         self.assertIn(9123256058, {p for p, _ in self.sent})
+        self.assertIn(7056291013, {p for p, _ in self.sent})
         # UTR is now recorded as used.
+        self.assertTrue(subscription.is_utr_used("789204033688"))
+
+    async def test_approve_second_payer_utr(self):
+        """Second payer (7056291013) pays: due advances, last_paid_by
+        records them, and the FIRST payer is notified too."""
+        await self._set_pending(payer_id=7056291013)
+        event = self._event(8455891912, b"sub_utr_ok:789204033688")
+        await subscription.subscription_utr_review_cb(event)
+        sub = subscription.get_subscription()
+        self.assertEqual(sub["due_date"], "2027-01-28")
+        self.assertEqual(sub["pending_utr"], "")
+        self.assertEqual(sub["last_paid_by"], 7056291013)
+        self.assertIn(9123256058, {p for p, _ in self.sent})
+        self.assertIn(7056291013, {p for p, _ in self.sent})
         self.assertTrue(subscription.is_utr_used("789204033688"))
 
     async def test_reject_by_owner_clears_without_moving_due(self):
@@ -737,6 +827,18 @@ class TestUtrReviewCallback(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sub["due_date"], "2026-12-29")
         self.assertEqual(sub["pending_utr"], "")
         self.assertIn(9123256058, {p for p, _ in self.sent})
+
+    async def test_reject_second_payer_notifies_only_them(self):
+        """Reject goes back only to the payer who sent that UTR —
+        the first payer is NOT told to resend."""
+        await self._set_pending(payer_id=7056291013)
+        event = self._event(8455891912, b"sub_utr_no:789204033688")
+        await subscription.subscription_utr_review_cb(event)
+        sub = subscription.get_subscription()
+        self.assertEqual(sub["due_date"], "2026-12-29")
+        self.assertEqual(sub["pending_utr"], "")
+        self.assertIn(7056291013, {p for p, _ in self.sent})
+        self.assertNotIn(9123256058, {p for p, _ in self.sent})
 
     async def test_non_owner_cannot_approve(self):
         await self._set_pending()
@@ -805,6 +907,24 @@ class TestUtrMessageHandler(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(any(b for _, b in owner_sends))
         self.assertTrue(any("789204033688" in t for t, _ in owner_sends))
 
+    async def test_valid_utr_from_second_payer_records_who(self):
+        """UTR from 7056291013: pending stores pending_payer_id so
+        Approve records them as last_paid_by and Reject goes back
+        to them."""
+        from telethon import events as _tg_events
+
+        subscription._awaiting_utr[7056291013] = {"months": 1, "amount": 300}
+        event, _ = self._event(7056291013, "789204033688")
+        with self.assertRaises(_tg_events.StopPropagation):
+            await subscription.subscription_utr_message(event)
+        sub = subscription.get_subscription()
+        self.assertEqual(sub["pending_utr"], "789204033688")
+        self.assertEqual(sub["pending_payer_id"], 7056291013)
+        self.assertNotIn(7056291013, subscription._awaiting_utr)
+        owner_sends = [(t, b) for p, t, b in self.sent if p == 8455891912]
+        self.assertTrue(owner_sends)
+        self.assertTrue(any("7056291013" in t for t, _ in owner_sends))
+
     async def test_bad_utr_keeps_waiting(self):
         from telethon import events as _tg_events
 
@@ -855,6 +975,7 @@ class TestEasyToUsePaymentFlow(unittest.IsolatedAsyncioTestCase):
             subscription.DEFAULT_SUBSCRIPTION,
             due_date="2026-12-29",
             payer_id=9123256058,
+            last_paid_by=7056291013,
         )
         try:
             text, rows = subscription.build_payment_admin_payload()
@@ -863,6 +984,7 @@ class TestEasyToUsePaymentFlow(unittest.IsolatedAsyncioTestCase):
         self.assertIn("SUBSCRIPTION", text)
         self.assertIn("2026-12-29", text)
         self.assertIn("9123256058", text)
+        self.assertIn("7056291013", text)
         datas = [b.type.data for row in rows for b in row]
         self.assertIn(b"adm_pay_1", datas)
         self.assertIn(b"adm_pay_2", datas)
@@ -936,6 +1058,104 @@ class TestEasyToUsePaymentFlow(unittest.IsolatedAsyncioTestCase):
             handlers.send_user_menu = old_menu
         self.assertNotIn(9123256058, subscription._awaiting_utr)
         self.assertEqual(shown, [9123256058])
+
+
+class TestMultiPayer(unittest.IsolatedAsyncioTestCase):
+    """Two payers (29 Nov 15:24 IST): reminders + month-choice + QR
+    go to BOTH 9123256058 and 7056291013, copy to Mishbah only;
+    either one's payment covers the month."""
+
+    def setUp(self):
+        import emojis
+
+        db.init_db()
+        with db.get_connection() as conn:
+            conn.execute("DELETE FROM subscription")
+            conn.execute("DELETE FROM subscription_utrs")
+        state.subscription = {}
+        db.load_from_db()
+        self.sent = []
+
+        async def _fake_send_premium(entity, text, **kwargs):
+            self.sent.append((int(entity), text))
+            return type("M", (), {"id": 9})()
+
+        self._real_emoji_send = emojis.send_premium
+        emojis.send_premium = _fake_send_premium
+
+    def tearDown(self):
+        import emojis
+
+        emojis.send_premium = self._real_emoji_send
+
+    def test_mark_paid_records_paid_by(self):
+        sub = _sub(due="2026-12-29")
+        subscription.mark_paid(
+            sub, 1, today=date(2026, 12, 29), paid_by=7056291013
+        )
+        self.assertEqual(sub["due_date"], "2027-01-28")
+        self.assertEqual(sub["last_paid_by"], 7056291013)
+
+    def test_mark_paid_without_paid_by_keeps_last(self):
+        sub = _sub(due="2026-12-29", last_paid_by=9123256058)
+        subscription.mark_paid(sub, 1, today=date(2026, 12, 29))
+        self.assertEqual(sub["due_date"], "2027-01-28")
+        self.assertEqual(sub["last_paid_by"], 9123256058)
+
+    async def test_send_month_choice_goes_to_both_payers(self):
+        sent = await subscription.send_month_choice()
+        self.assertTrue(sent)
+        contacted = {p for p, _ in self.sent}
+        self.assertIn(9123256058, contacted)
+        self.assertIn(7056291013, contacted)
+        self.assertIn(8455891912, contacted)
+        # Owner gets ONE labelled copy, payers get the plain text.
+        owner_texts = [t for p, t in self.sent if p == 8455891912]
+        self.assertEqual(len(owner_texts), 1)
+        self.assertIn("[COPY", owner_texts[0])
+        payer_texts = [
+            t for p, t in self.sent if p in (9123256058, 7056291013)
+        ]
+        self.assertEqual(len(payer_texts), 2)
+        self.assertTrue(all("[COPY" not in t for t in payer_texts))
+
+    async def test_send_month_choice_single_payer_only(self):
+        sent = await subscription.send_month_choice(payer_id=7056291013)
+        self.assertTrue(sent)
+        contacted = {p for p, _ in self.sent}
+        self.assertEqual(contacted, {7056291013, 8455891912})
+
+    async def test_send_reminder_goes_to_both_payers(self):
+        import core
+
+        sent_files = []
+
+        class _FakeClient:
+            async def send_file(self, peer, *a, **kw):
+                sent_files.append(int(peer))
+                return type("M", (), {"id": 7})()
+
+            async def pin_message(self, *a, **kw):
+                return None
+
+        real_client = core.client
+        core.client = _FakeClient()
+        try:
+            sent = await subscription.send_subscription_reminder(
+                today=date(2026, 12, 26)
+            )
+        finally:
+            core.client = real_client
+        self.assertTrue(sent)
+        # QR photos go to BOTH payers + the owner copy.
+        self.assertIn(9123256058, sent_files)
+        self.assertIn(7056291013, sent_files)
+        self.assertIn(8455891912, sent_files)
+
+    async def test_notify_payers_hits_both(self):
+        await subscription.notify_payers("test ping")
+        contacted = {p for p, _ in self.sent}
+        self.assertEqual(contacted, {9123256058, 7056291013})
 
 
 if __name__ == "__main__":
