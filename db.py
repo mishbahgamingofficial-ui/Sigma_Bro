@@ -178,11 +178,18 @@ _MYSQL_DDL = {
         "DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci"
     ),
     # Monthly subscription (2026-11-29): one row (id=1). See subscription.py.
+    # payer_ids is a comma-separated list (multi-payer since 29 Nov
+    # 15:24 IST); last_paid_by is the payer who paid last; the
+    # pending_* columns are the UTR review (29 Nov 2026). VARCHAR
+    # (not TEXT) for the string columns: MySQL forbids DEFAULT on
+    # TEXT, so a TEXT column def would fail on production MySQL.
     "subscription": (
         "CREATE TABLE IF NOT EXISTS subscription ("
         "id BIGINT NOT NULL PRIMARY KEY, "
-        "payer_id BIGINT NOT NULL, due_date TEXT NOT NULL, "
+        "payer_id BIGINT NOT NULL, payer_ids VARCHAR(255) NOT NULL DEFAULT '', "
+        "due_date TEXT NOT NULL, "
         "cycle_start TEXT NOT NULL, last_paid_date TEXT NOT NULL DEFAULT '', "
+        "last_paid_by BIGINT NOT NULL DEFAULT 0, "
         "months_paid BIGINT NOT NULL DEFAULT 0, "
         "status TEXT NOT NULL DEFAULT 'active', "
         "last_reminder_date TEXT NOT NULL DEFAULT '', "
@@ -190,7 +197,8 @@ _MYSQL_DDL = {
         "pending_utr VARCHAR(12) NOT NULL DEFAULT '', "
         "pending_amount BIGINT NOT NULL DEFAULT 0, "
         "pending_months BIGINT NOT NULL DEFAULT 0, "
-        "pending_at TEXT NOT NULL DEFAULT '') "
+        "pending_at VARCHAR(32) NOT NULL DEFAULT '', "
+        "pending_payer_id BIGINT NOT NULL DEFAULT 0) "
         "DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci"
     ),
     # Seen payment UTRs (2026-11-29): one row per confirmed payment,
@@ -973,9 +981,11 @@ def init_db():
                 CREATE TABLE IF NOT EXISTS subscription (
                     id INTEGER PRIMARY KEY,
                     payer_id INTEGER NOT NULL,
+                    payer_ids TEXT NOT NULL DEFAULT '',
                     due_date TEXT NOT NULL,
                     cycle_start TEXT NOT NULL,
                     last_paid_date TEXT NOT NULL DEFAULT '',
+                    last_paid_by INTEGER NOT NULL DEFAULT 0,
                     months_paid INTEGER NOT NULL DEFAULT 0,
                     status TEXT NOT NULL DEFAULT 'active',
                     last_reminder_date TEXT NOT NULL DEFAULT '',
@@ -983,7 +993,8 @@ def init_db():
                     pending_utr TEXT NOT NULL DEFAULT '',
                     pending_amount INTEGER NOT NULL DEFAULT 0,
                     pending_months INTEGER NOT NULL DEFAULT 0,
-                    pending_at TEXT NOT NULL DEFAULT ''
+                    pending_at TEXT NOT NULL DEFAULT '',
+                    pending_payer_id INTEGER NOT NULL DEFAULT 0
                 );
                 CREATE TABLE IF NOT EXISTS subscription_utrs (
                     utr TEXT PRIMARY KEY,
@@ -1042,14 +1053,22 @@ def init_db():
             except Exception:
                 pass
         # Subscription gained pending-UTR review columns in 2026-11-29
-        # (UTR flow): existing DBs (already deployed with the first
-        # subscription version) get them here.
+        # (UTR flow) and multi-payer columns the same day: existing DBs
+        # (already deployed with the first subscription version) get
+        # them here. VARCHAR (not TEXT): MySQL forbids DEFAULT on
+        # TEXT, so a TEXT migration would fail silently (the
+        # except-pass below would swallow it) and the column would
+        # never exist on production — this also fixes the pending_utr
+        # / pending_at defs shipped with the UTR flow.
         sub_cols = table_columns(conn, "subscription")
         for col_name, col_def in [
-            ("pending_utr", "TEXT NOT NULL DEFAULT ''"),
+            ("pending_utr", "VARCHAR(12) NOT NULL DEFAULT ''"),
             ("pending_amount", "INTEGER NOT NULL DEFAULT 0"),
             ("pending_months", "INTEGER NOT NULL DEFAULT 0"),
-            ("pending_at", "TEXT NOT NULL DEFAULT ''"),
+            ("pending_at", "VARCHAR(32) NOT NULL DEFAULT ''"),
+            ("payer_ids", "VARCHAR(255) NOT NULL DEFAULT ''"),
+            ("last_paid_by", "INTEGER NOT NULL DEFAULT 0"),
+            ("pending_payer_id", "INTEGER NOT NULL DEFAULT 0"),
         ]:
             if col_name not in sub_cols:
                 try:

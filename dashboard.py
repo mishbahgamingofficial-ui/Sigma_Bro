@@ -500,15 +500,15 @@ async def subscription_confirm_handler(request):
         f"Rs {matched_amount}, next due {next_due}."
     )
     # Best-effort Telegram notices (never affect the response).
+    # Either payer paying covers the month — tell BOTH payers.
     try:
-        sub = _subscription.get_subscription()
         text = (
             f"✅ **Payment confirmed — {months} month"
             f"{'s' if months > 1 else ''} (₹{matched_amount}).**\n\n"
             f"Next due date: **{next_due}**\n"
             "FamApp receipt se auto-confirm hua hai."
         )
-        await send_premium(int(sub["payer_id"]), text)
+        await _subscription.notify_payers(text)
         await send_premium(
             _subscription.OWNER_ID,
             "✅ **Subscription payment confirmed (email se).**\n\n" + text,

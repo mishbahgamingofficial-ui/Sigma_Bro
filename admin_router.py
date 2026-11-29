@@ -129,6 +129,17 @@ async def admin_callback_router(event):
         sub = subscription.get_subscription()
         subscription.mark_paid(sub, months)
         await run_db(subscription.save_subscription, dict(sub))
+        # Either payer paying covers the month — tell BOTH payers
+        # (best-effort, never breaks the button).
+        try:
+            await subscription.notify_payers(
+                f"✅ **Payment confirmed — {months} month"
+                f"{'s' if months > 1 else ''} "
+                f"(₹{subscription.amount_for_months(months)}).**\n\n"
+                f"Next due date: **{sub['due_date']}**"
+            )
+        except Exception:
+            pass
         await event.answer(
             f"✅ {months} month paid — next due {sub['due_date']}.", alert=True
         )
