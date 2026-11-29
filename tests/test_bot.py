@@ -39,7 +39,8 @@ import bot  # noqa: E402
 MODULE_FILES = [
     "config.py", "state.py", "core.py", "emojis.py", "db.py", "ui.py",
     "tickets.py", "buttons.py", "dashboard.py", "handlers.py", "admin.py",
-    "admin_router.py", "admin_slash.py", "chat.py", "bot.py",
+    "admin_router.py", "admin_slash.py", "chat.py", "subscription.py",
+    "bot.py",
 ]
 
 
