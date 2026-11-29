@@ -43,59 +43,79 @@ def admin_only(func):
 
 
 def get_admin_keyboard():
+    """Admin HOME reply keyboard (2026-11-29 easy-to-use rework):
+    8 buttons only — the 4 most-used actions one tap away
+    (Stats, Broadcast, Find User, Tickets) + 4 group openers
+    (Content, Users, System, Payment). The other 8 old buttons
+    live on the group sub-keyboards (get_admin_group_keyboard)
+    with the SAME labels, so every old tap still routes."""
     return [
-        [Button.text("📊 Stats", resize=True), Button.text("📈 Status", resize=True)],
-        [Button.text("📣 Broadcast", resize=True), Button.text("✉️ Send Message", resize=True)],
-        [Button.text("🎬 Set Sequence", resize=True), Button.text("🖼️ Menu & Banner", resize=True)],
-        [Button.text("🔗 Force Join", resize=True), Button.text("💬 Auto-Replies", resize=True)],
-        [Button.text("👑 Manage Admins", resize=True), Button.text("🔍 Find User", resize=True)],
-        [Button.text("🎨 Anim Theme", resize=True), Button.text("🛠️ Maintenance", resize=True)],
-        [Button.text("💾 Backup", resize=True), Button.text("🔄 Restore", resize=True)],
-        [Button.text("👋 Toggle Welcome", resize=True), Button.text("🧹 Cleanup", resize=True)],
+        [Button.text("📊 Stats", resize=True), Button.text("📣 Broadcast", resize=True)],
+        [Button.text("🔍 Find User", resize=True), Button.text("🎫 Tickets", resize=True)],
+        [Button.text("🎨 Content", resize=True), Button.text("👥 Users", resize=True)],
+        [Button.text("⚙️ System", resize=True), Button.text("💳 Payment", resize=True)],
     ]
+
+
+
+def get_admin_group_keyboard(group: str):
+    """Sub-keyboard for one admin group. Labels are the SAME texts
+    the old 16-button keyboard used, so the existing text handlers
+    in admin.py keep routing them unchanged. Every group ends with
+    a ⬅ Back button that restores the home keyboard. Unknown group
+    falls back to the home keyboard."""
+    if group == "content":
+        return [
+            [Button.text("🖼️ Menu & Banner", resize=True), Button.text("🔘 Buttons", resize=True)],
+            [Button.text("🎬 Set Sequence", resize=True), Button.text("🎨 Anim Theme", resize=True)],
+            [Button.text("⬅ Back", resize=True)],
+        ]
+    if group == "users":
+        return [
+            [Button.text("👑 Manage Admins", resize=True), Button.text("🔗 Force Join", resize=True)],
+            [Button.text("✉️ Send Message", resize=True)],
+            [Button.text("⬅ Back", resize=True)],
+        ]
+    if group == "system":
+        return [
+            [Button.text("📈 Status", resize=True), Button.text("💾 Backup", resize=True)],
+            [Button.text("🔄 Restore", resize=True), Button.text("🛠️ Maintenance", resize=True)],
+            [Button.text("👋 Toggle Welcome", resize=True), Button.text("🧹 Cleanup", resize=True)],
+            [Button.text("💬 Auto-Replies", resize=True)],
+            [Button.text("⬅ Back", resize=True)],
+        ]
+    return get_admin_keyboard()
 
 
 
 def get_admin_inline_hub():
     """Interactive Luxury Glass Command Center inline buttons.
-    Grouped by section, in the same order as the section map in
-    build_admin_home_text(): Analytics, Content, Support, System.
-    Callback data unchanged — every button does exactly what it did."""
+    Mirrors the reply-keyboard home (2026-11-29 easy-to-use
+    rework): 4 most-used actions direct + 4 group openers.
+    Every old callback still routes — the ones that left this
+    hub now live on the group pages in admin_router.py
+    (Content: theme/menu/buttons/create/analytics/preview;
+    Users: find/admins/force-join/send-dm;
+    System: status/backup/restore/maintenance/welcome/cleanup/
+    auto-replies; Payment: status + mark-paid)."""
     return [
-        # 📊 Analytics
+        # 📊 Direct: the most-used actions, one tap from home.
         [
             ibtn("Live Analytics", data=b"adm_refresh_stats", style="primary", icon=PREMIUM_EMOJI["chart"]),
             ibtn("Broadcast Hub", data=b"adm_open_bc", style="success", icon=PREMIUM_EMOJI["megaphone"]),
         ],
         [
-            ibtn("Button Analytics", data=b"adm_open_btn_analytics", icon=PREMIUM_EMOJI["chart"]),
-        ],
-        # 🎨 Content
-        [
-            ibtn("Theme Studio", data=b"adm_open_theme", icon=PREMIUM_EMOJI["palette"]),
-            ibtn("Menu & Banner", data=b"adm_open_mb", icon=PREMIUM_EMOJI["frame"]),
-        ],
-        [
-            ibtn("Manage Buttons", data=b"adm_open_cb", style="primary", icon=PREMIUM_EMOJI["label"]),
-            ibtn("Create Button", data=b"adm_cb_create", style="success", icon=PREMIUM_EMOJI["plus"]),
-        ],
-        # 🎧 Support
-        [
+            ibtn("Find User", data=b"adm_open_find", icon=PREMIUM_EMOJI["magnifier"]),
             ibtn("Tickets", data=b"adm_open_tickets", style="primary", icon=PREMIUM_EMOJI["chat"]),
-            ibtn("Auto-Replies", data=b"adm_open_ar", icon=PREMIUM_EMOJI["chat"]),
+        ],
+        # 🎨👥⚙️💳 Groups: one tap opens the group's page.
+        [
+            ibtn("Content", data=b"adm_open_content", icon=PREMIUM_EMOJI["palette"]),
+            ibtn("Users", data=b"adm_open_users", icon=PREMIUM_EMOJI["people"]),
         ],
         [
-            ibtn("Force Join", data=b"adm_open_fj", icon=PREMIUM_EMOJI["link"]),
-            ibtn("User Preview", data=b"adm_mb_preview", icon=PREMIUM_EMOJI["eye"]),
-        ],
-        # ⚙️ System
-        [
-            ibtn(
-                f"Maintenance: {'ON' if state.maintenance_mode else 'OFF'}",
-                data=b"adm_toggle_maint_inline",
-                style="danger" if state.maintenance_mode else "success",
-                icon=PREMIUM_EMOJI["tools"],
-            ),
+            ibtn("System", data=b"adm_open_system", icon=PREMIUM_EMOJI["tools"]),
+            ibtn("Payment", data=b"adm_open_pay", icon=PREMIUM_EMOJI["check"]),
         ],
     ]
 
@@ -121,10 +141,11 @@ def build_admin_home_text() -> str:
         + admin_section(
             "🧭 CONSOLE",
             [
-                "📊 **Analytics** — Live Analytics · Broadcast Hub · Button Analytics",
-                "🎨 **Content** — Theme · Menu & Banner · Buttons",
-                "🎧 **Support** — Tickets · Auto-Replies · Force Join",
-                "⚙️ **System** — Maintenance · User Preview",
+                "📊 **Direct** — Stats · Broadcast · Find User · Tickets",
+                "🎨 **Content** — Menu & Banner · Buttons · Theme · Welcome",
+                "👥 **Users** — Admins · Force Join · Send Message",
+                "⚙️ **System** — Status · Backup · Restore · Maintenance",
+                "💳 **Payment** — Status · Mark Paid",
             ],
         )
         + "\n\n👇 *Tap any module below, ya neeche wala command deck use karo:*"
@@ -669,7 +690,14 @@ async def user_support_cb(event):
                         style="danger",
                         icon=PREMIUM_EMOJI["lock"],
                     )
-                ]
+                ],
+                [
+                    ibtn(
+                        "🏠 Menu",
+                        data=b"usr_menu",
+                        icon=PREMIUM_EMOJI["home"],
+                    )
+                ],
             ],
         )
     except (UserIsBlockedError, PeerIdInvalidError):
@@ -712,10 +740,39 @@ async def user_end_support_cb(event):
             f"{ui_header('SESSION TERMINATED', 'VIP CONCIERGE DESK')}\n\n"
             "🔒 **Your support chat session has been closed.**\n"
             f"{ticket_line}"
-            "👉 *Just send a message here anytime to reconnect.*"
+            "👉 *Just send a message here anytime to reconnect.*",
+            buttons=[
+                [
+                    ibtn(
+                        "🏠 Menu",
+                        data=b"usr_menu",
+                        icon=PREMIUM_EMOJI["home"],
+                    )
+                ]
+            ],
         )
     except Exception:
         pass
+
+
+
+@core.client.on(events.CallbackQuery(pattern=b"^usr_menu$"))
+async def user_menu_cb(event):
+    """🏠 Menu: the way back out of support chat (or any screen
+    that offers it) — close the open support ticket if there is
+    one, then show the main user menu. Never opens a ticket."""
+    if event.sender_id in state.banned_users:
+        return await event.answer("🚫 Access Revoked.", alert=True)
+    ticket = await run_db(get_open_ticket, event.sender_id)
+    if ticket:
+        await run_db(close_ticket, ticket["id"])
+    state.user_chat_state[event.sender_id] = False
+    await event.answer()
+    try:
+        await event.delete()
+    except Exception:
+        pass
+    await send_user_menu(event.sender_id)
 
 
 

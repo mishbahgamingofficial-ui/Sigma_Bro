@@ -12,19 +12,27 @@ from emojis import PREMIUM_EMOJI, ibtn
 
 # Bare labels (typed) + emoji-prefixed labels (tapped on the reply
 # keyboard, which now carries a Unicode emoji per button). Both must
-# stay in sync with get_admin_keyboard() / send_user_menu().
+# stay in sync with get_admin_keyboard() / get_admin_group_keyboard().
+# The home keyboard (2026-11-29 easy-to-use rework) shows only 8
+# buttons — Stats, Broadcast, Find User, Tickets, Content, Users,
+# System, Payment — the other 8 old labels live on the Content /
+# Users / System sub-keyboards, so every old label stays routable.
 ADMIN_KB_LABELS = {
     "stats", "status", "broadcast", "send message",
     "set sequence", "menu & banner",
     "force join", "auto-replies", "manage admins", "toggle welcome",
     "backup", "restore", "cleanup", "find user", "maintenance",
     "anim theme", "panel", "menu", "admin",
+    "tickets", "content", "users", "system", "payment", "back",
+    "buttons",
     "📊 stats", "📈 status", "📣 broadcast", "✉️ send message",
     "🎬 set sequence", "🖼️ menu & banner",
     "🔗 force join", "💬 auto-replies", "👑 manage admins",
     "👋 toggle welcome",
     "💾 backup", "🔄 restore", "🧹 cleanup", "🔍 find user",
     "🛠️ maintenance", "🎨 anim theme",
+    "🎫 tickets", "🎨 content", "👥 users", "⚙️ system",
+    "💳 payment", "⬅ back", "🔘 buttons",
 }
 
 
