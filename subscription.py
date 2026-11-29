@@ -6,13 +6,33 @@ is due 2026-12-29 — Mishbah 29 Nov 13:59 IST: "Abhi nahe 29 dec ko hi
 bhejna" (do NOT send the first reminder now). Every paid month moves
 the due date 30 days forward from the later of (old due date, today).
 
-Payer: Telegram user 8669862297 (CONFIRMED by Mishbah 29 Nov 13:50 IST
-— single payer; the other external admin 6097181868 does NOT pay, and
-Mishbah himself 8455891912 is NOT the payer). The payer ID is still
-configurable via env SUBSCRIPTION_PAYER_ID so it can change without a
-code edit. Do NOT send payment reminders to 7132153590 (that ID was
-never confirmed as the payer) and do NOT send them to both external
+Payer: Telegram user 9123256058 (updated by Mishbah 29 Nov 14:33 IST —
+replaces 8669862297; single payer; the other external admin 6097181868
+does NOT pay, and Mishbah himself 8455891912 is NOT the payer). The payer
+ID is still configurable via env SUBSCRIPTION_PAYER_ID so it can change
+without a code edit. Do NOT send payment reminders to 7132153590 (that ID
+was never confirmed as the payer) and do NOT send them to both external
 admins.
+
+Sigma's real name is LAXMAN KUMAR (confirmed by Mishbah 29 Nov
+14:26 IST). FamApp receipt emails show the sender as "LAXMAN KUMAR"
+(sometimes a UPI ID instead of a name — matching accepts the name,
+or a configured UPI handle via SUBSCRIPTION_PAYER_UPI).
+
+AUTO-CONFIRM (29 Nov 14:27 IST, Mishbah's redirect — "Utr wala ab
+ku chahiye mil gaya na upi id details"): the payer does NOT submit
+a UTR in the bot. Instead a Gmail checker (separate, outside this
+bot) reads FamApp "You received ₹X" receipt emails and calls
+POST /subscription/confirm with the sender + amount + 12-digit UTR
+from the mail. match_famapp_receipt() is the matching rule:
+sender must be LAXMAN KUMAR, amount exactly ₹300/600/900, UTR
+exactly 12 digits, date on/after cycle start 2026-11-29.
+CAUTION — the ₹1000 from LAXMAN KUMAR on 28 Nov 2026 (UTR
+789204033688) arrived BEFORE the cycle started, so it is NOT a
+subscription payment (amount is not 300/600/900 and the date is
+before 2026-11-29); the matcher rejects it on both counts.
+The ₹300 from 9973109786@axl on 28 Nov 2026 is NOT Sigma either
+(Mishbah 29 Nov 14:25 IST) — wrong sender, rejected.
 
 Copies: every reminder / month-choice / QR also goes to Mishbah
 (8455891912) as a clearly labelled preview copy ("[COPY — payer ko
@@ -21,7 +41,7 @@ Mishbah to pay. /paid, /substatus and /subremind are Mishbah-only
 (they live in admin_slash.py, behind @admin_only). /subdemo is also
 Mishbah-only: it sends a DEMO month-choice + sample Rs 300 QR ONLY
 to Mishbah (8455891912) so he can see how it looks — the payer
-(8669862297) gets NOTHING from /subdemo.
+(9123256058) gets NOTHING from /subdemo.
 
 Telegram limits, stated honestly in code and to the user:
 - A bot CANNOT bypass mute: if the payer muted the bot, no
@@ -55,10 +75,16 @@ PRICE_PER_MONTH = int(os.environ.get("SUBSCRIPTION_PRICE_PER_MONTH", "300"))
 UPI_ID = os.environ.get("SUBSCRIPTION_UPI_ID", "mishbahahmad09@fam")
 PAYEE_NAME = os.environ.get("SUBSCRIPTION_PAYEE_NAME", "Mishbah Ahmad")
 OWNER_ID = int(os.environ.get("SUBSCRIPTION_OWNER_ID", "8455891912"))
-# TODO (confirmed 29 Nov 13:50 IST): payer is 8669862297 (Sigma).
+# Payer is 9123256058 (updated 29 Nov 14:33 IST, replaces 8669862297).
 # If Sigma ever changes Telegram account, set SUBSCRIPTION_PAYER_ID
 # in Render env vars — no code change needed.
-DEFAULT_PAYER_ID = int(os.environ.get("SUBSCRIPTION_PAYER_ID", "8669862297"))
+DEFAULT_PAYER_ID = int(os.environ.get("SUBSCRIPTION_PAYER_ID", "9123256058"))
+# Sigma's real name (confirmed by Mishbah 29 Nov 14:26 IST) — the
+# sender shown on FamApp receipt emails. A UPI handle may be set
+# via SUBSCRIPTION_PAYER_UPI if his mails ever show that instead
+# of the name; empty means name-only matching.
+PAYER_NAME = os.environ.get("SUBSCRIPTION_PAYER_NAME", "LAXMAN KUMAR")
+PAYER_UPI = os.environ.get("SUBSCRIPTION_PAYER_UPI", "").strip()
 CYCLE_DAYS = 30
 GRACE_DAYS = 2
 CYCLE_START = "2026-11-29"  # cycle starts this day
@@ -88,6 +114,13 @@ DEFAULT_SUBSCRIPTION = {
     "status": "active",  # active | overdue | suspended
     "last_reminder_date": "",
     "last_reminder_kind": "",
+    # Pending UTR (29 Nov 2026): payer tapped "I Paid" and sent a
+    # 12-digit UTR; Mishbah Approve/Reject karne tak pending rehta
+    # hai. Approve -> mark_paid + UTR seen-store me; Reject -> clear.
+    "pending_utr": "",
+    "pending_amount": 0,
+    "pending_months": 0,
+    "pending_at": "",
 }
 
 
@@ -96,7 +129,7 @@ DEFAULT_SUBSCRIPTION = {
 # ------------------------------------------------------------------
 def resolve_payer_id() -> int:
     """Single payer ID. Env override wins; otherwise the confirmed
-    default (8669862297). Never falls back to another admin ID."""
+    default (9123256058). Never falls back to another admin ID."""
     try:
         return int(os.environ.get("SUBSCRIPTION_PAYER_ID", "") or DEFAULT_PAYER_ID)
     except ValueError:
@@ -109,6 +142,57 @@ def amount_for_months(months: int) -> int:
     if months < 1:
         raise ValueError("months must be >= 1")
     return PRICE_PER_MONTH * months
+
+
+def validate_utr(utr) -> bool:
+    """A UPI UTR is exactly 12 digits (leading/trailing spaces ok)."""
+    if utr is None:
+        return False
+    text = str(utr).strip()
+    return len(text) == 12 and text.isdigit()
+
+
+def match_famapp_receipt(sender, amount, utr, receipt_date) -> tuple | None:
+    """Match a FamApp receipt email against the subscription rule.
+
+    sender: the "from ..." name/UPI shown in the mail body.
+    amount: rupees received. utr: the 12-digit UTR from the mail.
+    receipt_date: "YYYY-MM-DD" string or a date (mail date).
+    Returns (months, amount) on a match, else None. Pure function.
+
+    Rules: sender must contain "LAXMAN KUMAR" (case-insensitive)
+    or the configured PAYER_UPI handle; amount must be exactly
+    Rs 300/600/900 (1/2/3 months); UTR exactly 12 digits; date on
+    or after cycle start 2026-11-29 (so the pre-cycle Rs 1000 from
+    LAXMAN KUMAR on 28 Nov 2026 is rejected, as is any Rs 300 from
+    a different sender such as 9973109786@axl)."""
+    if sender is None or amount is None or receipt_date is None:
+        return None
+    name = str(sender).strip().lower()
+    name_ok = bool(name) and PAYER_NAME.lower() in name
+    if not name_ok and PAYER_UPI:
+        name_ok = PAYER_UPI.lower() in name
+    if not name_ok:
+        return None
+    try:
+        amount = int(amount)
+    except (TypeError, ValueError):
+        return None
+    if amount not in {PRICE_PER_MONTH * m for m in (1, 2, 3)}:
+        return None
+    if not validate_utr(utr):
+        return None
+    if isinstance(receipt_date, str):
+        try:
+            receipt_date = _parse_date(receipt_date.strip()[:10])
+        except (ValueError, TypeError):
+            return None
+    try:
+        if receipt_date < _parse_date(CYCLE_START):
+            return None
+    except (TypeError, AttributeError):
+        return None
+    return (amount // PRICE_PER_MONTH, amount)
 
 
 def upi_string(amount: int) -> str:
@@ -233,7 +317,141 @@ def mark_paid(sub: dict, months: int, today: date | None = None) -> dict:
     sub["status"] = "active"
     sub["last_reminder_date"] = ""
     sub["last_reminder_kind"] = ""
+    # A payment also settles any pending UTR review.
+    sub["pending_utr"] = ""
+    sub["pending_amount"] = 0
+    sub["pending_months"] = 0
+    sub["pending_at"] = ""
     return sub
+
+
+def set_pending_utr(sub: dict, utr: str, amount: int, months: int,
+                    today: date | None = None) -> dict:
+    """Store a payer-submitted UTR as pending review. Pure (no DB)."""
+    today = today or _today_ist()
+    if not validate_utr(utr):
+        raise ValueError("UTR must be exactly 12 digits.")
+    sub["pending_utr"] = str(utr).strip()
+    sub["pending_amount"] = int(amount)
+    sub["pending_months"] = int(months)
+    sub["pending_at"] = today.isoformat()
+    return sub
+
+
+def clear_pending_utr(sub: dict) -> dict:
+    """Drop the pending UTR review. Pure (no DB)."""
+    sub["pending_utr"] = ""
+    sub["pending_amount"] = 0
+    sub["pending_months"] = 0
+    sub["pending_at"] = ""
+    return sub
+
+
+def approve_pending_utr(sub: dict, utr: str, today: date | None = None) -> dict:
+    """Approve the pending UTR: marks paid exactly like /paid
+    (due date advances 30 days/month, suspension cleared) and
+    clears the pending review. Returns {"ok": True, "next_due",
+    "months", "amount"} or {"ok": False, "error": ...}. Pure (no
+    DB writes — the caller saves + records the UTR)."""
+    today = today or _today_ist()
+    pending = str(sub.get("pending_utr") or "")
+    if not pending or pending != str(utr).strip():
+        return {"ok": False, "error": "Ye UTR ab pending nahi hai."}
+    months = int(sub.get("pending_months") or 0)
+    amount = int(sub.get("pending_amount") or 0)
+    if months < 1 or amount != amount_for_months(months):
+        return {"ok": False, "error": "Pending payment ka amount galat hai."}
+    mark_paid(sub, months, today)
+    return {"ok": True, "next_due": sub["due_date"], "months": months,
+            "amount": amount}
+
+
+def reject_pending_utr(sub: dict, utr: str) -> dict:
+    """Reject the pending UTR: clears it WITHOUT moving the due
+    date. Returns {"ok": True} or {"ok": False, "error": ...}."""
+    pending = str(sub.get("pending_utr") or "")
+    if not pending or pending != str(utr).strip():
+        return {"ok": False, "error": "Ye UTR ab pending nahi hai."}
+    clear_pending_utr(sub)
+    return {"ok": True}
+
+
+# ------------------------------------------------------------------
+# Seen UTRs + payment confirmation (sync — run via run_db, like
+# _submit_uid_once in dashboard.py). The UTR comes from the FamApp
+# receipt EMAIL, never from the payer typing in the bot.
+# ------------------------------------------------------------------
+def is_utr_used(utr: str) -> bool:
+    """True if this UTR already confirmed a payment (anti-replay)."""
+    from db import get_connection
+
+    with get_connection() as conn:
+        cur = conn.cursor()
+        cur.execute("SELECT 1 FROM subscription_utrs WHERE utr = ?", (str(utr).strip(),))
+        return cur.fetchone() is not None
+
+
+def record_utr(utr: str, amount: int, months: int, sender: str) -> None:
+    """Record a used UTR. Raises on a duplicate (utr is the PK)."""
+    from db import get_connection
+
+    with get_connection() as conn:
+        conn.execute(
+            "INSERT INTO subscription_utrs (utr, amount, months, sender, used_at) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (
+                str(utr).strip(),
+                int(amount),
+                int(months),
+                str(sender or "")[:120],
+                datetime.now(config.IST).strftime("%Y-%m-%d %H:%M:%S"),
+            ),
+        )
+
+
+def confirm_payment_sync(months, utr, amount, sender, today: date | None = None) -> dict:
+    """Confirm a payment from a FamApp receipt (the Gmail checker's
+    path, via POST /subscription/confirm). Validates months/amount/
+    UTR, rejects a UTR that already confirmed a payment, then marks
+    paid exactly like /paid does. Returns {"ok": True, "next_due",
+    "months", "amount"} or {"ok": False, "error": ...}. Never raises."""
+    today = today or _today_ist()
+    try:
+        months = int(months)
+        amount = int(amount)
+    except (TypeError, ValueError):
+        return {"ok": False, "error": "months/amount must be numbers."}
+    if months < 1 or months > 3:
+        return {"ok": False, "error": "months must be 1, 2 or 3."}
+    if amount != amount_for_months(months):
+        return {"ok": False, "error": "amount does not match months."}
+    if not validate_utr(utr):
+        return {"ok": False, "error": "UTR must be exactly 12 digits."}
+    try:
+        if is_utr_used(utr):
+            return {"ok": False, "error": "UTR already used."}
+    except Exception as exc:
+        config.logger.error(f"Subscription UTR lookup failed: {exc}")
+        return {"ok": False, "error": "UTR check failed, try again."}
+    sub = get_subscription()
+    mark_paid(sub, months, today)
+    try:
+        save_subscription(sub)
+    except Exception as exc:
+        config.logger.error(f"Subscription save after confirm failed: {exc}")
+        return {"ok": False, "error": "Could not save payment, try again."}
+    try:
+        record_utr(utr, amount, months, sender)
+    except Exception as exc:
+        # Payment is already applied + saved; a failed UTR record only
+        # loses the replay-guard for this one UTR — log, do not fail.
+        config.logger.error(f"Subscription UTR record failed: {exc}")
+    return {
+        "ok": True,
+        "next_due": sub["due_date"],
+        "months": months,
+        "amount": amount,
+    }
 
 
 def reminder_kind(sub: dict, today: date | None = None) -> str | None:
@@ -317,7 +535,7 @@ def build_status_text(sub: dict, today: date | None = None) -> str:
         if delta > 0
         else ("aaj due hai" if delta == 0 else f"{-delta} din overdue")
     )
-    return (
+    base = (
         "💳 **Subscription Status**\n\n"
         f"Payer ID: `{sub['payer_id']}`\n"
         f"Owner (Mishbah): `{OWNER_ID}`\n"
@@ -329,6 +547,14 @@ def build_status_text(sub: dict, today: date | None = None) -> str:
         f"Status: **{status.upper()}**\n"
         f"UPI ID: `{UPI_ID}`"
     )
+    if sub.get("pending_utr"):
+        return base + (
+            f"\n\n⏳ **Pending UTR review:** `{sub['pending_utr']}` — "
+            f"₹{sub.get('pending_amount') or 0} "
+            f"({sub.get('pending_months') or 0} month) — "
+            "Mishbah Approve/Reject karega."
+        )
+    return base
 
 
 # ------------------------------------------------------------------
@@ -346,8 +572,9 @@ def save_subscription(sub: dict | None = None) -> None:
         conn.execute(
             "INSERT OR REPLACE INTO subscription "
             "(id, payer_id, due_date, cycle_start, last_paid_date, "
-            "months_paid, status, last_reminder_date, last_reminder_kind) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "months_paid, status, last_reminder_date, last_reminder_kind, "
+            "pending_utr, pending_amount, pending_months, pending_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 1,
                 int(sub["payer_id"]),
@@ -358,6 +585,10 @@ def save_subscription(sub: dict | None = None) -> None:
                 sub.get("status") or "active",
                 sub.get("last_reminder_date") or "",
                 sub.get("last_reminder_kind") or "",
+                str(sub.get("pending_utr") or ""),
+                int(sub.get("pending_amount") or 0),
+                int(sub.get("pending_months") or 0),
+                str(sub.get("pending_at") or ""),
             ),
         )
 
@@ -366,11 +597,18 @@ def load_subscription_row(conn) -> None:
     """Read the subscription row into state.subscription. Called from
     db.load_from_db(); tolerates a missing table (pre-migration DB)."""
     try:
+        from db import table_columns
+
         cur = conn.cursor()
+        _cols = table_columns(conn, "subscription")
+        _has_pending = {"pending_utr", "pending_amount",
+                        "pending_months", "pending_at"} <= _cols
         cur.execute(
             "SELECT payer_id, due_date, cycle_start, last_paid_date, "
             "months_paid, status, last_reminder_date, last_reminder_kind "
-            "FROM subscription WHERE id = 1"
+            + (", pending_utr, pending_amount, pending_months, pending_at "
+               if _has_pending else "")
+            + "FROM subscription WHERE id = 1"
         )
         row = cur.fetchone()
     except Exception:
@@ -378,7 +616,8 @@ def load_subscription_row(conn) -> None:
     if not row:
         return
     (payer_id, due_date, cycle_start, last_paid, months_paid, status,
-     last_rem_date, last_rem_kind) = row
+     last_rem_date, last_rem_kind) = row[:8]
+    _pend = row[8:12] if len(row) >= 12 else ("", 0, 0, "")
     state.subscription = {
         "payer_id": int(payer_id or 0) or resolve_payer_id(),
         "cycle_start": cycle_start or CYCLE_START,
@@ -388,6 +627,10 @@ def load_subscription_row(conn) -> None:
         "status": status or "active",
         "last_reminder_date": last_rem_date or "",
         "last_reminder_kind": last_rem_kind or "",
+        "pending_utr": _pend[0] or "",
+        "pending_amount": int(_pend[1] or 0),
+        "pending_months": int(_pend[2] or 0),
+        "pending_at": _pend[3] or "",
     }
 
 
@@ -418,7 +661,8 @@ async def _try_pin(peer: int, message) -> None:
         )
 
 
-async def _send_qr_photo(peer: int, amount: int, caption: str):
+async def _send_qr_photo(peer: int, amount: int, caption: str,
+                       buttons=None):
     """Send the UPI QR as a photo; fall back to a text message with
     the upi:// link if QR generation or the upload fails. Returns
     the sent message (or None on total failure)."""
@@ -430,17 +674,52 @@ async def _send_qr_photo(peer: int, amount: int, caption: str):
         try:
             bio = io.BytesIO(png)
             bio.name = f"upi-qr-{amount}.png"
-            return await core.client.send_file(peer, bio, caption=caption)
+            return await core.client.send_file(
+                peer, bio, caption=caption, buttons=buttons
+            )
         except Exception as exc:
             config.logger.warning(f"Subscription QR send failed: {exc}")
     # Fallback: never crash, never leave the payer without a way to pay.
     try:
         return await send_premium(
-            peer, f"{caption}\n\n🔗 UPI link: `{upi}`"
+            peer, f"{caption}\n\n🔗 UPI link: `{upi}`", buttons=buttons
         )
     except Exception as exc:
         config.logger.error(f"Subscription fallback send failed: {exc}")
         return None
+
+
+# Transient (in-memory only) UTR flow state. The pending UTR itself
+# lives in the subscription DB row once submitted; these dicts only
+# remember which QR the payer last got (months/amount) and whether
+# we are waiting for their UTR text. A restart clears them — the
+# payer just taps "I Paid" again.
+_last_qr: dict[int, dict] = {}
+_awaiting_utr: dict[int, dict] = {}
+
+
+def paid_button() -> list:
+    """'I Paid' button under a payer QR photo."""
+    from emojis import PREMIUM_EMOJI, ibtn
+
+    # Every ibtn() call site must carry a literal icon=PREMIUM_EMOJI[...]
+    # (repo style test counts call sites vs icon= occurrences).
+    return [[ibtn("✅ Maine Payment Kar Diya", data=b"sub_paid",
+                  style="success", icon=PREMIUM_EMOJI["check"])]]
+
+
+def utr_review_buttons(utr: str) -> list:
+    """Approve / Reject buttons on the UTR review sent to Mishbah."""
+    from emojis import PREMIUM_EMOJI, ibtn
+
+    # Every ibtn() call site must carry a literal icon=PREMIUM_EMOJI[...]
+    # (repo style test counts call sites vs icon= occurrences).
+    return [[
+        ibtn("✅ Approve", data=f"sub_utr_ok:{utr}".encode(),
+             style="success", icon=PREMIUM_EMOJI["check"]),
+        ibtn("❌ Reject", data=f"sub_utr_no:{utr}".encode(),
+             style="danger", icon=PREMIUM_EMOJI["cross"]),
+    ]]
 
 
 async def send_month_choice(payer_id: int | None = None) -> bool:
@@ -474,7 +753,7 @@ def build_demo_text() -> str:
     return (
         DEMO_PREFIX
         + build_month_choice_text()
-        + "\n\n_(Demo hai — payer (8669862297) ko kuch nahi bheja gaya. "
+        + "\n\n_(Demo hai — payer (9123256058) ko kuch nahi bheja gaya. "
         "Asli reminder pehli baar 26 Dec 2026 ko jayega.)_"
     )
 
@@ -521,9 +800,15 @@ async def send_subscription_reminder(today: date | None = None) -> bool:
     sent_to_payer = False
     for peer, is_copy in _recipients(sub):
         body = (COPY_PREFIX + text + COPY_NOTE) if is_copy else text
-        msg = await _send_qr_photo(peer, amount, body)
+        # The payer's QR carries the "I Paid" button; copies don't.
+        buttons = None if is_copy else paid_button()
+        msg = await _send_qr_photo(peer, amount, body, buttons=buttons)
         if msg is not None and not is_copy:
             sent_to_payer = True
+            _last_qr[peer] = {
+                "months": max(1, months_overdue(sub, today)),
+                "amount": amount,
+            }
             await _try_pin(peer, msg)  # group-only; DM failure is fine
     if sent_to_payer:
         sub["last_reminder_date"] = today.isoformat()
@@ -553,14 +838,158 @@ async def subscription_pay_cb(event):
         f"💳 **Payment — {months} month{'s' if months > 1 else ''} — ₹{amount}**\n\n"
         f"Ye QR scan karke ₹{amount} pay karo.\n"
         f"UPI ID: `{UPI_ID}` ({PAYEE_NAME})\n\n"
-        "Payment karne ke baad Mishbah ko screenshot bhej do — "
-        "wo /paid se confirm karega aur due date aage badha dega."
+        "Payment karne ke baad neeche **'Maine Payment Kar Diya'** "
+        "dabao aur apna 12-digit UTR bhejo — Mishbah confirm karega "
+        "aur due date aage badh jayegi. (FamApp ki receipt mail se "
+        "payment auto-confirm bhi ho sakta hai.)"
     )
-    msg = await _send_qr_photo(sender, amount, caption)
+    _last_qr[sender] = {"months": months, "amount": amount}
+    msg = await _send_qr_photo(sender, amount, caption,
+                               buttons=paid_button())
     if msg is not None and sender != OWNER_ID:
         # Labelled copy for Mishbah (he is not the payer).
         copy_caption = COPY_PREFIX + caption + COPY_NOTE
         await _send_qr_photo(OWNER_ID, amount, copy_caption)
+
+
+@core.client.on(events.CallbackQuery(pattern=rb"^sub_paid$"))
+async def subscription_paid_cb(event):
+    """Payer tapped 'Maine Payment Kar Diya': ask for the 12-digit
+    UTR. Only the payer or an admin may tap."""
+    from emojis import send_premium
+
+    sender = event.sender_id
+    sub = get_subscription()
+    if sender != int(sub["payer_id"]) and sender not in state.ADMIN_IDS:
+        return await event.answer(
+            "Sirf payer ye button use kar sakta hai.", alert=True
+        )
+    last = _last_qr.get(sender) or {}
+    months = int(last.get("months") or max(1, months_overdue(sub)))
+    amount = int(last.get("amount") or amount_for_months(months))
+    _awaiting_utr[sender] = {"months": months, "amount": amount}
+    await event.answer()
+    await send_premium(
+        sender,
+        f"✅ **Payment kar diya — ab UTR bhejo.**\n\n"
+        f"Amount: **₹{amount}** ({months} month"
+        f"{'s' if months > 1 else ''})\n\n"
+        "Apna **12-digit UTR** number yahan type karke bhejo — "
+        "wo UPI/FamApp receipt me hota hai.\n\n"
+        "Mishbah confirm karte hi due date aage badh jayegi.",
+    )
+
+
+@core.client.on(events.NewMessage(
+    incoming=True,
+    func=lambda e: e.is_private and e.sender_id in _awaiting_utr,
+))
+async def subscription_utr_message(event):
+    """Payer's reply while we wait for their UTR. Registered before
+    chat.seamless_chat_handler (import order), and raises
+    StopPropagation so the UTR never opens a support ticket."""
+    from db import run_db
+    from emojis import send_premium
+
+    sender = event.sender_id
+    text = (event.raw_text or "").strip()
+    # A command while waiting is not a UTR — let other handlers run.
+    if text.startswith("/"):
+        _awaiting_utr.pop(sender, None)
+        return
+    awaiting = _awaiting_utr.get(sender) or {}
+    if not validate_utr(text):
+        await send_premium(
+            sender,
+            "❌ **UTR galat hai.**\n\n"
+            "UTR exactly **12 digits** ka hota hai (sirf numbers) — "
+            "apni UPI/FamApp receipt se copy karke dobara bhejo.",
+        )
+        raise events.StopPropagation
+    _awaiting_utr.pop(sender, None)
+    sub = get_subscription()
+    set_pending_utr(
+        sub, text, int(awaiting.get("amount") or 0),
+        int(awaiting.get("months") or 1),
+    )
+    await run_db(save_subscription, dict(sub))
+    await send_premium(
+        sender,
+        f"✅ **UTR mil gaya: `{text}`**\n\n"
+        f"Amount: **₹{sub['pending_amount']}** "
+        f"({sub['pending_months']} month"
+        f"{'s' if sub['pending_months'] > 1 else ''})\n\n"
+        "Mishbah confirm karte hi due date aage badh jayegi.",
+    )
+    review = (
+        "💳 **Payment UTR — Approve karo?**\n\n"
+        f"Payer ID: `{sender}`\n"
+        f"UTR: `{text}`\n"
+        f"Amount: **₹{sub['pending_amount']}** "
+        f"({sub['pending_months']} month"
+        f"{'s' if sub['pending_months'] > 1 else ''})\n"
+        f"Due date abhi: **{sub['due_date']}**\n\n"
+        "Approve = payment confirm, due date aage badhegi.\n"
+        "Reject = UTR galat, payer dobara bhejega."
+    )
+    await send_premium(OWNER_ID, review, buttons=utr_review_buttons(text))
+    raise events.StopPropagation
+
+
+@core.client.on(events.CallbackQuery(pattern=rb"^sub_utr_(ok|no):(\d{12})$"))
+async def subscription_utr_review_cb(event):
+    """Mishbah-only Approve / Reject on a pending UTR. Anyone else
+    tapping gets an alert and nothing happens."""
+    from db import run_db
+    from emojis import send_premium
+
+    if event.sender_id != OWNER_ID:
+        return await event.answer(
+            "Sirf Mishbah approve/reject kar sakta hai.", alert=True
+        )
+    action = event.pattern_match.group(1).decode()
+    utr = event.pattern_match.group(2).decode()
+    sub = get_subscription()
+    if action == "ok":
+        result = approve_pending_utr(sub, utr)
+        if not result.get("ok"):
+            return await event.answer(result["error"], alert=True)
+        await run_db(save_subscription, dict(sub))
+        try:
+            record_utr(utr, result["amount"], result["months"], PAYER_NAME)
+        except Exception as exc:
+            # Payment is applied + saved; a failed UTR record only
+            # loses the replay-guard for this one UTR.
+            config.logger.error(f"Subscription UTR record failed: {exc}")
+        await event.answer("✅ Approved.")
+        payer_text = (
+            f"✅ **Payment confirmed — {result['months']} month"
+            f"{'s' if result['months'] > 1 else ''} "
+            f"(₹{result['amount']}).**\n\n"
+            f"Next due date: **{result['next_due']}**"
+        )
+        await send_premium(int(sub["payer_id"]), payer_text)
+        await send_premium(
+            OWNER_ID,
+            "✅ **UTR approved.**\n\n" + payer_text,
+        )
+    else:
+        result = reject_pending_utr(sub, utr)
+        if not result.get("ok"):
+            return await event.answer(result["error"], alert=True)
+        await run_db(save_subscription, dict(sub))
+        await event.answer("❌ Rejected.")
+        await send_premium(
+            int(sub["payer_id"]),
+            "❌ **UTR match nahi hua.**\n\n"
+            "Payment ka UTR dobara check karke bhejo — receipt se "
+            "12-digit UTR copy karo.",
+        )
+        await send_premium(
+            OWNER_ID,
+            f"❌ **UTR rejected:** `{utr}` — payer ko dobara bhejne "
+            "ko bola gaya hai.",
+        )
 
 
 async def subscription_daily_check():
