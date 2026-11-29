@@ -4,6 +4,7 @@ start/referral/VIP, user keyboard handlers, auto backup (split from bot.py)."""
 import config
 import core
 import state
+import subscription
 from datetime import datetime
 from telethon import Button
 from telethon import events
@@ -478,6 +479,11 @@ async def start(event):
             "⏳ *Please check back in a few minutes!*"
         )
 
+    # Subscription suspended (2026-11-29): payment overdue past the
+    # 2-day grace — non-admins get the short notice, admins pass.
+    if subscription.is_suspended_for(event.sender_id):
+        return await reply_premium(event, subscription.SUSPENDED_NOTICE)
+
     ref_id = 0
     arg_match = event.pattern_match.group(2)
     if arg_match and arg_match.startswith("ref_"):
@@ -720,6 +726,11 @@ async def custom_button_tap(event):
     only — no URL, no web app, no forwarding anywhere."""
     if event.sender_id in state.banned_users:
         return await event.answer("🚫 Access Revoked.", alert=True)
+    # Subscription suspended (2026-11-29): non-admin taps are gated.
+    if subscription.is_suspended_for(event.sender_id):
+        return await event.answer(
+            "🔧 Bot maintenance — payment pending.", alert=True
+        )
     try:
         btn_id = int(event.pattern_match.group(1))
     except (ValueError, TypeError):

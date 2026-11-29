@@ -2,6 +2,7 @@
 
 import core
 import state
+import subscription
 from telethon import events
 from telethon.errors import UserIsBlockedError
 from telethon.tl.types import InputPeerUser
@@ -35,6 +36,17 @@ GREETING_REPLY = (
 @core.client.on(events.NewMessage(incoming=True, func=lambda e: e.is_private))
 async def seamless_chat_handler(event):
     if event.sender_id in state.banned_users or event.sender_id in state.admin_chat_state:
+        return
+
+    # Subscription suspended (2026-11-29): non-admin DMs get the short
+    # notice instead of opening tickets / auto-replies. Admins pass.
+    if subscription.is_suspended_for(event.sender_id):
+        try:
+            from emojis import send_premium as _send_premium
+
+            await _send_premium(event.sender_id, subscription.SUSPENDED_NOTICE)
+        except Exception:
+            pass
         return
 
     text = event.raw_text.strip().lower() if event.raw_text else ""

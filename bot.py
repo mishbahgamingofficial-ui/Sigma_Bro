@@ -21,6 +21,7 @@ import handlers
 import admin
 import admin_router
 import admin_slash
+import subscription  # noqa: F401  (registers the sub_pay_* callback)
 import chat
 import asyncio
 from dashboard import start_web
@@ -52,6 +53,9 @@ async def main():
     await start_web()
     asyncio.create_task(periodic_backup())
     asyncio.create_task(daily_button_analytics_digest())
+    # Subscription reminders (2026-11-29): hourly self-check, at most
+    # one reminder per day (3-day / 1-day / due / daily while overdue).
+    asyncio.create_task(subscription.subscription_daily_check())
     config.logger.info(
         f"ProBot-X v4.0 Luxury Edition (@{state.bot_username_cache}) is online..."
     )
@@ -471,6 +475,28 @@ _IMPORTERS = {
     "ubtn": ["handlers"],
     "ui_divider": ["admin_router"],
     "ui_header": ["handlers"],
+    "advance_due_date": ["subscription"],
+    "amount_due": ["subscription"],
+    "amount_for_months": ["subscription"],
+    "build_month_choice_text": ["subscription"],
+    "build_reminder_text": ["subscription"],
+    "build_status_text": ["subscription"],
+    "get_subscription": ["subscription"],
+    "is_suspended": ["subscription"],
+    "is_suspended_for": ["subscription"],
+    "load_subscription_row": ["subscription"],
+    "make_qr_png": ["subscription"],
+    "mark_paid": ["subscription"],
+    "months_overdue": ["subscription"],
+    "reminder_kind": ["subscription"],
+    "resolve_payer_id": ["subscription"],
+    "save_subscription": ["subscription"],
+    "send_demo_to_owner": ["subscription"],
+    "send_month_choice": ["subscription"],
+    "send_subscription_reminder": ["subscription"],
+    "subscription_daily_check": ["subscription"],
+    "update_status": ["subscription"],
+    "upi_string": ["subscription"],
     "user_tier_label": ["handlers", "admin"],
     "validate_button_colour": ["admin_router"],
 }

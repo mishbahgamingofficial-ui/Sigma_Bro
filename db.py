@@ -86,6 +86,7 @@ MYSQL_TABLES = (
     "users", "messages", "settings", "auto_replies", "admins", "banned",
     "uid_submissions", "custom_buttons", "custom_button_messages",
     "support_tickets", "support_ticket_messages", "button_click_events",
+    "subscription",
 )
 
 
@@ -174,6 +175,18 @@ _MYSQL_DDL = {
         "id BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY, "
         "button_id BIGINT NOT NULL, user_id BIGINT NOT NULL, "
         "user_name TEXT NOT NULL DEFAULT '', clicked_at TEXT NOT NULL) "
+        "DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci"
+    ),
+    # Monthly subscription (2026-11-29): one row (id=1). See subscription.py.
+    "subscription": (
+        "CREATE TABLE IF NOT EXISTS subscription ("
+        "id BIGINT NOT NULL PRIMARY KEY, "
+        "payer_id BIGINT NOT NULL, due_date TEXT NOT NULL, "
+        "cycle_start TEXT NOT NULL, last_paid_date TEXT NOT NULL DEFAULT '', "
+        "months_paid BIGINT NOT NULL DEFAULT 0, "
+        "status TEXT NOT NULL DEFAULT 'active', "
+        "last_reminder_date TEXT NOT NULL DEFAULT '', "
+        "last_reminder_kind TEXT NOT NULL DEFAULT '') "
         "DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci"
     ),
 }
@@ -942,6 +955,17 @@ def init_db():
                     user_name TEXT NOT NULL DEFAULT '',
                     clicked_at TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS subscription (
+                    id INTEGER PRIMARY KEY,
+                    payer_id INTEGER NOT NULL,
+                    due_date TEXT NOT NULL,
+                    cycle_start TEXT NOT NULL,
+                    last_paid_date TEXT NOT NULL DEFAULT '',
+                    months_paid INTEGER NOT NULL DEFAULT 0,
+                    status TEXT NOT NULL DEFAULT 'active',
+                    last_reminder_date TEXT NOT NULL DEFAULT '',
+                    last_reminder_kind TEXT NOT NULL DEFAULT ''
+                );
                 """
             )
         cur = conn.cursor()
@@ -1099,6 +1123,16 @@ def load_from_db():
         cur.execute("SELECT keyword, response FROM auto_replies")
         for kw, resp in cur.fetchall():
             state.auto_replies[kw] = resp
+
+        # Monthly subscription (2026-11-29): one row, id=1. A missing
+        # table/row (pre-migration DB) just leaves the defaults in
+        # subscription.get_subscription().
+        try:
+            from subscription import load_subscription_row
+
+            load_subscription_row(conn)
+        except Exception:
+            pass
 
         _btn_cols = table_columns(conn, "custom_buttons")
         has_name_ents = "name_entities_json" in _btn_cols

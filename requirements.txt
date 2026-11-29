@@ -2,3 +2,5 @@ Telethon==1.45.0
 aiohttp==3.14.5
 python-dotenv==1.2.4
 mysql-connector-python==26.10.0
+qrcode==8.2
+pillow==13.0.0
