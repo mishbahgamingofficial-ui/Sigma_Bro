@@ -824,5 +824,119 @@ class TestUtrMessageHandler(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(9123256058, subscription._awaiting_utr)
 
 
+class TestEasyToUsePaymentFlow(unittest.IsolatedAsyncioTestCase):
+    """Payment flow simplification (2026-11-29): month choice + QR
+    both carry a ⬅ Back row to the main menu, the QR caption is
+    one line of plain instructions, and the admin Payment page
+    shows status + mark-paid buttons (same work as /substatus +
+    /paid, no command typing). Amounts, due dates and payer are
+    unchanged — see TestAmountCalc / TestDueDateAdvance."""
+
+    def test_month_choice_buttons_end_with_back(self):
+        rows = subscription.month_choice_buttons()
+        self.assertEqual(len(rows), 4)
+        datas = [b.type.data for row in rows for b in row]
+        self.assertEqual(datas[:3], [b"sub_pay_1", b"sub_pay_2", b"sub_pay_3"])
+        self.assertEqual(datas[3], b"sub_back_home")
+        self.assertEqual(rows[3][0].text, "⬅ Back")
+
+    def test_paid_button_ends_with_back(self):
+        rows = subscription.paid_button()
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(rows[0][0].type.data, b"sub_paid")
+        self.assertEqual(rows[1][0].type.data, b"sub_back_home")
+        self.assertEqual(rows[1][0].text, "⬅ Back")
+
+    def test_payment_admin_payload(self):
+        import state
+
+        old_sub = state.subscription
+        state.subscription = dict(
+            subscription.DEFAULT_SUBSCRIPTION,
+            due_date="2026-12-29",
+            payer_id=9123256058,
+        )
+        try:
+            text, rows = subscription.build_payment_admin_payload()
+        finally:
+            state.subscription = old_sub
+        self.assertIn("SUBSCRIPTION", text)
+        self.assertIn("2026-12-29", text)
+        self.assertIn("9123256058", text)
+        datas = [b.type.data for row in rows for b in row]
+        self.assertIn(b"adm_pay_1", datas)
+        self.assertIn(b"adm_pay_2", datas)
+        self.assertIn(b"adm_pay_3", datas)
+        self.assertIn(b"adm_open_pay", datas)
+        self.assertIn(b"adm_home", datas)
+
+    async def test_qr_caption_is_one_line_instructions(self):
+        import core
+        import re
+        import state
+
+        old_sub = state.subscription
+        state.subscription = dict(
+            subscription.DEFAULT_SUBSCRIPTION,
+            due_date="2026-12-29",
+            payer_id=9123256058,
+        )
+        captions = []
+
+        class _FakeClient:
+            async def send_file(self, peer, *a, **kw):
+                captions.append(kw.get("caption", ""))
+                return type("M", (), {"id": 7})()
+
+        real_client = core.client
+        core.client = _FakeClient()
+        try:
+            event = type(
+                "E", (), {
+                    "sender_id": 9123256058,
+                    "pattern_match": re.match(rb"^sub_pay_([123])$", b"sub_pay_2"),
+                    "answer": staticmethod(lambda *a, **k: asyncio.sleep(0)),
+                },
+            )()
+            await subscription.subscription_pay_cb(event)
+        finally:
+            core.client = real_client
+            state.subscription = old_sub
+        self.assertTrue(captions)
+        payer_caption = captions[0]
+        self.assertIn("₹600", payer_caption)
+        self.assertIn("QR scan karo", payer_caption)
+        self.assertIn("Maine Payment Kar Diya", payer_caption)
+        self.assertIn("12-digit UTR", payer_caption)
+        self.assertIn("mishbahahmad09@fam", payer_caption)
+
+    async def test_back_home_clears_utr_wait_and_shows_menu(self):
+        import handlers
+
+        subscription._awaiting_utr[9123256058] = {"months": 1, "amount": 300}
+        shown = []
+
+        async def _fake_menu(peer):
+            shown.append(peer)
+
+        old_menu = handlers.send_user_menu
+        handlers.send_user_menu = _fake_menu
+        try:
+            class _FakeEvent:
+                sender_id = 9123256058
+
+                async def answer(self, *a, **k):
+                    return None
+
+                async def delete(self):
+                    return None
+
+            await subscription.subscription_back_home_cb(_FakeEvent())
+        finally:
+            handlers.send_user_menu = old_menu
+        self.assertNotIn(9123256058, subscription._awaiting_utr)
+        self.assertEqual(shown, [9123256058])
+
+
 if __name__ == "__main__":
     unittest.main()

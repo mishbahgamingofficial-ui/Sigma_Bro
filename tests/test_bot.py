@@ -795,20 +795,21 @@ class TestButtonStyleSystem(unittest.TestCase):
         # Reply keyboards cannot carry premium custom emojis or
         # colours in Telegram, so the labels carry a Unicode emoji in
         # the text instead — never the coloured dots (removed 2d96936).
+        # Home keyboard (2026-11-29 easy-to-use rework): 8 buttons
+        # only — the 4 most-used actions + 4 group openers. The other
+        # 8 old labels live on the Content / Users / System
+        # sub-keyboards (get_admin_group_keyboard) with the SAME
+        # texts, so every old tap still routes.
         labels = [
             btn.button.text for row in bot.get_admin_keyboard() for btn in row
         ]
         self.assertEqual(
             labels,
             [
-                "📊 Stats", "📈 Status",
-                "📣 Broadcast", "✉️ Send Message",
-                "🎬 Set Sequence", "🖼️ Menu & Banner",
-                "🔗 Force Join", "💬 Auto-Replies",
-                "👑 Manage Admins", "🔍 Find User",
-                "🎨 Anim Theme", "🛠️ Maintenance",
-                "💾 Backup", "🔄 Restore",
-                "👋 Toggle Welcome", "🧹 Cleanup",
+                "📊 Stats", "📣 Broadcast",
+                "🔍 Find User", "🎫 Tickets",
+                "🎨 Content", "👥 Users",
+                "⚙️ System", "💳 Payment",
             ],
         )
         for label in labels:
@@ -3488,30 +3489,54 @@ class TestAdminDesignSystem(unittest.TestCase):
     # --- Hub: grouped, callbacks unchanged ---
 
     def test_hub_grouping_and_unchanged_callbacks(self):
+        # Home hub (2026-11-29 easy-to-use rework): 8 buttons — the
+        # 4 most-used actions direct + 4 group openers. The callbacks
+        # that left this hub now live on the group pages, so every
+        # old callback is still reachable (asserted below across
+        # hub + group pages, not just the hub).
         hub = bot.get_admin_inline_hub()
         datas = [b.type.data for row in hub for b in row]
         self.assertEqual(
             sorted(datas),
             sorted([
                 b"adm_refresh_stats", b"adm_open_bc",
-                b"adm_open_btn_analytics",
-                b"adm_open_theme", b"adm_open_mb",
-                b"adm_open_cb", b"adm_cb_create",
-                b"adm_open_tickets", b"adm_open_ar",
-                b"adm_open_fj", b"adm_mb_preview",
-                b"adm_toggle_maint_inline",
+                b"adm_open_find", b"adm_open_tickets",
+                b"adm_open_content", b"adm_open_users",
+                b"adm_open_system", b"adm_open_pay",
             ]),
         )
         labels = [[b.text for b in row] for row in hub]
-        # Section order: Analytics, Content, Support, System.
+        # Row order: direct actions first, then group openers.
         self.assertEqual(labels[0], ["Live Analytics", "Broadcast Hub"])
-        self.assertEqual(labels[1], ["Button Analytics"])
-        self.assertEqual(labels[2], ["Theme Studio", "Menu & Banner"])
-        self.assertEqual(labels[3], ["Manage Buttons", "Create Button"])
-        self.assertEqual(labels[4], ["Tickets", "Auto-Replies"])
-        self.assertEqual(labels[5], ["Force Join", "User Preview"])
-        self.assertEqual(len(labels[6]), 1)
-        self.assertTrue(labels[6][0].startswith("Maintenance:"))
+        self.assertEqual(labels[1], ["Find User", "Tickets"])
+        self.assertEqual(labels[2], ["Content", "Users"])
+        self.assertEqual(labels[3], ["System", "Payment"])
+
+    def test_group_pages_keep_every_old_callback(self):
+        # Every callback the old 12-button hub carried must still be
+        # reachable from hub + group pages — layout moved, callbacks
+        # did not.
+        all_datas = set()
+        for rows in (
+            bot.get_admin_inline_hub(),
+            bot.build_content_group_payload()[1],
+            bot.build_users_group_payload()[1],
+            bot.build_system_group_payload()[1],
+            bot.build_payment_admin_payload()[1],
+        ):
+            for row in rows:
+                for b in row:
+                    all_datas.add(b.type.data)
+        for old in (
+            b"adm_refresh_stats", b"adm_open_bc",
+            b"adm_open_btn_analytics",
+            b"adm_open_theme", b"adm_open_mb",
+            b"adm_open_cb", b"adm_cb_create",
+            b"adm_open_tickets", b"adm_open_ar",
+            b"adm_open_fj", b"adm_mb_preview",
+            b"adm_toggle_maint_inline",
+        ):
+            self.assertIn(old, all_datas, old)
 
     def test_home_text_has_live_card_and_section_map(self):
         text = bot.build_admin_home_text()
@@ -3519,7 +3544,7 @@ class TestAdminDesignSystem(unittest.TestCase):
         self.assertIn("**📡 LIVE**", text)
         self.assertIn("Peers —", text)
         self.assertIn("**🧭 CONSOLE**", text)
-        for section in ("Analytics", "Content", "Support", "System"):
+        for section in ("Direct", "Content", "Users", "System", "Payment"):
             self.assertIn(section, text)
         self.assertNoOldBoxes(text, "admin home")
 
@@ -3649,6 +3674,150 @@ class TestAdminDesignSystem(unittest.TestCase):
         ]
         for text in texts:
             self.assertNoOldBoxes(text, "admin payload sweep")
+
+
+class TestAdminEasyToUse(unittest.TestCase):
+    """Admin panel simplification (2026-11-29): 16 top-level buttons
+    grouped into 8 on home + Content / Users / System sub-keyboards.
+    No function lost: every old label still routes, every old
+    callback still lives on hub + group pages, Back returns home."""
+
+    OLD_LABELS = [
+        "📊 Stats", "📈 Status",
+        "📣 Broadcast", "✉️ Send Message",
+        "🎬 Set Sequence", "🖼️ Menu & Banner",
+        "🔗 Force Join", "💬 Auto-Replies",
+        "👑 Manage Admins", "🔍 Find User",
+        "🎨 Anim Theme", "🛠️ Maintenance",
+        "💾 Backup", "🔄 Restore",
+        "👋 Toggle Welcome", "🧹 Cleanup",
+    ]
+
+    def _all_keyboards(self):
+        return {
+            "home": bot.get_admin_keyboard(),
+            "content": bot.get_admin_group_keyboard("content"),
+            "users": bot.get_admin_group_keyboard("users"),
+            "system": bot.get_admin_group_keyboard("system"),
+        }
+
+    def _labels(self, rows):
+        return [btn.button.text for row in rows for btn in row]
+
+    def test_home_keyboard_is_eight_buttons(self):
+        labels = self._labels(bot.get_admin_keyboard())
+        self.assertEqual(len(labels), 8)
+        self.assertEqual(
+            labels,
+            [
+                "📊 Stats", "📣 Broadcast",
+                "🔍 Find User", "🎫 Tickets",
+                "🎨 Content", "👥 Users",
+                "⚙️ System", "💳 Payment",
+            ],
+        )
+
+    def test_every_old_label_still_on_some_keyboard(self):
+        seen = set()
+        for rows in self._all_keyboards().values():
+            seen.update(self._labels(rows))
+        for label in self.OLD_LABELS:
+            self.assertIn(label, seen, label)
+
+    def test_every_group_keyboard_ends_with_back(self):
+        for name in ("content", "users", "system"):
+            rows = bot.get_admin_group_keyboard(name)
+            self.assertEqual(
+                [btn.button.text for btn in rows[-1]], ["⬅ Back"], name
+            )
+
+    def test_unknown_group_falls_back_to_home(self):
+        self.assertEqual(
+            self._labels(bot.get_admin_group_keyboard("nope")),
+            self._labels(bot.get_admin_keyboard()),
+        )
+
+    def test_all_keyboard_labels_dispatch(self):
+        # Same rule as test_keyboard_labels_dispatch, extended to
+        # the group keyboards: every label is in ADMIN_KB_LABELS
+        # and some NewMessage pattern matches the exact tapped text.
+        import re
+
+        src = _read_all_sources()
+        patterns = re.findall(r'''pattern=r"([^"]*)"''', src)
+        for name, rows in self._all_keyboards().items():
+            for label in self._labels(rows):
+                self.assertIn(label.lower(), bot.ADMIN_KB_LABELS, label)
+                matched = any(re.search(p, label) for p in patterns)
+                self.assertTrue(matched, f"{name}: no handler matches {label!r}")
+
+    def test_most_used_actions_one_tap_from_home(self):
+        # Stats, Broadcast, Find User and Tickets stay on home.
+        labels = self._labels(bot.get_admin_keyboard())
+        for label in ("📊 Stats", "📣 Broadcast", "🔍 Find User", "🎫 Tickets"):
+            self.assertIn(label, labels, label)
+
+
+class TestUserMenuButtonReturnsHome(unittest.IsolatedAsyncioTestCase):
+    """🏠 Menu (usr_menu) from support chat: closes the open ticket
+    and shows the main user menu. The user menu itself is untouched
+    (see TestContactSupportMessageButton)."""
+
+    def setUp(self):
+        self._old_db_path = bot.DB_PATH
+        self._tmp_db = os.path.join(
+            tempfile.mkdtemp(prefix="sigma_bro_menu_"), "bot_data.db"
+        )
+        bot.DB_PATH = type(bot.DB_PATH)(self._tmp_db)
+        bot.init_db()
+        bot.custom_buttons.clear()
+        bot.user_chat_state.clear()
+        bot.admin_chat_state.clear()
+
+    def tearDown(self):
+        bot.custom_buttons.clear()
+        bot.user_chat_state.clear()
+        bot.admin_chat_state.clear()
+        bot.DB_PATH = self._old_db_path
+        try:
+            os.remove(self._tmp_db)
+        except OSError:
+            pass
+
+    async def test_menu_button_closes_ticket_and_shows_menu(self):
+        ticket, _ = bot.create_ticket(999)
+        bot.user_chat_state[999] = True
+        shown = []
+
+        async def _fake_menu(peer):
+            shown.append(peer)
+
+        old_menu = bot.send_user_menu
+        bot.send_user_menu = _fake_menu
+        try:
+            ev = _FakeCallbackEvent(b"usr_menu", sender_id=999)
+            await bot.user_menu_cb(ev)
+        finally:
+            bot.send_user_menu = old_menu
+        self.assertEqual(bot.get_ticket(ticket["id"])["status"], "closed")
+        self.assertFalse(bot.user_chat_state.get(999))
+        self.assertEqual(shown, [999])
+
+    async def test_menu_button_without_ticket_still_shows_menu(self):
+        shown = []
+
+        async def _fake_menu(peer):
+            shown.append(peer)
+
+        old_menu = bot.send_user_menu
+        bot.send_user_menu = _fake_menu
+        try:
+            ev = _FakeCallbackEvent(b"usr_menu", sender_id=998)
+            await bot.user_menu_cb(ev)
+        finally:
+            bot.send_user_menu = old_menu
+        self.assertIsNone(bot.get_open_ticket(998))
+        self.assertEqual(shown, [998])
 
 
 def _fake_video_event(caption=""):
@@ -4238,6 +4407,116 @@ class _TempDbTestCase(unittest.IsolatedAsyncioTestCase):
         event.answer = _answer
         await bot.custom_button_tap(event)
         return event
+
+class TestAdminEasyToUseRouter(_TempDbTestCase):
+    """Group-page callbacks route to the same payloads the old
+    keyboard buttons produced."""
+
+    def _edit_text(self, ev):
+        edits = [c for c in ev.calls if c[0] == "edit"]
+        self.assertTrue(edits, ev.calls)
+        return edits[-1][1]
+
+    async def test_open_content_users_system_pages(self):
+        for data, marker in (
+            (b"adm_open_content", "CONTENT"),
+            (b"adm_open_users", "USERS"),
+            (b"adm_open_system", "SYSTEM"),
+        ):
+            ev = await self._drive_router(data)
+            self.assertIn(marker, self._edit_text(ev), data)
+
+    async def test_open_pay_page_and_mark_paid(self):
+        import state
+        import subscription
+
+        old_sub = state.subscription
+        state.subscription = dict(
+            subscription.DEFAULT_SUBSCRIPTION,
+            due_date="2099-01-01",
+            payer_id=9123256058,
+        )
+        try:
+            ev = await self._drive_router(b"adm_open_pay")
+            text = self._edit_text(ev)
+            self.assertIn("SUBSCRIPTION", text)
+            self.assertIn("9123256058", text)
+            self.assertIn("2099-01-01", text)
+            datas = [
+                b.type.data
+                for row in bot.build_payment_admin_payload()[1]
+                for b in row
+            ]
+            self.assertIn(b"adm_pay_1", datas)
+            ev = await self._drive_router(b"adm_pay_1")
+            answers = [c for c in ev.calls if c[0] == "answer"]
+            self.assertTrue(any("1 month paid" in (a[1] or "") for a in answers))
+            self.assertEqual(state.subscription["due_date"], "2099-01-31")
+            self.assertEqual(state.subscription["months_paid"], 1)
+            self.assertIn("SUBSCRIPTION", self._edit_text(ev))
+        finally:
+            state.subscription = old_sub
+
+    async def test_open_find_sets_inspect_state(self):
+        ev = await self._drive_router(b"adm_open_find")
+        self.assertIn("VIP USER INSPECTOR", self._edit_text(ev))
+        self.assertEqual(
+            bot.admin_chat_state[111].get("step"), "inspect_user_id"
+        )
+        bot.admin_chat_state.clear()
+
+    async def test_open_status_shows_diagnostics(self):
+        ev = await self._drive_router(b"adm_open_status")
+        self.assertIn("SYSTEM DIAGNOSTICS", self._edit_text(ev))
+
+    async def test_open_cleanup_purges_blocked(self):
+        bot.tracked_users[9001] = 123
+        bot.user_meta[9001] = {}
+        bot.user_join_dates[9001] = "2026-11-29"
+        bot.blocked_users.add(9001)
+        ev = await self._drive_router(b"adm_open_cleanup")
+        self.assertIn("DATABASE OPTIMIZED", self._edit_text(ev))
+        self.assertNotIn(9001, bot.blocked_users)
+        self.assertNotIn(9001, bot.tracked_users)
+
+    async def test_open_welcome_toggles(self):
+        import state
+
+        old = state.welcome_enabled
+        try:
+            ev = await self._drive_router(b"adm_open_welcome")
+            self.assertEqual(state.welcome_enabled, not old)
+            self.assertIn("SYSTEM", self._edit_text(ev))
+        finally:
+            state.welcome_enabled = old
+
+    async def test_open_backup_sends_file(self):
+        import core
+        import os
+        import tempfile
+
+        tmp = tempfile.mkdtemp(prefix="sigma_bro_backup_test_")
+        old_cwd = os.getcwd()
+        sent = []
+
+        class _FakeClient:
+            async def send_file(self, peer, *a, **kw):
+                sent.append((peer, kw.get("caption", "")))
+                return type("M", (), {"id": 9})()
+
+        old_client = core.client
+        core.client = _FakeClient()
+        os.chdir(tmp)
+        try:
+            ev = await self._drive_router(b"adm_open_backup")
+            self.assertEqual(len(sent), 1)
+            self.assertEqual(sent[0][0], 111)
+            self.assertIn("MASTER BACKUP", sent[0][1])
+            self.assertFalse(os.path.exists(os.path.join(tmp, "backup.json")))
+        finally:
+            core.client = old_client
+            os.chdir(old_cwd)
+
 
 class TestCustomButtonFullMedia(_TempDbTestCase):
     """2026-11-07 live bug (follow-up to the video fix): a generic FILE
@@ -5552,9 +5831,15 @@ class TestButtonAnalytics(_TempDbTestCase):
         self.assertEqual(len(self._events()), 2)
 
     def test_hub_has_button_analytics(self):
+        # Button Analytics left the home hub (2026-11-29 easy-to-use
+        # rework) for the Content group page — same callback, one
+        # tap deeper. The hub's Content opener leads there.
         hub = bot.get_admin_inline_hub()
         datas = [b.type.data for row in hub for b in row]
-        self.assertIn(b"adm_open_btn_analytics", datas)
+        self.assertIn(b"adm_open_content", datas)
+        content = bot.build_content_group_payload()[1]
+        content_datas = [b.type.data for row in content for b in row]
+        self.assertIn(b"adm_open_btn_analytics", content_datas)
 
     async def test_router_opens_analytics_and_detail(self):
         a = self._make_button("A")
