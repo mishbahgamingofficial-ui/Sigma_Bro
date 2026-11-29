@@ -205,6 +205,17 @@ async def paid_cmd(event):
     sub = subscription.get_subscription()
     subscription.mark_paid(sub, months)
     await run_db(subscription.save_subscription, dict(sub))
+    # Either payer paying covers the month — tell BOTH payers the
+    # payment is confirmed (best-effort, never breaks /paid).
+    try:
+        await subscription.notify_payers(
+            f"✅ **Payment confirmed — {months} month"
+            f"{'s' if months > 1 else ''} "
+            f"(₹{subscription.amount_for_months(months)}).**\n\n"
+            f"Next due date: **{sub['due_date']}**"
+        )
+    except Exception:
+        pass
     await reply_premium(
         event,
         f"✅ **Payment received — {months} month{'s' if months > 1 else ''} "
@@ -248,7 +259,7 @@ async def subremind_cmd(event):
 @admin_only
 async def subdemo_cmd(event):
     # DEMO ONLY: month-choice + sample Rs 300 QR to Mishbah alone.
-    # The payer (9123256058) gets NOTHING from this command.
+    # NEITHER payer (9123256058, 7056291013) gets anything from this.
     sent = await subscription.send_demo_to_owner()
     await reply_premium(
         event,

@@ -4441,6 +4441,7 @@ class TestAdminEasyToUseRouter(_TempDbTestCase):
             text = self._edit_text(ev)
             self.assertIn("SUBSCRIPTION", text)
             self.assertIn("9123256058", text)
+            self.assertIn("7056291013", text)
             self.assertIn("2099-01-01", text)
             datas = [
                 b.type.data

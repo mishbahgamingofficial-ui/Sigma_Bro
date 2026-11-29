@@ -6,25 +6,34 @@ is due 2026-12-29 — Mishbah 29 Nov 13:59 IST: "Abhi nahe 29 dec ko hi
 bhejna" (do NOT send the first reminder now). Every paid month moves
 the due date 30 days forward from the later of (old due date, today).
 
-Payer: Telegram user 9123256058 (updated by Mishbah 29 Nov 14:33 IST —
-replaces 8669862297; single payer; the other external admin 6097181868
-does NOT pay, and Mishbah himself 8455891912 is NOT the payer). The payer
-ID is still configurable via env SUBSCRIPTION_PAYER_ID so it can change
-without a code edit. Do NOT send payment reminders to 7132153590 (that ID
-was never confirmed as the payer) and do NOT send them to both external
-admins.
+Payers (TWO, since 29 Nov 15:24 IST — Mishbah: "7056291013 payer
+bana isko bhi"): Telegram users **9123256058 AND 7056291013**.
+Model "dono me se ek" (confirmed 29 Nov 15:24 IST): EITHER one's
+₹300 payment covers the month — NOT ₹300 each. Reminders, month
+choice, QR and the "I Paid" UTR flow go to BOTH payers; a payment
+from either one marks the month paid and both payers + Mishbah are
+notified. The payer list is configurable via env
+SUBSCRIPTION_PAYER_IDS (comma-separated); the old single
+SUBSCRIPTION_PAYER_ID still works as a fallback. 7056291013 is a
+confirmed Telegram ID (Mishbah 29 Nov 15:24 IST). The other
+external admin 6097181868 does NOT pay, and Mishbah himself
+8455891912 is NOT a payer. Do NOT send payment reminders to
+7132153590 (that ID was never confirmed as a payer).
 
 Sigma's real name is LAXMAN KUMAR (confirmed by Mishbah 29 Nov
 14:26 IST). FamApp receipt emails show the sender as "LAXMAN KUMAR"
 (sometimes a UPI ID instead of a name — matching accepts the name,
 or a configured UPI handle via SUBSCRIPTION_PAYER_UPI).
 
-AUTO-CONFIRM (29 Nov 14:27 IST, Mishbah's redirect — "Utr wala ab
-ku chahiye mil gaya na upi id details"): the payer does NOT submit
-a UTR in the bot. Instead a Gmail checker (separate, outside this
-bot) reads FamApp "You received ₹X" receipt emails and calls
-POST /subscription/confirm with the sender + amount + 12-digit UTR
-from the mail. match_famapp_receipt() is the matching rule:
+AUTO-CONFIRM — TWO paths (both live since 29 Nov 14:33 IST,
+Mishbah: "utr hi wala rakhte hai"):
+1. UTR flow in the bot: either payer taps "Maine Payment Kar
+Diya" under the QR, sends the 12-digit UTR, and Mishbah taps
+Approve/Reject once — Approve marks paid like /paid.
+2. Gmail checker (separate, outside this bot): reads FamApp "You
+received ₹X" receipt emails and calls POST /subscription/confirm
+with the sender + amount + 12-digit UTR from the mail.
+match_famapp_receipt() is the matching rule for path 2:
 sender must be LAXMAN KUMAR, amount exactly ₹300/600/900, UTR
 exactly 12 digits, date on/after cycle start 2026-11-29.
 CAUTION — the ₹1000 from LAXMAN KUMAR on 28 Nov 2026 (UTR
@@ -36,12 +45,12 @@ The ₹300 from 9973109786@axl on 28 Nov 2026 is NOT Sigma either
 
 Copies: every reminder / month-choice / QR also goes to Mishbah
 (8455891912) as a clearly labelled preview copy ("[COPY — payer ko
-bheja gaya]") so he can see what the payer got. The copy NEVER asks
+bheja gaya]") so he can see what the payers got. The copy NEVER asks
 Mishbah to pay. /paid, /substatus and /subremind are Mishbah-only
 (they live in admin_slash.py, behind @admin_only). /subdemo is also
 Mishbah-only: it sends a DEMO month-choice + sample Rs 300 QR ONLY
-to Mishbah (8455891912) so he can see how it looks — the payer
-(9123256058) gets NOTHING from /subdemo.
+to Mishbah (8455891912) so he can see how it looks — NEITHER payer
+(9123256058, 7056291013) gets anything from /subdemo.
 
 Telegram limits, stated honestly in code and to the user:
 - A bot CANNOT bypass mute: if the payer muted the bot, no
@@ -75,10 +84,36 @@ PRICE_PER_MONTH = int(os.environ.get("SUBSCRIPTION_PRICE_PER_MONTH", "300"))
 UPI_ID = os.environ.get("SUBSCRIPTION_UPI_ID", "mishbahahmad09@fam")
 PAYEE_NAME = os.environ.get("SUBSCRIPTION_PAYEE_NAME", "Mishbah Ahmad")
 OWNER_ID = int(os.environ.get("SUBSCRIPTION_OWNER_ID", "8455891912"))
-# Payer is 9123256058 (updated 29 Nov 14:33 IST, replaces 8669862297).
-# If Sigma ever changes Telegram account, set SUBSCRIPTION_PAYER_ID
-# in Render env vars — no code change needed.
-DEFAULT_PAYER_ID = int(os.environ.get("SUBSCRIPTION_PAYER_ID", "9123256058"))
+
+
+def _parse_payer_ids(raw) -> list[int]:
+    """Parse a comma-separated payer list ("9123256058,7056291013")
+    into a deduped list of ints, preserving order. Non-numeric
+    parts are ignored."""
+    out: list[int] = []
+    for part in str(raw or "").replace(";", ",").split(","):
+        part = part.strip()
+        if part.isdigit() and int(part) not in out:
+            out.append(int(part))
+    return out
+
+
+# Payers: 9123256058 AND 7056291013 (second added 29 Nov 15:24 IST,
+# confirmed Telegram ID; model "dono me se ek" — either one's
+# payment covers the month). Set SUBSCRIPTION_PAYER_IDS in Render
+# env vars to change the list without a code edit; the old single
+# SUBSCRIPTION_PAYER_ID still works as a fallback (it becomes the
+# whole list). Read live in resolve_payer_ids(), so tests can patch
+# the env; this module-level default is only the import-time value.
+DEFAULT_PAYER_IDS = (
+    _parse_payer_ids(os.environ.get("SUBSCRIPTION_PAYER_IDS", ""))
+    or (
+        [int(os.environ["SUBSCRIPTION_PAYER_ID"])]
+        if os.environ.get("SUBSCRIPTION_PAYER_ID", "").strip().isdigit()
+        else []
+    )
+    or [9123256058, 7056291013]
+)
 # Sigma's real name (confirmed by Mishbah 29 Nov 14:26 IST) — the
 # sender shown on FamApp receipt emails. A UPI handle may be set
 # via SUBSCRIPTION_PAYER_UPI if his mails ever show that instead
@@ -102,38 +137,77 @@ COPY_NOTE = (
 )
 
 DEFAULT_SUBSCRIPTION = {
-    "payer_id": DEFAULT_PAYER_ID,
+    # "payer_id" is kept as the FIRST payer for backwards compat
+    # (old rows / old code read it); "payer_ids" is authoritative.
+    # A stored row WITHOUT payer_ids means "no list saved yet" —
+    # it does NOT fall back to [payer_id] (that would silently drop
+    # the second payer after the multi-payer migration); the
+    # default list applies instead (see get_subscription()).
+    "payer_id": DEFAULT_PAYER_IDS[0],
+    "payer_ids": list(DEFAULT_PAYER_IDS),
     "cycle_start": CYCLE_START,
     # First payment due 2026-12-29, NOT on cycle start day. The hourly
     # daily check only fires 3 days before the due date (2026-12-26),
-    # so nothing is sent to the payer before then. /paid advances it
+    # so nothing is sent to the payers before then. /paid advances it
     # by 30 days per month paid.
     "due_date": FIRST_DUE_DATE,
     "last_paid_date": "",
+    "last_paid_by": 0,  # Telegram ID of the payer who paid last (0 = unknown)
     "months_paid": 0,
     "status": "active",  # active | overdue | suspended
     "last_reminder_date": "",
     "last_reminder_kind": "",
-    # Pending UTR (29 Nov 2026): payer tapped "I Paid" and sent a
+    # Pending UTR (29 Nov 2026): a payer tapped "I Paid" and sent a
     # 12-digit UTR; Mishbah Approve/Reject karne tak pending rehta
     # hai. Approve -> mark_paid + UTR seen-store me; Reject -> clear.
+    # pending_payer_id records WHICH payer sent it.
     "pending_utr": "",
     "pending_amount": 0,
     "pending_months": 0,
     "pending_at": "",
+    "pending_payer_id": 0,
 }
 
 
 # ------------------------------------------------------------------
 # Pure helpers (no Telegram, no DB — unit-tested)
 # ------------------------------------------------------------------
+def resolve_payer_ids(sub: dict | None = None) -> list[int]:
+    """The payer list. Precedence: SUBSCRIPTION_PAYER_IDS env
+    (comma-separated) > legacy SUBSCRIPTION_PAYER_ID env (single,
+    becomes the whole list) > the stored row's payer_ids > the
+    default [9123256058, 7056291013]. Never falls back to another
+    admin ID. Env is read live so tests can patch it."""
+    parsed = _parse_payer_ids(os.environ.get("SUBSCRIPTION_PAYER_IDS", ""))
+    if parsed:
+        return parsed
+    legacy = os.environ.get("SUBSCRIPTION_PAYER_ID", "").strip()
+    if legacy.isdigit():
+        return [int(legacy)]
+    if sub is not None:
+        stored = sub.get("payer_ids")
+        if isinstance(stored, str):
+            parsed = _parse_payer_ids(stored)
+            if parsed:
+                return parsed
+        elif isinstance(stored, (list, tuple)):
+            parsed = []
+            for pid in stored:
+                try:
+                    pid = int(pid)
+                except (TypeError, ValueError):
+                    continue
+                if pid and pid not in parsed:
+                    parsed.append(pid)
+            if parsed:
+                return parsed
+    return list(DEFAULT_PAYER_IDS)
+
+
 def resolve_payer_id() -> int:
-    """Single payer ID. Env override wins; otherwise the confirmed
-    default (9123256058). Never falls back to another admin ID."""
-    try:
-        return int(os.environ.get("SUBSCRIPTION_PAYER_ID", "") or DEFAULT_PAYER_ID)
-    except ValueError:
-        return DEFAULT_PAYER_ID
+    """Backwards compat: the FIRST payer ID (old single-payer
+    callers). Prefer resolve_payer_ids() for new code."""
+    return resolve_payer_ids()[0]
 
 
 def amount_for_months(months: int) -> int:
@@ -240,9 +314,11 @@ def _today_ist() -> date:
 
 def get_subscription() -> dict:
     """Current subscription state (in-memory copy), defaults filled in.
-    Never raises on a missing/partial stored row."""
+    Never raises on a missing/partial stored row. payer_ids is
+    always a non-empty list; payer_id is its first element."""
     stored = state.subscription if isinstance(state.subscription, dict) else {}
     sub = dict(DEFAULT_SUBSCRIPTION)
+    sub["payer_ids"] = list(DEFAULT_SUBSCRIPTION["payer_ids"])
     for key, value in stored.items():
         if value is None:
             continue
@@ -253,9 +329,27 @@ def get_subscription() -> dict:
                 continue
             if not value:
                 continue
+        if key == "payer_ids":
+            if isinstance(value, str):
+                value = _parse_payer_ids(value)
+            elif isinstance(value, (list, tuple)):
+                parsed = []
+                for pid in value:
+                    try:
+                        pid = int(pid)
+                    except (TypeError, ValueError):
+                        continue
+                    if pid and pid not in parsed:
+                        parsed.append(pid)
+                value = parsed
+            else:
+                continue
+            if not value:
+                continue
         sub[key] = value
-    if not sub.get("payer_id"):
-        sub["payer_id"] = resolve_payer_id()
+    if not sub.get("payer_ids"):
+        sub["payer_ids"] = resolve_payer_ids(stored)
+    sub["payer_id"] = int(sub["payer_ids"][0])
     return sub
 
 
@@ -301,11 +395,15 @@ def is_suspended_for(uid: int, today: date | None = None) -> bool:
     return is_suspended(today=today)
 
 
-def mark_paid(sub: dict, months: int, today: date | None = None) -> dict:
+def mark_paid(sub: dict, months: int, today: date | None = None,
+              paid_by: int | None = None) -> dict:
     """Record a payment of `months` months. Due date advances 30 days
     per month from the later of (old due date, today) so a late payment
     never leaves the next due date already in the past. Clears the
-    suspension and the reminder throttle. Mutates + returns `sub`."""
+    suspension and the reminder throttle. `paid_by` (optional) is the
+    Telegram ID of the payer who paid — stored as last_paid_by so the
+    admin Payment page can show which payer paid last. Mutates +
+    returns `sub`."""
     today = today or _today_ist()
     months = int(months)
     if months < 1:
@@ -313,6 +411,8 @@ def mark_paid(sub: dict, months: int, today: date | None = None) -> dict:
     base = max(_parse_date(sub["due_date"]), today)
     sub["due_date"] = (base + timedelta(days=CYCLE_DAYS * months)).isoformat()
     sub["last_paid_date"] = today.isoformat()
+    if paid_by:
+        sub["last_paid_by"] = int(paid_by)
     sub["months_paid"] = int(sub.get("months_paid") or 0) + months
     sub["status"] = "active"
     sub["last_reminder_date"] = ""
@@ -322,12 +422,14 @@ def mark_paid(sub: dict, months: int, today: date | None = None) -> dict:
     sub["pending_amount"] = 0
     sub["pending_months"] = 0
     sub["pending_at"] = ""
+    sub["pending_payer_id"] = 0
     return sub
 
 
 def set_pending_utr(sub: dict, utr: str, amount: int, months: int,
-                    today: date | None = None) -> dict:
-    """Store a payer-submitted UTR as pending review. Pure (no DB)."""
+                    today: date | None = None, payer_id: int = 0) -> dict:
+    """Store a payer-submitted UTR as pending review. `payer_id`
+    records WHICH payer sent it. Pure (no DB)."""
     today = today or _today_ist()
     if not validate_utr(utr):
         raise ValueError("UTR must be exactly 12 digits.")
@@ -335,6 +437,7 @@ def set_pending_utr(sub: dict, utr: str, amount: int, months: int,
     sub["pending_amount"] = int(amount)
     sub["pending_months"] = int(months)
     sub["pending_at"] = today.isoformat()
+    sub["pending_payer_id"] = int(payer_id or 0)
     return sub
 
 
@@ -344,6 +447,7 @@ def clear_pending_utr(sub: dict) -> dict:
     sub["pending_amount"] = 0
     sub["pending_months"] = 0
     sub["pending_at"] = ""
+    sub["pending_payer_id"] = 0
     return sub
 
 
@@ -351,8 +455,8 @@ def approve_pending_utr(sub: dict, utr: str, today: date | None = None) -> dict:
     """Approve the pending UTR: marks paid exactly like /paid
     (due date advances 30 days/month, suspension cleared) and
     clears the pending review. Returns {"ok": True, "next_due",
-    "months", "amount"} or {"ok": False, "error": ...}. Pure (no
-    DB writes — the caller saves + records the UTR)."""
+    "months", "amount", "paid_by"} or {"ok": False, "error": ...}.
+    Pure (no DB writes — the caller saves + records the UTR)."""
     today = today or _today_ist()
     pending = str(sub.get("pending_utr") or "")
     if not pending or pending != str(utr).strip():
@@ -361,9 +465,10 @@ def approve_pending_utr(sub: dict, utr: str, today: date | None = None) -> dict:
     amount = int(sub.get("pending_amount") or 0)
     if months < 1 or amount != amount_for_months(months):
         return {"ok": False, "error": "Pending payment ka amount galat hai."}
-    mark_paid(sub, months, today)
+    paid_by = int(sub.get("pending_payer_id") or 0) or None
+    mark_paid(sub, months, today, paid_by=paid_by)
     return {"ok": True, "next_due": sub["due_date"], "months": months,
-            "amount": amount}
+            "amount": amount, "paid_by": paid_by}
 
 
 def reject_pending_utr(sub: dict, utr: str) -> dict:
@@ -498,6 +603,8 @@ def build_payment_admin_payload() -> tuple[str, list]:
     sub = get_subscription()
     today = date.today().isoformat()
     state_label = "✅ Paid" if sub["due_date"] > today else "⚠️ Due"
+    payer_ids = ", ".join(str(p) for p in resolve_payer_ids(sub))
+    last_by = int(sub.get("last_paid_by") or 0)
     return (
         f"{admin_header('💳 SUBSCRIPTION', 'PAYMENT STATUS')}\n\n"
         + admin_section(
@@ -507,7 +614,8 @@ def build_payment_admin_payload() -> tuple[str, list]:
                 f"Due date — `{sub['due_date']}`",
                 f"Paid months — `{sub['months_paid']}`",
                 f"Suspended — `{'YES' if sub.get('status') == 'suspended' else 'NO'}`",
-                f"Payer — `{sub['payer_id']}`",
+                f"Payers — `{payer_ids}`",
+                f"Last paid by — `{last_by or '—'}`",
             ],
         )
         + "\n\n👇 *Payment aa gaya ho to months chuno:*",
@@ -584,12 +692,13 @@ def build_status_text(sub: dict, today: date | None = None) -> str:
     )
     base = (
         "💳 **Subscription Status**\n\n"
-        f"Payer ID: `{sub['payer_id']}`\n"
+        f"Payer IDs: `{', '.join(str(p) for p in resolve_payer_ids(sub))}`\n"
         f"Owner (Mishbah): `{OWNER_ID}`\n"
         f"Monthly: **₹{PRICE_PER_MONTH}**\n"
         f"Due date: **{sub['due_date']}** ({when})\n"
         f"Amount due: **₹{amount_due(sub, today)}**\n"
-        f"Last paid: **{sub.get('last_paid_date') or '—'}**\n"
+        f"Last paid: **{sub.get('last_paid_date') or '—'}**"
+        f" (by `{sub.get('last_paid_by') or '—'}`)\n"
         f"Months paid total: **{sub.get('months_paid') or 0}**\n"
         f"Status: **{status.upper()}**\n"
         f"UPI ID: `{UPI_ID}`"
@@ -599,6 +708,7 @@ def build_status_text(sub: dict, today: date | None = None) -> str:
             f"\n\n⏳ **Pending UTR review:** `{sub['pending_utr']}` — "
             f"₹{sub.get('pending_amount') or 0} "
             f"({sub.get('pending_months') or 0} month) — "
+            f"payer `{sub.get('pending_payer_id') or '—'}` — "
             "Mishbah Approve/Reject karega."
         )
     return base
@@ -615,19 +725,23 @@ def save_subscription(sub: dict | None = None) -> None:
 
     sub = sub or get_subscription()
     state.subscription = dict(sub)
+    payer_ids = ",".join(str(p) for p in resolve_payer_ids(sub))
     with get_connection() as conn:
         conn.execute(
             "INSERT OR REPLACE INTO subscription "
-            "(id, payer_id, due_date, cycle_start, last_paid_date, "
-            "months_paid, status, last_reminder_date, last_reminder_kind, "
-            "pending_utr, pending_amount, pending_months, pending_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "(id, payer_id, payer_ids, due_date, cycle_start, last_paid_date, "
+            "last_paid_by, months_paid, status, last_reminder_date, "
+            "last_reminder_kind, pending_utr, pending_amount, "
+            "pending_months, pending_at, pending_payer_id) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 1,
                 int(sub["payer_id"]),
+                payer_ids,
                 sub["due_date"],
                 sub.get("cycle_start") or CYCLE_START,
                 sub.get("last_paid_date") or "",
+                int(sub.get("last_paid_by") or 0),
                 int(sub.get("months_paid") or 0),
                 sub.get("status") or "active",
                 sub.get("last_reminder_date") or "",
@@ -636,6 +750,7 @@ def save_subscription(sub: dict | None = None) -> None:
                 int(sub.get("pending_amount") or 0),
                 int(sub.get("pending_months") or 0),
                 str(sub.get("pending_at") or ""),
+                int(sub.get("pending_payer_id") or 0),
             ),
         )
 
@@ -650,47 +765,88 @@ def load_subscription_row(conn) -> None:
         _cols = table_columns(conn, "subscription")
         _has_pending = {"pending_utr", "pending_amount",
                         "pending_months", "pending_at"} <= _cols
+        _has_multi = {"payer_ids", "last_paid_by",
+                      "pending_payer_id"} <= _cols
+        _select = ["payer_id", "due_date", "cycle_start", "last_paid_date",
+                   "months_paid", "status", "last_reminder_date",
+                   "last_reminder_kind"]
+        if _has_pending:
+            _select += ["pending_utr", "pending_amount",
+                        "pending_months", "pending_at"]
+        if _has_multi:
+            _select += ["payer_ids", "last_paid_by", "pending_payer_id"]
         cur.execute(
-            "SELECT payer_id, due_date, cycle_start, last_paid_date, "
-            "months_paid, status, last_reminder_date, last_reminder_kind "
-            + (", pending_utr, pending_amount, pending_months, pending_at "
-               if _has_pending else "")
-            + "FROM subscription WHERE id = 1"
+            "SELECT " + ", ".join(_select)
+            + " FROM subscription WHERE id = 1"
         )
         row = cur.fetchone()
     except Exception:
         return
     if not row:
         return
-    (payer_id, due_date, cycle_start, last_paid, months_paid, status,
-     last_rem_date, last_rem_kind) = row[:8]
-    _pend = row[8:12] if len(row) >= 12 else ("", 0, 0, "")
+    data = dict(zip(_select, row))
     state.subscription = {
-        "payer_id": int(payer_id or 0) or resolve_payer_id(),
-        "cycle_start": cycle_start or CYCLE_START,
-        "due_date": due_date or FIRST_DUE_DATE,
-        "last_paid_date": last_paid or "",
-        "months_paid": int(months_paid or 0),
-        "status": status or "active",
-        "last_reminder_date": last_rem_date or "",
-        "last_reminder_kind": last_rem_kind or "",
-        "pending_utr": _pend[0] or "",
-        "pending_amount": int(_pend[1] or 0),
-        "pending_months": int(_pend[2] or 0),
-        "pending_at": _pend[3] or "",
+        "payer_id": int(data.get("payer_id") or 0) or resolve_payer_id(),
+        "payer_ids": _parse_payer_ids(data.get("payer_ids") or ""),
+        "cycle_start": data.get("cycle_start") or CYCLE_START,
+        "due_date": data.get("due_date") or FIRST_DUE_DATE,
+        "last_paid_date": data.get("last_paid_date") or "",
+        "last_paid_by": int(data.get("last_paid_by") or 0),
+        "months_paid": int(data.get("months_paid") or 0),
+        "status": data.get("status") or "active",
+        "last_reminder_date": data.get("last_reminder_date") or "",
+        "last_reminder_kind": data.get("last_reminder_kind") or "",
+        "pending_utr": data.get("pending_utr") or "",
+        "pending_amount": int(data.get("pending_amount") or 0),
+        "pending_months": int(data.get("pending_months") or 0),
+        "pending_at": data.get("pending_at") or "",
+        "pending_payer_id": int(data.get("pending_payer_id") or 0),
     }
+    # A row saved before the multi-payer change has no payer_ids —
+    # get_subscription() fills the default list (both payers) on
+    # first read; do NOT fall back to the single stored payer_id
+    # here, that would silently drop the second payer.
 
 
 # ------------------------------------------------------------------
 # Sending (async; Telethon)
 # ------------------------------------------------------------------
-def _recipients(sub: dict) -> list[tuple[int, bool]]:
-    """[(payer, False), (owner, True)] — owner gets a labelled copy.
-    If payer == owner (should never happen), send once."""
-    payer = int(sub["payer_id"])
-    if payer == OWNER_ID:
-        return [(payer, False)]
-    return [(payer, False), (OWNER_ID, True)]
+def _recipients(sub: dict, only_payer: int | None = None) -> list[tuple[int, bool]]:
+    """[(payer, False), ...] + [(owner, True)] — every payer gets the
+    plain message, the owner gets ONE labelled copy. `only_payer`
+    restricts to a single payer (used when one payer tapped a
+    month button — the other payer does not need that QR). If a
+    payer somehow equals the owner (should never happen), send once
+    with no copy."""
+    payers = (
+        [int(only_payer)] if only_payer is not None
+        else resolve_payer_ids(sub)
+    )
+    recipients: list[tuple[int, bool]] = []
+    for pid in payers:
+        if pid == OWNER_ID:
+            continue
+        if (pid, False) not in recipients:
+            recipients.append((pid, False))
+    if not recipients:
+        return [(OWNER_ID, False)]
+    recipients.append((OWNER_ID, True))
+    return recipients
+
+
+async def notify_payers(text: str) -> None:
+    """Best-effort notice to EVERY payer (e.g. payment confirmed).
+    Never raises — a failed send to one payer must not block the
+    other payer or the caller."""
+    from emojis import send_premium
+
+    for pid in resolve_payer_ids():
+        try:
+            await send_premium(pid, text)
+        except Exception as exc:
+            config.logger.error(
+                f"Subscription payer notify to {pid} failed: {exc}"
+            )
 
 
 async def _try_pin(peer: int, message) -> None:
@@ -775,15 +931,15 @@ def utr_review_buttons(utr: str) -> list:
 
 
 async def send_month_choice(payer_id: int | None = None) -> bool:
-    """Send the 1/2/3-month choice to the payer + a labelled copy to
-    Mishbah. Returns True if the payer message was sent."""
+    """Send the 1/2/3-month choice to the payer(s) + a labelled copy
+    to Mishbah. `payer_id` given → only that payer; None → BOTH
+    payers. Returns True if a payer message was sent."""
     from emojis import send_premium
 
     sub = get_subscription()
-    payer = int(payer_id or sub["payer_id"])
     text = build_month_choice_text()
     sent = False
-    for peer, is_copy in _recipients({**sub, "payer_id": payer}):
+    for peer, is_copy in _recipients(sub, only_payer=payer_id):
         body = (COPY_PREFIX + text + COPY_NOTE) if is_copy else text
         try:
             await send_premium(peer, body, buttons=month_choice_buttons())
@@ -805,7 +961,7 @@ def build_demo_text() -> str:
     return (
         DEMO_PREFIX
         + build_month_choice_text()
-        + "\n\n_(Demo hai — payer (9123256058) ko kuch nahi bheja gaya. "
+        + "\n\n_(Demo hai — payers (9123256058, 7056291013) ko kuch nahi bheja gaya. "
         "Asli reminder pehli baar 26 Dec 2026 ko jayega.)_"
     )
 
@@ -837,9 +993,9 @@ async def send_demo_to_owner() -> bool:
 
 
 async def send_subscription_reminder(today: date | None = None) -> bool:
-    """Send today's due reminder (QR photo + text) to the payer and a
-    labelled copy to Mishbah. Records last_reminder_date/kind so the
-    daily loop never double-sends. Returns True if sent to the payer."""
+    """Send today's due reminder (QR photo + text) to BOTH payers and
+    a labelled copy to Mishbah. Records last_reminder_date/kind so the
+    daily loop never double-sends. Returns True if sent to a payer."""
     from db import run_db
 
     today = today or _today_ist()
@@ -872,11 +1028,11 @@ async def send_subscription_reminder(today: date | None = None) -> bool:
 @core.client.on(events.CallbackQuery(pattern=rb"^sub_pay_([123])$"))
 async def subscription_pay_cb(event):
     """Payer tapped 1/2/3 months: generate that amount's QR and send
-    it to them (+ a labelled copy to Mishbah). Only the payer or an
+    it to them (+ a labelled copy to Mishbah). Only a payer or an
     admin may tap."""
     sender = event.sender_id
     sub = get_subscription()
-    if sender != int(sub["payer_id"]) and sender not in state.ADMIN_IDS:
+    if sender not in resolve_payer_ids(sub) and sender not in state.ADMIN_IDS:
         return await event.answer(
             "Sirf payer ye button use kar sakta hai.", alert=True
         )
@@ -923,12 +1079,12 @@ async def subscription_back_home_cb(event):
 @core.client.on(events.CallbackQuery(pattern=rb"^sub_paid$"))
 async def subscription_paid_cb(event):
     """Payer tapped 'Maine Payment Kar Diya': ask for the 12-digit
-    UTR. Only the payer or an admin may tap."""
+    UTR. Only a payer or an admin may tap."""
     from emojis import send_premium
 
     sender = event.sender_id
     sub = get_subscription()
-    if sender != int(sub["payer_id"]) and sender not in state.ADMIN_IDS:
+    if sender not in resolve_payer_ids(sub) and sender not in state.ADMIN_IDS:
         return await event.answer(
             "Sirf payer ye button use kar sakta hai.", alert=True
         )
@@ -979,6 +1135,7 @@ async def subscription_utr_message(event):
     set_pending_utr(
         sub, text, int(awaiting.get("amount") or 0),
         int(awaiting.get("months") or 1),
+        payer_id=sender,
     )
     await run_db(save_subscription, dict(sub))
     await send_premium(
@@ -1018,6 +1175,8 @@ async def subscription_utr_review_cb(event):
     action = event.pattern_match.group(1).decode()
     utr = event.pattern_match.group(2).decode()
     sub = get_subscription()
+    # Capture the submitting payer BEFORE approve/reject clears it.
+    pending_payer = int(sub.get("pending_payer_id") or 0) or None
     if action == "ok":
         result = approve_pending_utr(sub, utr)
         if not result.get("ok"):
@@ -1036,7 +1195,8 @@ async def subscription_utr_review_cb(event):
             f"(₹{result['amount']}).**\n\n"
             f"Next due date: **{result['next_due']}**"
         )
-        await send_premium(int(sub["payer_id"]), payer_text)
+        # Either payer paying covers the month — tell BOTH payers.
+        await notify_payers(payer_text)
         await send_premium(
             OWNER_ID,
             "✅ **UTR approved.**\n\n" + payer_text,
@@ -1047,8 +1207,10 @@ async def subscription_utr_review_cb(event):
             return await event.answer(result["error"], alert=True)
         await run_db(save_subscription, dict(sub))
         await event.answer("❌ Rejected.")
+        # Only the payer who sent this UTR needs to resend.
+        reject_target = pending_payer or int(sub["payer_id"])
         await send_premium(
-            int(sub["payer_id"]),
+            reject_target,
             "❌ **UTR match nahi hua.**\n\n"
             "Payment ka UTR dobara check karke bhejo — receipt se "
             "12-digit UTR copy karo.",
@@ -1081,7 +1243,8 @@ async def subscription_daily_check():
                     await send_premium(
                         OWNER_ID,
                         "⚠️ **Subscription OVERDUE — bot suspended mode ON.**\n\n"
-                        f"Payer `{sub['payer_id']}` ne {sub['due_date']} tak "
+                        f"Payers `{', '.join(str(p) for p in resolve_payer_ids(sub))}` "
+                        f"ne {sub['due_date']} tak "
                         f"₹{amount_due(sub, today)} pay nahi kiya.\n"
                         "Non-admin users ko ab maintenance message milega.\n"
                         "Payment milte hi `/paid` se clear kar do.",
