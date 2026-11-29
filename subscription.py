@@ -52,6 +52,21 @@ Mishbah-only: it sends a DEMO month-choice + sample Rs 300 QR ONLY
 to Mishbah (8455891912) so he can see how it looks — NEITHER payer
 (9123256058, 7056291013) gets anything from /subdemo.
 
+OWNER-ONLY CONFIRMATION PAGE (29 Nov 15:50 IST — LIVE BUG FIX):
+a non-owner admin saw the admin Payment page and tapped "3 Month",
+wrongly marking 3 months paid (due 2027-03-29) with NO payment
+received — first real due is 2026-12-29, paid 0. The SUBSCRIPTION
+status + 1/2/3 Months Paid buttons are now visible ONLY to the
+owner (8455891912). Any other admin/payer tapping Payment gets the
+PAYER payment flow instead (month-choice + QR). The mark-paid
+callbacks and /paid reject non-owners and change nothing.
+Custom months (payer flow only): a payer can pick any 1–12 months
+— QR is months×300, UTR + Approve advance the due date by that
+many months; the FamApp matcher + webhook accept 1–12 months too.
+/setdue (owner-only, admin_slash.py) repairs a wrong due date:
+`/setdue 2026-12-29 0` puts the live state back to first-due /
+0 paid months.
+
 Telegram limits, stated honestly in code and to the user:
 - A bot CANNOT bypass mute: if the payer muted the bot, no
   notification sound/vibration is forced. The message is still
@@ -210,6 +225,20 @@ def resolve_payer_id() -> int:
     return resolve_payer_ids()[0]
 
 
+def is_owner(uid) -> bool:
+    """True ONLY for Mishbah (8455891912) — the only person who may
+    see the mark-paid confirmation page or run /paid / /setdue.
+    Every other admin/payer gets the payer payment flow instead."""
+    try:
+        return int(uid) == OWNER_ID
+    except (TypeError, ValueError):
+        return False
+
+
+# Custom months (payer flow): a payer may pick any 1–12 months.
+MAX_CUSTOM_MONTHS = 12
+
+
 def amount_for_months(months: int) -> int:
     """Rs due for `months` months at Rs 300/month (1->300, 2->600, 3->900)."""
     months = int(months)
@@ -236,7 +265,8 @@ def match_famapp_receipt(sender, amount, utr, receipt_date) -> tuple | None:
 
     Rules: sender must contain "LAXMAN KUMAR" (case-insensitive)
     or the configured PAYER_UPI handle; amount must be exactly
-    Rs 300/600/900 (1/2/3 months); UTR exactly 12 digits; date on
+    Rs months×300 for 1–12 months (300/600/900, or a custom
+    1200+ for 4–12 months); UTR exactly 12 digits; date on
     or after cycle start 2026-11-29 (so the pre-cycle Rs 1000 from
     LAXMAN KUMAR on 28 Nov 2026 is rejected, as is any Rs 300 from
     a different sender such as 9973109786@axl)."""
@@ -252,7 +282,10 @@ def match_famapp_receipt(sender, amount, utr, receipt_date) -> tuple | None:
         amount = int(amount)
     except (TypeError, ValueError):
         return None
-    if amount not in {PRICE_PER_MONTH * m for m in (1, 2, 3)}:
+    if amount % PRICE_PER_MONTH != 0:
+        return None
+    months = amount // PRICE_PER_MONTH
+    if months < 1 or months > MAX_CUSTOM_MONTHS:
         return None
     if not validate_utr(utr):
         return None
@@ -426,6 +459,43 @@ def mark_paid(sub: dict, months: int, today: date | None = None,
     return sub
 
 
+def set_due_date(sub: dict, due_iso: str, months_paid=None,
+                 today: date | None = None) -> dict:
+    """Owner correction (used by /setdue): set the due date
+    explicitly, and the paid-months total if given. Status is
+    recomputed from the new due date, so a future due date clears
+    a suspension. Setting paid months to 0 also clears the last
+    payment record (last_paid_date / last_paid_by) — that is the
+    repair for a wrongly marked payment. Returns {"ok": True,
+    "due_date", "months_paid", "status"} or {"ok": False, "error"}.
+    Pure (no DB writes — the caller saves)."""
+    today = today or _today_ist()
+    try:
+        due = _parse_date(str(due_iso).strip())
+    except (ValueError, TypeError, AttributeError):
+        return {"ok": False,
+                "error": "Date galat hai — YYYY-MM-DD format me bhejo."}
+    if months_paid is not None:
+        try:
+            months_paid = int(months_paid)
+        except (TypeError, ValueError):
+            return {"ok": False,
+                    "error": "Paid months number hona chahiye."}
+        if months_paid < 0:
+            return {"ok": False,
+                    "error": "Paid months 0 ya zyada hona chahiye."}
+    sub["due_date"] = due.isoformat()
+    if months_paid is not None:
+        sub["months_paid"] = months_paid
+        if months_paid == 0:
+            sub["last_paid_date"] = ""
+            sub["last_paid_by"] = 0
+    update_status(sub, today)
+    return {"ok": True, "due_date": sub["due_date"],
+            "months_paid": int(sub.get("months_paid") or 0),
+            "status": sub["status"]}
+
+
 def set_pending_utr(sub: dict, utr: str, amount: int, months: int,
                     today: date | None = None, payer_id: int = 0) -> dict:
     """Store a payer-submitted UTR as pending review. `payer_id`
@@ -526,8 +596,8 @@ def confirm_payment_sync(months, utr, amount, sender, today: date | None = None)
         amount = int(amount)
     except (TypeError, ValueError):
         return {"ok": False, "error": "months/amount must be numbers."}
-    if months < 1 or months > 3:
-        return {"ok": False, "error": "months must be 1, 2 or 3."}
+    if months < 1 or months > MAX_CUSTOM_MONTHS:
+        return {"ok": False, "error": "months must be 1 to 12."}
     if amount != amount_for_months(months):
         return {"ok": False, "error": "amount does not match months."}
     if not validate_utr(utr):
@@ -585,58 +655,69 @@ def build_month_choice_text() -> str:
         "Kitne month ka payment karna hai?\n"
         "• 1 month — **₹300**\n"
         "• 2 months — **₹600**\n"
-        "• 3 months — **₹900**\n\n"
+        "• 3 months — **₹900**\n"
+        "• Custom — **jitne month chaho (1–12)** — neeche "
+        "'Custom Months' dabao.\n\n"
         "Neeche button dabao — us amount ka QR aa jayega.\n"
         f"UPI ID: `{UPI_ID}` ({PAYEE_NAME})"
     )
 
 
-def build_payment_admin_payload() -> tuple[str, list]:
-    """Admin Payment page: status + mark-paid buttons. The admin
-    panel's Payment opener (keyboard + inline hub) lands here.
-    Same work as /substatus + /paid, without typing a command —
-    tapping a months button marks that many months paid and
-    advances the due date by the same 30-days-per-month rule."""
+def build_payment_admin_payload(viewer_id=None) -> tuple[str, list]:
+    """Admin Payment page — OWNER-ONLY confirmation (29 Nov 15:50
+    IST fix: a non-owner admin saw this page and tapped '3 Month',
+    wrongly marking 3 months paid with no payment received).
+
+    viewer_id == OWNER_ID (8455891912) -> the SUBSCRIPTION status
+    + 1/2/3 Months Paid buttons (same work as /substatus + /paid,
+    without typing a command).
+    ANY other viewer (payer, admin, anyone — and viewer_id=None,
+    the SAFE default) -> the PAYER payment flow instead:
+    month-choice (1/2/3/custom) + QR, never the mark-paid buttons.
+    Callers MUST pass the real viewer id to show the owner page."""
     from emojis import PREMIUM_EMOJI, ibtn
     from ui import HOME_BACK_ROW, admin_header, admin_section
 
-    sub = get_subscription()
-    today = date.today().isoformat()
-    state_label = "✅ Paid" if sub["due_date"] > today else "⚠️ Due"
-    payer_ids = ", ".join(str(p) for p in resolve_payer_ids(sub))
-    last_by = int(sub.get("last_paid_by") or 0)
-    return (
-        f"{admin_header('💳 SUBSCRIPTION', 'PAYMENT STATUS')}\n\n"
-        + admin_section(
-            "📅 CURRENT CYCLE",
+    if viewer_id is not None and is_owner(viewer_id):
+        sub = get_subscription()
+        today = date.today().isoformat()
+        state_label = "✅ Paid" if sub["due_date"] > today else "⚠️ Due"
+        payer_ids = ", ".join(str(p) for p in resolve_payer_ids(sub))
+        last_by = int(sub.get("last_paid_by") or 0)
+        return (
+            f"{admin_header('💳 SUBSCRIPTION', 'PAYMENT STATUS')}\n\n"
+            + admin_section(
+                "📅 CURRENT CYCLE",
+                [
+                    f"Status — `{state_label}`",
+                    f"Due date — `{sub['due_date']}`",
+                    f"Paid months — `{sub['months_paid']}`",
+                    f"Suspended — `{'YES' if sub.get('status') == 'suspended' else 'NO'}`",
+                    f"Payers — `{payer_ids}`",
+                    f"Last paid by — `{last_by or '—'}`",
+                ],
+            )
+            + "\n\n👇 *Payment aa gaya ho to months chuno:*",
             [
-                f"Status — `{state_label}`",
-                f"Due date — `{sub['due_date']}`",
-                f"Paid months — `{sub['months_paid']}`",
-                f"Suspended — `{'YES' if sub.get('status') == 'suspended' else 'NO'}`",
-                f"Payers — `{payer_ids}`",
-                f"Last paid by — `{last_by or '—'}`",
+                [
+                    ibtn("✅ 1 Month Paid", data=b"adm_pay_1", style="success", icon=PREMIUM_EMOJI["check"]),
+                    ibtn("✅ 2 Months Paid", data=b"adm_pay_2", style="success", icon=PREMIUM_EMOJI["check"]),
+                    ibtn("✅ 3 Months Paid", data=b"adm_pay_3", style="success", icon=PREMIUM_EMOJI["check"]),
+                ],
+                [
+                    ibtn(
+                        "🔄 Status Refresh",
+                        data=b"adm_open_pay",
+                        style="primary",
+                        icon=PREMIUM_EMOJI["refresh"],
+                    )
+                ],
+                HOME_BACK_ROW,
             ],
         )
-        + "\n\n👇 *Payment aa gaya ho to months chuno:*",
-        [
-            [
-                ibtn("✅ 1 Month Paid", data=b"adm_pay_1", style="success", icon=PREMIUM_EMOJI["check"]),
-                ibtn("✅ 2 Months Paid", data=b"adm_pay_2", style="success", icon=PREMIUM_EMOJI["check"]),
-                ibtn("✅ 3 Months Paid", data=b"adm_pay_3", style="success", icon=PREMIUM_EMOJI["check"]),
-            ],
-            [
-                ibtn(
-                    "🔄 Status Refresh",
-                    data=b"adm_open_pay",
-                    style="primary",
-                    icon=PREMIUM_EMOJI["refresh"],
-                )
-            ],
-            HOME_BACK_ROW,
-        ],
-    )
-
+    # Non-owner (or unknown viewer): the payer payment flow only —
+    # month-choice + QR. Mark-paid buttons must NEVER reach them.
+    return (build_month_choice_text(), month_choice_buttons())
 
 
 def month_choice_buttons() -> list:
@@ -651,6 +732,8 @@ def month_choice_buttons() -> list:
               icon=PREMIUM_EMOJI["calendar"])],
         [ibtn("3 Months — ₹900", data=b"sub_pay_3", style="success",
               icon=PREMIUM_EMOJI["calendar"])],
+        [ibtn("✏️ Custom Months", data=b"sub_pay_custom", style="primary",
+              icon=PREMIUM_EMOJI["pencil"])],
         [ibtn("⬅ Back", data=b"sub_back_home",
               icon=PREMIUM_EMOJI["left"])],
     ]
@@ -1025,6 +1108,26 @@ async def send_subscription_reminder(today: date | None = None) -> bool:
     return sent_to_payer
 
 
+async def _send_payer_qr(sender: int, months: int, amount: int) -> None:
+    """Send a payer their UPI QR for `months` months (₹months×300)
+    with the 'I Paid' button, plus a labelled copy to Mishbah.
+    Remembers the QR in _last_qr so 'I Paid' knows the amount."""
+    caption = (
+        f"💳 **Payment — {months} month{'s' if months > 1 else ''} — ₹{amount}**\n\n"
+        f"👉 **QR scan karo → ₹{amount} pay karo → neeche "
+        "'Maine Payment Kar Diya' dabao → 12-digit UTR bhejo.**\n\n"
+        f"UPI ID: `{UPI_ID}` ({PAYEE_NAME})\n\n"
+        "_(Mishbah confirm karte hi due date aage badh jayegi.)_"
+    )
+    _last_qr[sender] = {"months": months, "amount": amount}
+    msg = await _send_qr_photo(sender, amount, caption,
+                               buttons=paid_button())
+    if msg is not None and sender != OWNER_ID:
+        # Labelled copy for Mishbah (he is not the payer).
+        copy_caption = COPY_PREFIX + caption + COPY_NOTE
+        await _send_qr_photo(OWNER_ID, amount, copy_caption)
+
+
 @core.client.on(events.CallbackQuery(pattern=rb"^sub_pay_([123])$"))
 async def subscription_pay_cb(event):
     """Payer tapped 1/2/3 months: generate that amount's QR and send
@@ -1040,22 +1143,71 @@ async def subscription_pay_cb(event):
         months = int(event.pattern_match.group(1))
     except (ValueError, TypeError):
         return await event.answer("❌ Bad button.", alert=True)
-    amount = amount_for_months(months)
     await event.answer()
-    caption = (
-        f"💳 **Payment — {months} month{'s' if months > 1 else ''} — ₹{amount}**\n\n"
-        f"👉 **QR scan karo → ₹{amount} pay karo → neeche "
-        "'Maine Payment Kar Diya' dabao → 12-digit UTR bhejo.**\n\n"
-        f"UPI ID: `{UPI_ID}` ({PAYEE_NAME})\n\n"
-        "_(Mishbah confirm karte hi due date aage badh jayegi.)_"
+    await _send_payer_qr(sender, months, amount_for_months(months))
+
+
+# Transient (in-memory only) custom-months flow state: a payer
+# tapped "Custom Months" and we are waiting for their 1–12 number.
+# A restart clears it — the payer just taps the button again.
+_awaiting_custom_months: dict[int, bool] = {}
+
+
+@core.client.on(events.CallbackQuery(pattern=rb"^sub_pay_custom$"))
+async def subscription_pay_custom_cb(event):
+    """Payer tapped 'Custom Months': ask how many months (1–12).
+    Only a payer or an admin may tap."""
+    from emojis import send_premium
+
+    sender = event.sender_id
+    sub = get_subscription()
+    if sender not in resolve_payer_ids(sub) and sender not in state.ADMIN_IDS:
+        return await event.answer(
+            "Sirf payer ye button use kar sakta hai.", alert=True
+        )
+    _awaiting_custom_months[sender] = True
+    await event.answer()
+    await send_premium(
+        sender,
+        "✏️ **Custom Months**\n\n"
+        "Kitne month ka payment karna hai?\n\n"
+        "**1 se 12 tak ka number bhejo** — jaise `4` (4 months = ₹1200).\n\n"
+        "Us amount ka QR aa jayega.",
     )
-    _last_qr[sender] = {"months": months, "amount": amount}
-    msg = await _send_qr_photo(sender, amount, caption,
-                               buttons=paid_button())
-    if msg is not None and sender != OWNER_ID:
-        # Labelled copy for Mishbah (he is not the payer).
-        copy_caption = COPY_PREFIX + caption + COPY_NOTE
-        await _send_qr_photo(OWNER_ID, amount, copy_caption)
+
+
+@core.client.on(events.NewMessage(
+    incoming=True,
+    func=lambda e: e.is_private and e.sender_id in _awaiting_custom_months,
+))
+async def subscription_custom_months_message(event):
+    """Payer's reply while we wait for their custom-months number.
+    Registered after the UTR handler (import order); a payer is
+    never in both waits at once, and this raises StopPropagation
+    so the number never opens a support ticket."""
+    from emojis import send_premium
+
+    sender = event.sender_id
+    text = (event.raw_text or "").strip()
+    # A command while waiting is not a number — let other handlers run.
+    if text.startswith("/"):
+        _awaiting_custom_months.pop(sender, None)
+        return
+    try:
+        months = int(text)
+    except (TypeError, ValueError):
+        months = 0
+    if months < 1 or months > MAX_CUSTOM_MONTHS:
+        await send_premium(
+            sender,
+            "❌ **Number galat hai.**\n\n"
+            f"**1 se {MAX_CUSTOM_MONTHS} tak** ka number bhejo — "
+            "jaise `4` (4 months = ₹1200).",
+        )
+        raise events.StopPropagation
+    _awaiting_custom_months.pop(sender, None)
+    await _send_payer_qr(sender, months, amount_for_months(months))
+    raise events.StopPropagation
 
 
 @core.client.on(events.CallbackQuery(pattern=rb"^sub_back_home$"))

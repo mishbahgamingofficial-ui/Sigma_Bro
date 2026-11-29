@@ -465,6 +465,21 @@ class TestFamappReceiptMatch(unittest.TestCase):
             (1, 300),
         )
 
+    def test_custom_amount_1200_is_4_months(self):
+        # Custom months (29 Nov 15:50 IST): 4 months = Rs 1200.
+        self.assertEqual(
+            subscription.match_famapp_receipt(
+                "LAXMAN KUMAR", 1200, "789204033688", "2026-12-29"
+            ),
+            (4, 1200),
+        )
+        # Not a multiple of 300 -> still rejected.
+        self.assertIsNone(
+            subscription.match_famapp_receipt(
+                "LAXMAN KUMAR", 1000, "789204033688", "2026-12-29"
+            )
+        )
+
     def test_wrong_sender_rejected(self):
         # The 28 Nov Rs 300 from 9973109786@axl is NOT Sigma.
         self.assertIsNone(
@@ -723,6 +738,26 @@ class TestConfirmEndpoint(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(resp.status, 400)
         self.assertFalse(body["ok"])
 
+    async def test_custom_months_4_confirms(self):
+        """Custom months via webhook: 4 months / Rs 1200 confirms
+        and advances the due date 120 days."""
+        import dashboard
+        import json
+
+        payload = {
+            "months": 4,
+            "utr": "444444444444",
+            "amount": 1200,
+            "sender": "LAXMAN KUMAR",
+            "date": "2026-12-29",
+        }
+        resp = await dashboard.subscription_confirm_handler(self._req(payload))
+        body = json.loads(resp.text)
+        self.assertEqual(resp.status, 200)
+        self.assertTrue(body["ok"])
+        self.assertEqual(body["next_due"], "2027-04-28")
+        self.assertEqual(body["months"], 4)
+
     async def test_wrong_sender_rejected(self):
         import dashboard
         import json
@@ -954,11 +989,14 @@ class TestEasyToUsePaymentFlow(unittest.IsolatedAsyncioTestCase):
 
     def test_month_choice_buttons_end_with_back(self):
         rows = subscription.month_choice_buttons()
-        self.assertEqual(len(rows), 4)
+        self.assertEqual(len(rows), 5)
         datas = [b.type.data for row in rows for b in row]
-        self.assertEqual(datas[:3], [b"sub_pay_1", b"sub_pay_2", b"sub_pay_3"])
-        self.assertEqual(datas[3], b"sub_back_home")
-        self.assertEqual(rows[3][0].text, "⬅ Back")
+        self.assertEqual(
+            datas[:3], [b"sub_pay_1", b"sub_pay_2", b"sub_pay_3"]
+        )
+        self.assertEqual(datas[3], b"sub_pay_custom")
+        self.assertEqual(datas[4], b"sub_back_home")
+        self.assertEqual(rows[4][0].text, "⬅ Back")
 
     def test_paid_button_ends_with_back(self):
         rows = subscription.paid_button()
@@ -978,7 +1016,9 @@ class TestEasyToUsePaymentFlow(unittest.IsolatedAsyncioTestCase):
             last_paid_by=7056291013,
         )
         try:
-            text, rows = subscription.build_payment_admin_payload()
+            text, rows = subscription.build_payment_admin_payload(
+                viewer_id=subscription.OWNER_ID
+            )
         finally:
             state.subscription = old_sub
         self.assertIn("SUBSCRIPTION", text)
@@ -1156,6 +1196,470 @@ class TestMultiPayer(unittest.IsolatedAsyncioTestCase):
         await subscription.notify_payers("test ping")
         contacted = {p for p, _ in self.sent}
         self.assertEqual(contacted, {9123256058, 7056291013})
+
+
+class TestOwnerOnlyPayment(unittest.IsolatedAsyncioTestCase):
+    """Owner-only confirmation page + custom months + /setdue
+    (29 Nov 15:50 IST live-bug fix): a non-owner admin saw the
+    Payment confirmation page and tapped '3 Month', wrongly
+    marking 3 months paid (due 2027-03-29) with no payment
+    received. Only Mishbah (8455891912) sees the confirmation
+    page; everyone else gets the payer payment flow."""
+
+    def setUp(self):
+        import emojis
+
+        db.init_db()
+        with db.get_connection() as conn:
+            conn.execute("DELETE FROM subscription")
+            conn.execute("DELETE FROM subscription_utrs")
+        state.subscription = {}
+        db.load_from_db()
+        self.sent = []
+
+        async def _fake_send_premium(entity, text, **kwargs):
+            self.sent.append((int(entity), text))
+            return type("M", (), {"id": 9})()
+
+        self._real_emoji_send = emojis.send_premium
+        emojis.send_premium = _fake_send_premium
+        # Owner must pass @admin_only in the command tests.
+        self._owner_added = subscription.OWNER_ID not in state.ADMIN_IDS
+        if self._owner_added:
+            state.ADMIN_IDS.append(subscription.OWNER_ID)
+
+    def tearDown(self):
+        import emojis
+
+        emojis.send_premium = self._real_emoji_send
+        subscription._awaiting_utr.clear()
+        subscription._awaiting_custom_months.clear()
+        subscription._last_qr.clear()
+        if self._owner_added and subscription.OWNER_ID in state.ADMIN_IDS:
+            state.ADMIN_IDS.remove(subscription.OWNER_ID)
+
+    # --- Payload: owner vs everyone else ---
+    def test_owner_sees_confirmation_page(self):
+        text, rows = subscription.build_payment_admin_payload(
+            viewer_id=subscription.OWNER_ID
+        )
+        self.assertIn("SUBSCRIPTION", text)
+        self.assertIn("2026-12-29", text)
+        datas = [b.type.data for row in rows for b in row]
+        self.assertIn(b"adm_pay_1", datas)
+        self.assertIn(b"adm_pay_2", datas)
+        self.assertIn(b"adm_pay_3", datas)
+
+    def test_payer_sees_payment_flow_not_confirmation(self):
+        text, rows = subscription.build_payment_admin_payload(
+            viewer_id=9123256058
+        )
+        self.assertIn("₹300", text)
+        datas = [b.type.data for row in rows for b in row]
+        self.assertIn(b"sub_pay_1", datas)
+        self.assertIn(b"sub_pay_2", datas)
+        self.assertIn(b"sub_pay_3", datas)
+        self.assertIn(b"sub_pay_custom", datas)
+        self.assertNotIn(b"adm_pay_1", datas)
+        self.assertNotIn(b"adm_pay_2", datas)
+        self.assertNotIn(b"adm_pay_3", datas)
+        self.assertNotIn("SUBSCRIPTION", text)
+
+    def test_non_owner_admin_sees_payment_flow(self):
+        # 111 is an admin in the test env, but NOT the owner.
+        text, rows = subscription.build_payment_admin_payload(viewer_id=111)
+        datas = [b.type.data for row in rows for b in row]
+        self.assertIn(b"sub_pay_1", datas)
+        self.assertNotIn(b"adm_pay_1", datas)
+
+    def test_unknown_viewer_defaults_to_payment_flow(self):
+        # viewer_id=None is the SAFE default — never the
+        # confirmation page.
+        text, rows = subscription.build_payment_admin_payload()
+        datas = [b.type.data for row in rows for b in row]
+        self.assertIn(b"sub_pay_1", datas)
+        self.assertNotIn(b"adm_pay_1", datas)
+
+    def test_is_owner(self):
+        self.assertTrue(subscription.is_owner(8455891912))
+        self.assertFalse(subscription.is_owner(9123256058))
+        self.assertFalse(subscription.is_owner(111))
+        self.assertFalse(subscription.is_owner("not-a-number"))
+
+    # --- Custom months ---
+    def test_custom_months_button_present(self):
+        datas = [
+            b.type.data
+            for row in subscription.month_choice_buttons()
+            for b in row
+        ]
+        self.assertIn(b"sub_pay_custom", datas)
+
+    async def test_custom_callback_asks_for_months(self):
+        class _FakeEvent:
+            sender_id = 9123256058
+
+            async def answer(self, *a, **k):
+                return None
+
+        await subscription.subscription_pay_custom_cb(_FakeEvent())
+        self.assertIn(9123256058, subscription._awaiting_custom_months)
+        self.assertTrue(any("1 se 12" in t for _, t in self.sent))
+
+    async def test_custom_callback_rejects_non_payer(self):
+        class _FakeEvent:
+            sender_id = 999999
+            answers = []
+
+            async def answer(self, text=None, alert=False):
+                self.answers.append((text, alert))
+
+        ev = _FakeEvent()
+        await subscription.subscription_pay_custom_cb(ev)
+        self.assertNotIn(999999, subscription._awaiting_custom_months)
+        self.assertTrue(ev.answers and ev.answers[0][1] is True)
+
+    async def test_custom_months_4_sends_1200_qr(self):
+        import core
+
+        captions = []
+
+        class _FakeClient:
+            async def send_file(self, peer, *a, **kw):
+                captions.append((int(peer), kw.get("caption", "")))
+                return type("M", (), {"id": 7})()
+
+        real_client = core.client
+        core.client = _FakeClient()
+        try:
+            subscription._awaiting_custom_months[9123256058] = True
+            event = type(
+                "E", (), {
+                    "sender_id": 9123256058,
+                    "raw_text": "4",
+                    "is_private": True,
+                },
+            )()
+            from telethon import events as _tg_events
+
+            with self.assertRaises(_tg_events.StopPropagation):
+                await subscription.subscription_custom_months_message(event)
+        finally:
+            core.client = real_client
+        self.assertNotIn(9123256058, subscription._awaiting_custom_months)
+        self.assertEqual(
+            subscription._last_qr[9123256058],
+            {"months": 4, "amount": 1200},
+        )
+        payer_caption = [c for p, c in captions if p == 9123256058][0]
+        self.assertIn("₹1200", payer_caption)
+        self.assertIn("4 months", payer_caption)
+
+    async def test_custom_months_invalid_keeps_waiting(self):
+        for bad in ("0", "13", "abc", ""):
+            subscription._awaiting_custom_months[9123256058] = True
+            event = type(
+                "E", (), {
+                    "sender_id": 9123256058,
+                    "raw_text": bad,
+                    "is_private": True,
+                },
+            )()
+            from telethon import events as _tg_events
+
+            with self.assertRaises(_tg_events.StopPropagation):
+                await subscription.subscription_custom_months_message(event)
+            self.assertIn(
+                9123256058, subscription._awaiting_custom_months, bad
+            )
+            self.assertNotIn(
+                9123256058, subscription._last_qr, bad
+            )
+        self.assertTrue(any("1 se 12" in t for _, t in self.sent))
+
+    async def test_custom_months_command_not_swallowed(self):
+        subscription._awaiting_custom_months[9123256058] = True
+        event = type(
+            "E", (), {
+                "sender_id": 9123256058,
+                "raw_text": "/start",
+                "is_private": True,
+            },
+        )()
+        await subscription.subscription_custom_months_message(event)
+        self.assertNotIn(9123256058, subscription._awaiting_custom_months)
+
+    async def test_custom_utr_flow_advances_4_months(self):
+        """End-to-end custom flow: '4' -> QR Rs 1200 -> 'I Paid'
+        -> UTR -> owner Approve -> due date +4 months."""
+        import core
+        from telethon import events as _tg_events
+
+        class _FakeClient:
+            async def send_file(self, peer, *a, **kw):
+                return type("M", (), {"id": 7})()
+
+        real_client = core.client
+        core.client = _FakeClient()
+        try:
+            # 1) Payer sends "4".
+            subscription._awaiting_custom_months[9123256058] = True
+            msg_event = type(
+                "E", (), {
+                    "sender_id": 9123256058,
+                    "raw_text": "4",
+                    "is_private": True,
+                },
+            )()
+            with self.assertRaises(_tg_events.StopPropagation):
+                await subscription.subscription_custom_months_message(
+                    msg_event
+                )
+            self.assertEqual(
+                subscription._last_qr[9123256058],
+                {"months": 4, "amount": 1200},
+            )
+            # 2) Payer taps "I Paid".
+            paid_event = type(
+                "E", (), {
+                    "sender_id": 9123256058,
+                    "answer": staticmethod(
+                        lambda *a, **k: asyncio.sleep(0)
+                    ),
+                },
+            )()
+            await subscription.subscription_paid_cb(paid_event)
+            self.assertEqual(
+                subscription._awaiting_utr[9123256058],
+                {"months": 4, "amount": 1200},
+            )
+            # 3) Payer sends the UTR.
+            utr_event = type(
+                "E", (), {
+                    "sender_id": 9123256058,
+                    "raw_text": "789204033688",
+                    "is_private": True,
+                },
+            )()
+            with self.assertRaises(_tg_events.StopPropagation):
+                await subscription.subscription_utr_message(utr_event)
+            sub = subscription.get_subscription()
+            self.assertEqual(sub["pending_months"], 4)
+            self.assertEqual(sub["pending_amount"], 1200)
+            # 4) Owner approves — due 2026-12-29 + 120 days.
+            import re
+
+            review_event = type(
+                "E", (), {
+                    "sender_id": 8455891912,
+                    "pattern_match": re.match(
+                        rb"^sub_utr_(ok|no):(\d{12})$",
+                        b"sub_utr_ok:789204033688",
+                    ),
+                    "answers": [],
+                },
+            )()
+
+            async def _answer(text=None, alert=False):
+                review_event.answers.append((text, alert))
+
+            review_event.answer = _answer
+            await subscription.subscription_utr_review_cb(review_event)
+            sub = subscription.get_subscription()
+            self.assertEqual(sub["due_date"], "2027-04-28")
+            self.assertEqual(sub["months_paid"], 4)
+            self.assertEqual(sub["last_paid_by"], 9123256058)
+        finally:
+            core.client = real_client
+
+    # --- /setdue (pure helper) ---
+    def test_set_due_date_repairs_wrong_state(self):
+        sub = _sub(
+            due="2027-03-29", months_paid=3, status="active",
+            last_paid_date="2026-11-29", last_paid_by=111,
+        )
+        result = subscription.set_due_date(
+            sub, "2026-12-29", months_paid=0, today=date(2026, 11, 29)
+        )
+        self.assertTrue(result["ok"])
+        self.assertEqual(sub["due_date"], "2026-12-29")
+        self.assertEqual(sub["months_paid"], 0)
+        self.assertEqual(sub["last_paid_date"], "")
+        self.assertEqual(sub["last_paid_by"], 0)
+        self.assertEqual(sub["status"], "active")
+
+    def test_set_due_date_clears_suspension(self):
+        sub = _sub(due="2026-11-29", status="suspended")
+        result = subscription.set_due_date(
+            sub, "2026-12-29", today=date(2026, 11, 29)
+        )
+        self.assertTrue(result["ok"])
+        self.assertEqual(sub["status"], "active")
+
+    def test_set_due_date_rejects_bad_input(self):
+        sub = _sub(due="2026-12-29")
+        self.assertFalse(
+            subscription.set_due_date(sub, "29-12-2026")["ok"]
+        )
+        self.assertFalse(
+            subscription.set_due_date(sub, "not-a-date")["ok"]
+        )
+        self.assertFalse(
+            subscription.set_due_date(sub, "2026-12-29",
+                                      months_paid="abc")["ok"]
+        )
+        self.assertFalse(
+            subscription.set_due_date(sub, "2026-12-29",
+                                      months_paid=-1)["ok"]
+        )
+        self.assertEqual(sub["due_date"], "2026-12-29")
+
+    # --- /paid and /setdue commands (owner-only) ---
+    def _cmd_event(self, sender_id, pattern, text):
+        import re
+
+        class _FakeEvent:
+            def __init__(self, sender_id, pattern_match):
+                self.sender_id = sender_id
+                self.pattern_match = pattern_match
+                self.raw_text = text
+
+        return _FakeEvent(sender_id, re.match(pattern, text))
+
+    async def test_paid_cmd_owner_marks_paid(self):
+        import admin_slash
+
+        replies = []
+
+        async def _fake_reply(event, text, **kwargs):
+            replies.append(text)
+
+        old_reply = admin_slash.reply_premium
+        admin_slash.reply_premium = _fake_reply
+        try:
+            event = self._cmd_event(
+                8455891912, r"^/paid(?:\s+(\d+))?$", "/paid 2"
+            )
+            await admin_slash.paid_cmd(event)
+        finally:
+            admin_slash.reply_premium = old_reply
+        sub = subscription.get_subscription()
+        self.assertEqual(sub["due_date"], "2027-02-27")
+        self.assertEqual(sub["months_paid"], 2)
+        self.assertTrue(any("Payment received" in t for t in replies))
+
+    async def test_paid_cmd_non_owner_rejected(self):
+        import admin_slash
+
+        replies = []
+
+        async def _fake_reply(event, text, **kwargs):
+            replies.append(text)
+
+        old_reply = admin_slash.reply_premium
+        admin_slash.reply_premium = _fake_reply
+        try:
+            event = self._cmd_event(
+                111, r"^/paid(?:\s+(\d+))?$", "/paid 2"
+            )
+            await admin_slash.paid_cmd(event)
+        finally:
+            admin_slash.reply_premium = old_reply
+        sub = subscription.get_subscription()
+        self.assertEqual(sub["due_date"], "2026-12-29")
+        self.assertEqual(sub["months_paid"], 0)
+        self.assertTrue(any("sirf owner" in t for t in replies))
+
+    async def test_setdue_cmd_owner_repairs_state(self):
+        import admin_slash
+
+        replies = []
+
+        async def _fake_reply(event, text, **kwargs):
+            replies.append(text)
+
+        old_reply = admin_slash.reply_premium
+        admin_slash.reply_premium = _fake_reply
+        state.subscription = _sub(
+            due="2027-03-29", months_paid=3, status="active",
+            last_paid_date="2026-11-29", last_paid_by=111,
+        )
+        try:
+            event = self._cmd_event(
+                8455891912, r"^/setdue(?:\s+(.+))?$",
+                "/setdue 2026-12-29 0",
+            )
+            await admin_slash.setdue_cmd(event)
+        finally:
+            admin_slash.reply_premium = old_reply
+        sub = subscription.get_subscription()
+        self.assertEqual(sub["due_date"], "2026-12-29")
+        self.assertEqual(sub["months_paid"], 0)
+        self.assertTrue(any("Due date set" in t for t in replies))
+
+    async def test_setdue_cmd_non_owner_rejected(self):
+        import admin_slash
+
+        replies = []
+
+        async def _fake_reply(event, text, **kwargs):
+            replies.append(text)
+
+        old_reply = admin_slash.reply_premium
+        admin_slash.reply_premium = _fake_reply
+        state.subscription = _sub(due="2027-03-29", months_paid=3)
+        try:
+            event = self._cmd_event(
+                111, r"^/setdue(?:\s+(.+))?$", "/setdue 2026-12-29 0"
+            )
+            await admin_slash.setdue_cmd(event)
+        finally:
+            admin_slash.reply_premium = old_reply
+        sub = subscription.get_subscription()
+        self.assertEqual(sub["due_date"], "2027-03-29")
+        self.assertEqual(sub["months_paid"], 3)
+        self.assertTrue(any("sirf owner" in t for t in replies))
+
+    async def test_setdue_cmd_bad_date_rejected(self):
+        import admin_slash
+
+        replies = []
+
+        async def _fake_reply(event, text, **kwargs):
+            replies.append(text)
+
+        old_reply = admin_slash.reply_premium
+        admin_slash.reply_premium = _fake_reply
+        try:
+            event = self._cmd_event(
+                8455891912, r"^/setdue(?:\s+(.+))?$",
+                "/setdue 29-12-2026",
+            )
+            await admin_slash.setdue_cmd(event)
+        finally:
+            admin_slash.reply_premium = old_reply
+        sub = subscription.get_subscription()
+        self.assertEqual(sub["due_date"], "2026-12-29")
+        self.assertTrue(any("YYYY-MM-DD" in t for t in replies))
+
+    async def test_setdue_cmd_no_args_shows_usage(self):
+        import admin_slash
+
+        replies = []
+
+        async def _fake_reply(event, text, **kwargs):
+            replies.append(text)
+
+        old_reply = admin_slash.reply_premium
+        admin_slash.reply_premium = _fake_reply
+        try:
+            event = self._cmd_event(
+                8455891912, r"^/setdue(?:\s+(.+))?$", "/setdue"
+            )
+            await admin_slash.setdue_cmd(event)
+        finally:
+            admin_slash.reply_premium = old_reply
+        self.assertTrue(any("Usage" in t for t in replies))
 
 
 if __name__ == "__main__":

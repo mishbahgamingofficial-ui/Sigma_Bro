@@ -115,11 +115,27 @@ async def admin_callback_router(event):
 
     if data == "adm_open_pay":
         await event.answer()
-        text, btns = subscription.build_payment_admin_payload()
+        # Owner-only confirmation page (29 Nov 15:50 IST fix): any
+        # other admin/payer gets the payer payment flow instead.
+        text, btns = subscription.build_payment_admin_payload(
+            viewer_id=admin_id
+        )
         await edit_premium(event, text, buttons=btns)
         return
 
     if data.startswith("adm_pay_"):
+        # Defense in depth: the mark-paid buttons are owner-only.
+        # A non-owner tapping a stale in-flight button changes
+        # NOTHING — they get an alert + the payer payment flow.
+        if event.sender_id != subscription.OWNER_ID:
+            await event.answer(
+                "Ye sirf owner ke liye hai.", alert=True
+            )
+            text, btns = subscription.build_payment_admin_payload(
+                viewer_id=event.sender_id
+            )
+            await edit_premium(event, text, buttons=btns)
+            return
         try:
             months = int(data.split("_")[-1])
         except ValueError:
@@ -143,7 +159,9 @@ async def admin_callback_router(event):
         await event.answer(
             f"✅ {months} month paid — next due {sub['due_date']}.", alert=True
         )
-        text, btns = subscription.build_payment_admin_payload()
+        text, btns = subscription.build_payment_admin_payload(
+            viewer_id=event.sender_id
+        )
         await edit_premium(event, text, buttons=btns)
         return
 

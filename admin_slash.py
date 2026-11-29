@@ -189,6 +189,8 @@ async def list_admins_slash(event):
 # =====================================================================
 # 💳 SUBSCRIPTION — Mishbah-only (2026-11-29)
 # /paid [months] — mark payment received, advance due date 30d/month.
+# /setdue YYYY-MM-DD [paid_months] — owner-only due-date correction
+#   (repairs a wrongly marked payment, e.g. /setdue 2026-12-29 0).
 # /substatus — payer / due date / amount / status.
 # /subremind — send the reminder + month-choice + QR now (testing).
 # /subdemo — DEMO month-choice + sample Rs 300 QR ONLY to Mishbah;
@@ -200,6 +202,16 @@ async def list_admins_slash(event):
 async def paid_cmd(event):
     from db import run_db
 
+    # Owner-only (29 Nov 15:50 IST fix): a non-owner admin tapped
+    # the mark-paid buttons and wrongly marked 3 months paid.
+    # Non-owners change NOTHING here.
+    if event.sender_id != subscription.OWNER_ID:
+        return await reply_premium(
+            event,
+            "❌ **Ye sirf owner (Mishbah) ke liye hai.**\n\n"
+            "Payment confirm sirf owner kar sakta hai — "
+            "payer QR se pay kare, phir UTR bheje.",
+        )
     months = int(event.pattern_match.group(1) or 1)
     months = max(1, min(months, 12))
     sub = subscription.get_subscription()
@@ -230,6 +242,52 @@ async def paid_cmd(event):
 async def substatus_cmd(event):
     await reply_premium(
         event, subscription.build_status_text(subscription.get_subscription())
+    )
+
+
+
+@core.client.on(events.NewMessage(pattern=r"^/setdue(?:\s+(.+))?$"))
+@admin_only
+async def setdue_cmd(event):
+    """Owner-only correction for a wrong due date (29 Nov 15:50 IST:
+    a non-owner admin wrongly marked 3 months paid — live state
+    showed due 2027-03-29 / paid 3 with no payment received).
+
+    Usage: /setdue YYYY-MM-DD [paid_months]
+    Example repair: /setdue 2026-12-29 0  (first due date, 0 paid)
+    A future due date clears any suspension; paid_months 0 also
+    clears the last-payment record."""
+    from db import run_db
+
+    if event.sender_id != subscription.OWNER_ID:
+        return await reply_premium(
+            event,
+            "❌ **Ye sirf owner (Mishbah) ke liye hai.**",
+        )
+    arg = (event.pattern_match.group(1) or "").strip()
+    parts = arg.split() if arg else []
+    if not parts or len(parts) > 2:
+        return await reply_premium(
+            event,
+            "Usage: `/setdue YYYY-MM-DD [paid_months]`\n\n"
+            "Jaise: `/setdue 2026-12-29 0` — due date 29 Dec 2026, "
+            "paid months 0.",
+        )
+    sub = subscription.get_subscription()
+    result = subscription.set_due_date(
+        sub, parts[0], months_paid=parts[1] if len(parts) > 1 else None
+    )
+    if not result.get("ok"):
+        return await reply_premium(
+            event,
+            f"❌ {result['error']}\n\n"
+            "Usage: `/setdue YYYY-MM-DD [paid_months]`",
+        )
+    await run_db(subscription.save_subscription, dict(sub))
+    await reply_premium(
+        event,
+        "✅ **Due date set kar diya.**\n\n"
+        + subscription.build_status_text(sub),
     )
 
 
