@@ -195,7 +195,7 @@ class TestSuspendedGating(unittest.TestCase):
     def test_status_text(self):
         sub = _sub(due="2026-11-29")
         text = subscription.build_status_text(sub, date(2026, 11, 29))
-        self.assertIn("8669862297", text)
+        self.assertIn("9123256058", text)
         self.assertIn("2026-11-29", text)
         self.assertIn("₹300", text)
         self.assertIn("ACTIVE", text)
@@ -203,11 +203,11 @@ class TestSuspendedGating(unittest.TestCase):
 
 class TestRecipients(unittest.TestCase):
     def test_payer_gets_plain_owner_gets_labelled_copy(self):
-        recipients = subscription._recipients(_sub(payer_id=8669862297))
-        self.assertEqual(recipients, [(8669862297, False), (8455891912, True)])
+        recipients = subscription._recipients(_sub(payer_id=9123256058))
+        self.assertEqual(recipients, [(9123256058, False), (8455891912, True)])
 
     def test_payer_is_confirmed_id(self):
-        self.assertEqual(subscription.resolve_payer_id(), 8669862297)
+        self.assertEqual(subscription.resolve_payer_id(), 9123256058)
         self.assertNotEqual(subscription.resolve_payer_id(), 7132153590)
         self.assertNotEqual(subscription.resolve_payer_id(), 6097181868)
 
@@ -235,7 +235,7 @@ class TestPinFailureIsHarmless(unittest.IsolatedAsyncioTestCase):
         core.client = _FailingClient()
         try:
             # Must not raise even though pinning fails (private DM).
-            await subscription._try_pin(8669862297, [type("M", (), {"id": 1})()])
+            await subscription._try_pin(9123256058, [type("M", (), {"id": 1})()])
         finally:
             core.client = real
 
@@ -250,7 +250,7 @@ class TestPersistence(unittest.TestCase):
         state.subscription = {}
         db.load_from_db()
         loaded = state.subscription
-        self.assertEqual(loaded["payer_id"], 8669862297)
+        self.assertEqual(loaded["payer_id"], 9123256058)
         self.assertEqual(loaded["due_date"], "2026-12-29")
         self.assertEqual(loaded["months_paid"], 3)
         self.assertEqual(loaded["status"], "active")
@@ -260,7 +260,7 @@ class TestPersistence(unittest.TestCase):
         state.subscription = {}
         db.load_from_db()
         sub = subscription.get_subscription()
-        self.assertEqual(sub["payer_id"], 8669862297)
+        self.assertEqual(sub["payer_id"], 9123256058)
         # First due date is 2026-12-29 (changed 29 Nov 13:59 IST —
         # NOT 2026-11-29); cycle still starts 2026-11-29.
         self.assertEqual(sub["cycle_start"], "2026-11-29")
@@ -305,7 +305,7 @@ class TestFirstDueDate(unittest.TestCase):
 
 class TestSubdemo(unittest.IsolatedAsyncioTestCase):
     """ /subdemo sends ONLY to Mishbah (8455891912) — the payer
-    (8669862297) is never contacted. """
+    (9123256058) is never contacted. """
 
     async def test_demo_goes_only_to_owner(self):
         import core
@@ -337,7 +337,7 @@ class TestSubdemo(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(sent)
         self.assertTrue(contacted)
         self.assertEqual(set(contacted), {8455891912})
-        self.assertNotIn(8669862297, contacted)
+        self.assertNotIn(9123256058, contacted)
 
     def test_demo_text_is_labelled(self):
         text = subscription.build_demo_text()
@@ -345,7 +345,483 @@ class TestSubdemo(unittest.IsolatedAsyncioTestCase):
         self.assertIn("₹300", text)
         self.assertIn("₹600", text)
         self.assertIn("₹900", text)
-        self.assertIn("8669862297", text)
+        self.assertIn("9123256058", text)
+
+
+class TestValidateUtr(unittest.TestCase):
+    def test_valid_12_digits(self):
+        self.assertTrue(subscription.validate_utr("789204033688"))
+        self.assertTrue(subscription.validate_utr("  789204033688  "))
+        self.assertTrue(subscription.validate_utr(789204033688))
+
+    def test_invalid(self):
+        self.assertFalse(subscription.validate_utr("78920403368"))  # 11
+        self.assertFalse(subscription.validate_utr("7892040336881"))  # 13
+        self.assertFalse(subscription.validate_utr("78920403368A"))  # letter
+        self.assertFalse(subscription.validate_utr(""))
+        self.assertFalse(subscription.validate_utr(None))
+
+
+class TestFamappReceiptMatch(unittest.TestCase):
+    """match_famapp_receipt: sender LAXMAN KUMAR + 300/600/900 +
+    12-digit UTR + date on/after 2026-11-29."""
+
+    def test_ok_amounts(self):
+        self.assertEqual(
+            subscription.match_famapp_receipt(
+                "LAXMAN KUMAR", 300, "789204033688", "2026-12-29"
+            ),
+            (1, 300),
+        )
+        self.assertEqual(
+            subscription.match_famapp_receipt(
+                "laxman kumar", 600, "131510050045", "2026-12-30"
+            ),
+            (2, 600),
+        )
+        self.assertEqual(
+            subscription.match_famapp_receipt(
+                "from LAXMAN KUMAR", 900, "131510050045", "2027-01-05"
+            ),
+            (3, 900),
+        )
+
+    def test_cycle_start_day_ok(self):
+        self.assertEqual(
+            subscription.match_famapp_receipt(
+                "LAXMAN KUMAR", 300, "789204033688", "2026-11-29"
+            ),
+            (1, 300),
+        )
+
+    def test_wrong_sender_rejected(self):
+        # The 28 Nov Rs 300 from 9973109786@axl is NOT Sigma.
+        self.assertIsNone(
+            subscription.match_famapp_receipt(
+                "9973109786@axl", 300, "131510050045", "2026-12-29"
+            )
+        )
+        self.assertIsNone(
+            subscription.match_famapp_receipt(
+                "Ramesh Kumar", 300, "131510050045", "2026-12-29"
+            )
+        )
+
+    def test_wrong_amount_rejected(self):
+        # The 28 Nov Rs 1000 from LAXMAN KUMAR is pre-cycle AND not
+        # a 300/600/900 plan amount — rejected either way.
+        self.assertIsNone(
+            subscription.match_famapp_receipt(
+                "LAXMAN KUMAR", 1000, "789204033688", "2026-11-28"
+            )
+        )
+        self.assertIsNone(
+            subscription.match_famapp_receipt(
+                "LAXMAN KUMAR", 1000, "789204033688", "2026-12-29"
+            )
+        )
+        self.assertIsNone(
+            subscription.match_famapp_receipt(
+                "LAXMAN KUMAR", 299, "789204033688", "2026-12-29"
+            )
+        )
+
+    def test_date_before_cycle_start_rejected(self):
+        self.assertIsNone(
+            subscription.match_famapp_receipt(
+                "LAXMAN KUMAR", 300, "789204033688", "2026-11-28"
+            )
+        )
+
+    def test_bad_utr_rejected(self):
+        self.assertIsNone(
+            subscription.match_famapp_receipt(
+                "LAXMAN KUMAR", 300, "123", "2026-12-29"
+            )
+        )
+
+
+class TestPendingUtr(unittest.TestCase):
+    """Pending-UTR helpers: set / approve / reject (pure)."""
+
+    def test_set_and_clear(self):
+        sub = _sub(due="2026-12-29")
+        subscription.set_pending_utr(sub, "789204033688", 300, 1,
+                                     today=date(2026, 12, 29))
+        self.assertEqual(sub["pending_utr"], "789204033688")
+        self.assertEqual(sub["pending_amount"], 300)
+        self.assertEqual(sub["pending_months"], 1)
+        subscription.clear_pending_utr(sub)
+        self.assertEqual(sub["pending_utr"], "")
+        self.assertEqual(sub["pending_amount"], 0)
+
+    def test_set_rejects_bad_utr(self):
+        with self.assertRaises(ValueError):
+            subscription.set_pending_utr(_sub(), "123", 300, 1)
+
+    def test_approve_advances_due_date(self):
+        sub = _sub(due="2026-12-29")
+        subscription.set_pending_utr(sub, "789204033688", 300, 1,
+                                     today=date(2026, 12, 29))
+        result = subscription.approve_pending_utr(
+            sub, "789204033688", today=date(2026, 12, 29)
+        )
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["next_due"], "2027-01-28")
+        self.assertEqual(sub["due_date"], "2027-01-28")
+        self.assertEqual(sub["pending_utr"], "")
+        self.assertEqual(sub["months_paid"], 1)
+
+    def test_approve_wrong_utr_fails_without_change(self):
+        sub = _sub(due="2026-12-29")
+        subscription.set_pending_utr(sub, "789204033688", 300, 1)
+        result = subscription.approve_pending_utr(sub, "111111111111")
+        self.assertFalse(result["ok"])
+        self.assertEqual(sub["due_date"], "2026-12-29")
+        self.assertEqual(sub["pending_utr"], "789204033688")
+
+    def test_reject_clears_without_moving_due_date(self):
+        sub = _sub(due="2026-12-29")
+        subscription.set_pending_utr(sub, "789204033688", 600, 2)
+        result = subscription.reject_pending_utr(sub, "789204033688")
+        self.assertTrue(result["ok"])
+        self.assertEqual(sub["due_date"], "2026-12-29")
+        self.assertEqual(sub["pending_utr"], "")
+        self.assertEqual(sub["months_paid"], 0)
+
+    def test_pending_round_trip_in_db(self):
+        db.init_db()
+        db.load_from_db()
+        sub = _sub(due="2026-12-29")
+        subscription.set_pending_utr(sub, "789204033688", 300, 1,
+                                     today=date(2026, 12, 29))
+        asyncio.run(db.run_db(subscription.save_subscription, dict(sub)))
+        state.subscription = {}
+        db.load_from_db()
+        loaded = state.subscription
+        self.assertEqual(loaded["pending_utr"], "789204033688")
+        self.assertEqual(loaded["pending_amount"], 300)
+        self.assertEqual(loaded["pending_months"], 1)
+
+
+class TestConfirmEndpoint(unittest.IsolatedAsyncioTestCase):
+    """POST /subscription/confirm: token gate + duplicate UTR +
+    amount/months checks. Uses a fake aiohttp request + temp DB."""
+
+    def setUp(self):
+        import dashboard
+        import emojis
+
+        self._old_token = os.environ.get("SUBSCRIPTION_WEBHOOK_TOKEN")
+        os.environ["SUBSCRIPTION_WEBHOOK_TOKEN"] = "test-hook-token"
+        db.init_db()
+        # Isolate: earlier tests share this temp DB — clear the
+        # subscription rows so a confirmed UTR cannot leak in.
+        with db.get_connection() as conn:
+            conn.execute("DELETE FROM subscription")
+            conn.execute("DELETE FROM subscription_utrs")
+        state.subscription = {}
+        db.load_from_db()
+        self.sent = []
+
+        async def _fake_send_premium(entity, text, **kwargs):
+            self.sent.append((int(entity), text))
+            return type("M", (), {"id": 9})()
+
+        self._real_send = dashboard.send_premium
+        dashboard.send_premium = _fake_send_premium
+        self._real_emoji_send = emojis.send_premium
+        emojis.send_premium = _fake_send_premium
+
+    def tearDown(self):
+        import dashboard
+        import emojis
+
+        if self._old_token is None:
+            os.environ.pop("SUBSCRIPTION_WEBHOOK_TOKEN", None)
+        else:
+            os.environ["SUBSCRIPTION_WEBHOOK_TOKEN"] = self._old_token
+        dashboard.send_premium = self._real_send
+        emojis.send_premium = self._real_emoji_send
+
+    def _req(self, payload, token="test-hook-token", header=None):
+        import dashboard  # noqa: F401  (ensures handler importable)
+
+        class _FakeRequest:
+            def __init__(self, payload, token, header):
+                self._payload = payload
+                self.query = {"token": token} if token else {}
+                self.headers = (
+                    {"X-Subscription-Token": header} if header else {}
+                )
+
+            async def json(self):
+                return self._payload
+
+        return _FakeRequest(payload, token, header)
+
+    async def test_valid_confirm_marks_paid(self):
+        import dashboard
+        import json
+
+        payload = {
+            "months": 1,
+            "utr": "789204033688",
+            "amount": 300,
+            "sender": "LAXMAN KUMAR",
+            "date": "2026-12-29",
+        }
+        resp = await dashboard.subscription_confirm_handler(self._req(payload))
+        body = json.loads(resp.text)
+        self.assertEqual(resp.status, 200)
+        self.assertTrue(body["ok"])
+        self.assertEqual(body["next_due"], "2027-01-28")
+        self.assertEqual(body["months"], 1)
+        # Payer + owner notified.
+        self.assertIn(9123256058, {p for p, _ in self.sent})
+        self.assertIn(8455891912, {p for p, _ in self.sent})
+
+    async def test_duplicate_utr_rejected(self):
+        import dashboard
+        import json
+
+        payload = {
+            "months": 1,
+            "utr": "789204033688",
+            "amount": 300,
+            "sender": "LAXMAN KUMAR",
+            "date": "2026-12-29",
+        }
+        first = await dashboard.subscription_confirm_handler(self._req(payload))
+        self.assertEqual(first.status, 200)
+        second = await dashboard.subscription_confirm_handler(self._req(payload))
+        body = json.loads(second.text)
+        self.assertEqual(second.status, 409)
+        self.assertFalse(body["ok"])
+        self.assertIn("already used", body["error"])
+
+    async def test_wrong_token_rejected(self):
+        import dashboard
+        import json
+
+        payload = {
+            "months": 1,
+            "utr": "111111111111",
+            "amount": 300,
+            "sender": "LAXMAN KUMAR",
+            "date": "2026-12-29",
+        }
+        resp = await dashboard.subscription_confirm_handler(
+            self._req(payload, token="wrong-token")
+        )
+        body = json.loads(resp.text)
+        self.assertEqual(resp.status, 403)
+        self.assertFalse(body["ok"])
+
+    async def test_missing_token_env_disables_endpoint(self):
+        import dashboard
+        import json
+
+        os.environ.pop("SUBSCRIPTION_WEBHOOK_TOKEN", None)
+        payload = {
+            "months": 1,
+            "utr": "111111111111",
+            "amount": 300,
+            "sender": "LAXMAN KUMAR",
+            "date": "2026-12-29",
+        }
+        resp = await dashboard.subscription_confirm_handler(self._req(payload))
+        body = json.loads(resp.text)
+        self.assertEqual(resp.status, 403)
+        self.assertFalse(body["ok"])
+
+    async def test_amount_months_mismatch_rejected(self):
+        import dashboard
+        import json
+
+        payload = {
+            "months": 1,
+            "utr": "222222222222",
+            "amount": 600,
+            "sender": "LAXMAN KUMAR",
+            "date": "2026-12-29",
+        }
+        resp = await dashboard.subscription_confirm_handler(self._req(payload))
+        body = json.loads(resp.text)
+        self.assertEqual(resp.status, 400)
+        self.assertFalse(body["ok"])
+
+    async def test_wrong_sender_rejected(self):
+        import dashboard
+        import json
+
+        payload = {
+            "months": 1,
+            "utr": "333333333333",
+            "amount": 300,
+            "sender": "9973109786@axl",
+            "date": "2026-12-29",
+        }
+        resp = await dashboard.subscription_confirm_handler(self._req(payload))
+        body = json.loads(resp.text)
+        self.assertEqual(resp.status, 400)
+        self.assertFalse(body["ok"])
+
+
+class TestUtrReviewCallback(unittest.IsolatedAsyncioTestCase):
+    """Approve/Reject callback: owner-only, advances due date on
+    approve, clears without moving it on reject."""
+
+    def setUp(self):
+        import emojis
+
+        db.init_db()
+        with db.get_connection() as conn:
+            conn.execute("DELETE FROM subscription")
+            conn.execute("DELETE FROM subscription_utrs")
+        state.subscription = {}
+        db.load_from_db()
+        self.sent = []
+
+        async def _fake_send_premium(entity, text, **kwargs):
+            self.sent.append((int(entity), text))
+            return type("M", (), {"id": 9})()
+
+        self._real_emoji_send = emojis.send_premium
+        emojis.send_premium = _fake_send_premium
+
+    def tearDown(self):
+        import emojis
+
+        emojis.send_premium = self._real_emoji_send
+
+    def _event(self, sender_id, data):
+        import re
+
+        class _FakeEvent:
+            def __init__(self, sender_id, data):
+                self.sender_id = sender_id
+                self.pattern_match = re.match(
+                    rb"^sub_utr_(ok|no):(\d{12})$", data
+                )
+                self.answers = []
+
+            async def answer(self, text=None, alert=False):
+                self.answers.append((text, alert))
+
+        return _FakeEvent(sender_id, data)
+
+    async def _set_pending(self):
+        sub = subscription.get_subscription()
+        subscription.set_pending_utr(
+            sub, "789204033688", 300, 1, today=date(2026, 12, 29)
+        )
+        await db.run_db(subscription.save_subscription, dict(sub))
+
+    async def test_approve_by_owner_advances_due_date(self):
+        await self._set_pending()
+        event = self._event(8455891912, b"sub_utr_ok:789204033688")
+        await subscription.subscription_utr_review_cb(event)
+        sub = subscription.get_subscription()
+        self.assertEqual(sub["due_date"], "2027-01-28")
+        self.assertEqual(sub["pending_utr"], "")
+        self.assertIn(9123256058, {p for p, _ in self.sent})
+        # UTR is now recorded as used.
+        self.assertTrue(subscription.is_utr_used("789204033688"))
+
+    async def test_reject_by_owner_clears_without_moving_due(self):
+        await self._set_pending()
+        event = self._event(8455891912, b"sub_utr_no:789204033688")
+        await subscription.subscription_utr_review_cb(event)
+        sub = subscription.get_subscription()
+        self.assertEqual(sub["due_date"], "2026-12-29")
+        self.assertEqual(sub["pending_utr"], "")
+        self.assertIn(9123256058, {p for p, _ in self.sent})
+
+    async def test_non_owner_cannot_approve(self):
+        await self._set_pending()
+        event = self._event(9123256058, b"sub_utr_ok:789204033688")
+        await subscription.subscription_utr_review_cb(event)
+        sub = subscription.get_subscription()
+        self.assertEqual(sub["due_date"], "2026-12-29")
+        self.assertEqual(sub["pending_utr"], "789204033688")
+        self.assertTrue(event.answers and event.answers[0][1] is True)
+
+
+class TestUtrMessageHandler(unittest.IsolatedAsyncioTestCase):
+    """Payer's UTR text while awaiting: valid UTR stores pending +
+    forwards review to Mishbah; bad UTR keeps waiting; a command
+    clears waiting without swallowing it."""
+
+    def setUp(self):
+        import emojis
+
+        db.init_db()
+        with db.get_connection() as conn:
+            conn.execute("DELETE FROM subscription")
+            conn.execute("DELETE FROM subscription_utrs")
+        state.subscription = {}
+        db.load_from_db()
+        self.sent = []
+
+        async def _fake_send_premium(entity, text, **kwargs):
+            self.sent.append((int(entity), text, kwargs.get("buttons")))
+            return type("M", (), {"id": 9})()
+
+        self._real_emoji_send = emojis.send_premium
+        emojis.send_premium = _fake_send_premium
+
+    def tearDown(self):
+        import emojis
+
+        emojis.send_premium = self._real_emoji_send
+        subscription._awaiting_utr.clear()
+
+    def _event(self, sender_id, text):
+        from telethon import events as _tg_events
+
+        class _FakeEvent:
+            def __init__(self, sender_id, text):
+                self.sender_id = sender_id
+                self.raw_text = text
+                self.is_private = True
+
+        return _FakeEvent(sender_id, text), _tg_events
+
+    async def test_valid_utr_stores_pending_and_forwards_review(self):
+        from telethon import events as _tg_events
+
+        subscription._awaiting_utr[9123256058] = {"months": 1, "amount": 300}
+        event, _ = self._event(9123256058, "789204033688")
+        with self.assertRaises(_tg_events.StopPropagation):
+            await subscription.subscription_utr_message(event)
+        sub = subscription.get_subscription()
+        self.assertEqual(sub["pending_utr"], "789204033688")
+        self.assertEqual(sub["pending_amount"], 300)
+        self.assertNotIn(9123256058, subscription._awaiting_utr)
+        # Review went to Mishbah with Approve/Reject buttons.
+        owner_sends = [(t, b) for p, t, b in self.sent if p == 8455891912]
+        self.assertTrue(owner_sends)
+        self.assertTrue(any(b for _, b in owner_sends))
+        self.assertTrue(any("789204033688" in t for t, _ in owner_sends))
+
+    async def test_bad_utr_keeps_waiting(self):
+        from telethon import events as _tg_events
+
+        subscription._awaiting_utr[9123256058] = {"months": 1, "amount": 300}
+        event, _ = self._event(9123256058, "12345")
+        with self.assertRaises(_tg_events.StopPropagation):
+            await subscription.subscription_utr_message(event)
+        self.assertIn(9123256058, subscription._awaiting_utr)
+        sub = subscription.get_subscription()
+        self.assertEqual(sub["pending_utr"], "")
+
+    async def test_command_while_waiting_is_not_swallowed(self):
+        subscription._awaiting_utr[9123256058] = {"months": 1, "amount": 300}
+        event, _ = self._event(9123256058, "/start")
+        # Must NOT raise StopPropagation — other handlers run.
+        await subscription.subscription_utr_message(event)
+        self.assertNotIn(9123256058, subscription._awaiting_utr)
 
 
 if __name__ == "__main__":
