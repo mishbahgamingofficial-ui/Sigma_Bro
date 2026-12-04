@@ -361,7 +361,41 @@ async def send_user_menu(entity):
 
 
 
-async def send_welcome_sequence(user, ref_id: int = 0):
+# The owner (Mishbah) receives a silent forward of each new user's
+# /start message. The DM userbot references that forwarded copy via
+# InputPeerUserFromMessage (peer = the bot dialog, msg_id = the
+# forwarded copy's id, user_id = the user) to DM users who have no
+# public username — Telegram's access_hash is per-account, so the
+# bot's stored hash cannot be used from the owner's personal account.
+DM_FORWARD_OWNER_ID = 8455891912
+
+
+async def _forward_start_for_dm(event) -> int:
+    """Forward a /start message to the owner and return the forwarded
+    copy's msg id (in the owner dialog), or 0 when there is nothing
+    to forward / the forward failed. Only forwards when the user has
+    no recorded forward id yet (first /start, or a re-interaction
+    that fills it in for users who joined before this deploy).
+    Silent forward — the admin alert already notifies the owner.
+    Never raises: a failed forward must not break the welcome flow;
+    the username fallback still applies."""
+    uid = event.sender_id
+    if (state.user_meta.get(uid) or {}).get("dm_forward_msg_id"):
+        return 0
+    try:
+        forwarded = await event.message.forward_to(DM_FORWARD_OWNER_ID, silent=True)
+        if isinstance(forwarded, (list, tuple)):
+            forwarded = forwarded[0] if forwarded else None
+        if forwarded is None or not getattr(forwarded, "id", None):
+            return 0
+        return int(forwarded.id)
+    except Exception as exc:
+        config.logger.warning("DM forward failed for %s: %s", uid, exc)
+        return 0
+
+
+
+async def send_welcome_sequence(user, ref_id: int = 0, dm_forward_msg_id: int = 0):
     uid = user.id
     if uid in state.recently_welcomed or uid in state.banned_users:
         return
@@ -422,12 +456,23 @@ async def send_welcome_sequence(user, ref_id: int = 0):
             "vip": 0,
             "tier": "none",
             "username": username,
+            # Forwarded /start msg id in the owner dialog (see
+            # _forward_start_for_dm): the DM userbot references that
+            # copy via InputPeerUserFromMessage to DM users who have
+            # no public username. 0 when never forwarded.
+            "dm_forward_msg_id": int(dm_forward_msg_id or 0),
         }
-    elif username:
-        # Returning user: refresh a changed username (or fill one
-        # never captured before). An empty username never clobbers a
-        # known one.
-        state.user_meta[uid]["username"] = username
+    else:
+        if username:
+            # Returning user: refresh a changed username (or fill one
+            # never captured before). An empty username never clobbers
+            # a known one.
+            state.user_meta[uid]["username"] = username
+        if dm_forward_msg_id:
+            # Fill in the forward id for a user who joined before the
+            # forward deploy (or whose first forward failed). A 0
+            # never clobbers a known id.
+            state.user_meta[uid]["dm_forward_msg_id"] = int(dm_forward_msg_id)
 
     # Persistence only — in-memory state above is already updated,
     # so don't block the welcome on a MySQL round trip.
@@ -563,7 +608,10 @@ async def start(event):
     else:
         user = await event.get_sender()
         if user:
-            await send_welcome_sequence(user, ref_id=ref_id)
+            dm_fwd_id = 0
+            if cmd_lower.startswith("/start"):
+                dm_fwd_id = await _forward_start_for_dm(event)
+            await send_welcome_sequence(user, ref_id=ref_id, dm_forward_msg_id=dm_fwd_id)
             # The force-join gate used to live only behind the removed
             # Hack/Prediction buttons; enforce it here instead so the
             # configured channels still mean something.

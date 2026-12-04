@@ -100,7 +100,7 @@ _MYSQL_DDL = {
         "blocked BIGINT DEFAULT 0, joined_date TEXT, "
         "referred_by BIGINT DEFAULT 0, referrals BIGINT DEFAULT 0, "
         "last_seen TEXT, vip BIGINT DEFAULT 0, "
-        "tier TEXT DEFAULT 'none', username VARCHAR(32) DEFAULT '') "
+        "tier TEXT DEFAULT 'none', username VARCHAR(32) DEFAULT '', dm_forward_msg_id BIGINT DEFAULT 0) "
         "DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci"
     ),
     "messages": (
@@ -1018,6 +1018,11 @@ def init_db():
             # so the bot's stored hash is unusable from a user account.
             # VARCHAR (not TEXT): MySQL forbids DEFAULT on TEXT.
             ("username", "VARCHAR(32) DEFAULT ''"),
+            # Forwarded /start msg id in the owner dialog (2026-12-04):
+            # the DM userbot references that copy via
+            # InputPeerUserFromMessage to DM users who have no public
+            # username. BIGINT: a Telegram message id.
+            ("dm_forward_msg_id", "BIGINT DEFAULT 0"),
         ]
         for col_name, col_def in migrations:
             if col_name not in existing_cols:
@@ -1103,13 +1108,15 @@ def load_from_db():
         _user_cols = table_columns(conn, "users")
         _has_tier = "tier" in _user_cols
         _has_username = "username" in _user_cols
+        _has_dm_forward = "dm_forward_msg_id" in _user_cols
         cur.execute(
             "SELECT user_id, access_hash, blocked, joined_date, referred_by, referrals, last_seen, vip "
             + (", tier " if _has_tier else ", 'none' ")
             + (", username " if _has_username else ", '' ")
+            + (", dm_forward_msg_id " if _has_dm_forward else ", 0 ")
             + "FROM users"
         )
-        for uid, hsh, blk, jdate, ref_by, refs, lseen, vip_flag, tier_val, username_val in cur.fetchall():
+        for uid, hsh, blk, jdate, ref_by, refs, lseen, vip_flag, tier_val, username_val, dm_fwd in cur.fetchall():
             state.tracked_users[uid] = hsh
             if jdate:
                 state.user_join_dates[uid] = jdate[:10]
@@ -1130,6 +1137,7 @@ def load_from_db():
                 "vip": int(vip_flag or 0),
                 "tier": _tier if _tier is not None else ("diamond" if vip_flag else "none"),
                 "username": username_val or "",
+                "dm_forward_msg_id": int(dm_fwd or 0),
             }
 
         cur.execute("SELECT step, msg_type, text, msg_id, from_chat FROM messages")
@@ -1321,11 +1329,16 @@ def save_user(uid: int, access_hash: int, blocked: bool = False):
     # access_hash is per-account. Empty when the user has none.
     # Telegram usernames are at most 32 chars.
     username = (meta.get("username") or "")[:32]
+    # Forwarded /start msg id in the owner dialog (see
+    # handlers._forward_start_for_dm): the DM userbot references that
+    # copy via InputPeerUserFromMessage to DM users with no public
+    # username. 0 when never forwarded.
+    dm_forward_msg_id = int(meta.get("dm_forward_msg_id") or 0)
     with get_connection() as conn:
         conn.execute(
             """INSERT OR REPLACE INTO users 
-               (user_id, access_hash, blocked, joined_date, referred_by, referrals, last_seen, vip, tier, username)
-               VALUES (?,?,?,?,?,?,?,?,?,?)""",
+               (user_id, access_hash, blocked, joined_date, referred_by, referrals, last_seen, vip, tier, username, dm_forward_msg_id)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
             (
                 uid,
                 access_hash,
@@ -1337,6 +1350,7 @@ def save_user(uid: int, access_hash: int, blocked: bool = False):
                 vip_flag,
                 tier,
                 username,
+                dm_forward_msg_id,
             ),
         )
 
@@ -1768,6 +1782,15 @@ def restore_from_dict(data: dict):
                 )
             except Exception:
                 pass
+        # Users gained a dm_forward_msg_id column (2026-12-04, DM
+        # userbot forward-message resolution); same pattern.
+        if "dm_forward_msg_id" not in _u_cols:
+            try:
+                conn.execute(
+                    "ALTER TABLE users ADD COLUMN dm_forward_msg_id BIGINT DEFAULT 0"
+                )
+            except Exception:
+                pass
 
         _user_rows = []
         for uid, hsh in state.tracked_users.items():
@@ -1788,13 +1811,14 @@ def restore_from_dict(data: dict):
                     1 if _rtier == "diamond" else 0,
                     _rtier,
                     (meta.get("username") or "")[:32],
+                    int(meta.get("dm_forward_msg_id") or 0),
                 )
             )
         _bulk_execute(
             conn,
             """INSERT OR REPLACE INTO users
-               (user_id, access_hash, blocked, joined_date, referred_by, referrals, last_seen, vip, tier, username)
-               VALUES (?,?,?,?,?,?,?,?,?,?)""",
+               (user_id, access_hash, blocked, joined_date, referred_by, referrals, last_seen, vip, tier, username, dm_forward_msg_id)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
             _user_rows,
         )
         for uid in state.banned_users:
