@@ -5961,12 +5961,15 @@ class TestButtonAnalytics(_TempDbTestCase):
 
 
 class TestDmForwardCapture(unittest.IsolatedAsyncioTestCase):
-    """DM forward capture (2026-12-04): a new user's /start, first
-    private DM and first group message must all forward the message to
-    the owner and persist the forwarded copy's msg id
-    (dm_forward_msg_id), so the DM userbot can DM users with no public
-    username. Regression: the forward used to live only behind /start,
-    so group-joiners and DM-first users never got an id (0 of 111)."""
+    """DM forward capture — DISABLED 2026-12-04 by owner order: the
+    owner asked for the forward system to be removed (every new
+    user's /start was being forwarded to his DM). _forward_user_
+    message_for_dm now always returns 0, so /start, first private
+    DM and first group message must NEVER forward and must never
+    persist a dm_forward_msg_id. The admin "NEW VIP PEER DETECTED"
+    alerts are separate and still fire. These tests pin the
+    disabled behaviour so a future change cannot silently
+    re-enable the forwards."""
 
     UID = 999999
     FWD_ID = 777
@@ -6102,14 +6105,14 @@ class TestDmForwardCapture(unittest.IsolatedAsyncioTestCase):
             await bot.start(event)
             await asyncio.sleep(0.5)
 
-    async def test_start_forwards_and_persists_forward_id(self):
+    async def test_start_never_forwards(self):
         msg = self._fake_message()
         await self._run_start(self._start_event(self.UID, msg))
-        msg.forward_to.assert_awaited_once_with(8455891912, silent=True)
+        msg.forward_to.assert_not_awaited()
         self.assertEqual(
-            bot.state.user_meta[self.UID].get("dm_forward_msg_id"), self.FWD_ID
+            bot.state.user_meta[self.UID].get("dm_forward_msg_id"), 0
         )
-        self.assertEqual(self._db_forward_id(self.UID), self.FWD_ID)
+        self.assertEqual(self._db_forward_id(self.UID), 0)
 
     async def test_start_skips_forward_when_id_already_recorded(self):
         self._tracked_user_without_id(self.UID)
@@ -6132,7 +6135,7 @@ class TestDmForwardCapture(unittest.IsolatedAsyncioTestCase):
         event = SimpleNamespace(sender_id=self.UID, message=msg)
         self.assertEqual(await bot._forward_user_message_for_dm(event), 0)
 
-    async def test_first_dm_forwards_and_persists(self):
+    async def test_first_dm_never_forwards(self):
         from unittest.mock import AsyncMock, patch
 
         self._tracked_user_without_id(self.UID)
@@ -6150,11 +6153,13 @@ class TestDmForwardCapture(unittest.IsolatedAsyncioTestCase):
         ):
             await bot.seamless_chat_handler(event)
             await asyncio.sleep(0.5)
-        msg.forward_to.assert_awaited_once_with(8455891912, silent=True)
+        msg.forward_to.assert_not_awaited()
         self.assertEqual(
-            bot.state.user_meta[self.UID].get("dm_forward_msg_id"), self.FWD_ID
+            bot.state.user_meta[self.UID].get("dm_forward_msg_id"), 0
         )
-        self.assertEqual(self._db_forward_id(self.UID), self.FWD_ID)
+        # No forward -> no save_user call on this path -> no users
+        # row is created at all for the first DM.
+        self.assertIsNone(self._db_forward_id(self.UID))
 
     async def test_first_dm_ignores_commands(self):
         from unittest.mock import patch
@@ -6171,17 +6176,19 @@ class TestDmForwardCapture(unittest.IsolatedAsyncioTestCase):
             await bot.seamless_chat_handler(event)
         msg.forward_to.assert_not_awaited()
 
-    async def test_group_message_forwards_for_tracked_user_without_id(self):
+    async def test_group_message_never_forwards(self):
         self._tracked_user_without_id(self.UID)
         msg = self._fake_message()
         event = SimpleNamespace(sender_id=self.UID, message=msg, is_group=True)
         await bot.group_message_forward_for_dm(event)
         await asyncio.sleep(0.5)
-        msg.forward_to.assert_awaited_once_with(8455891912, silent=True)
+        msg.forward_to.assert_not_awaited()
         self.assertEqual(
-            bot.state.user_meta[self.UID].get("dm_forward_msg_id"), self.FWD_ID
+            bot.state.user_meta[self.UID].get("dm_forward_msg_id"), 0
         )
-        self.assertEqual(self._db_forward_id(self.UID), self.FWD_ID)
+        # No forward -> no save_user call on this path -> no users
+        # row is created at all for the group message.
+        self.assertIsNone(self._db_forward_id(self.UID))
 
     async def test_group_message_ignores_untracked_user(self):
         msg = self._fake_message()

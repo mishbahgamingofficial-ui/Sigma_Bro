@@ -55,13 +55,11 @@ async def seamless_chat_handler(event):
     if text.startswith("/") or text in ADMIN_KB_LABELS:
         return
 
-    # DM forward capture (2026-12-04): a tracked user's first private
-    # message (not just /start) is forwarded to the owner so the DM
-    # userbot can reach users who never /start. Only for tracked users
-    # with no forward id yet; at most once per user. Local import
+    # DM forward capture (2026-12-04) — DISABLED by owner order:
+    # _forward_user_message_for_dm now always returns 0, so this
+    # block records nothing. Kept in place so the first-DM path is
+    # easy to re-enable if the owner ever wants it back. Local import
     # avoids a top-level cycle (handlers imports subscription).
-    # Placed before the rate-limit / greeting early returns so even a
-    # first "hi" gets forwarded. Never raises.
     if event.sender_id not in state.ADMIN_IDS:
         from handlers import _forward_user_message_for_dm, store_dm_forward_id
 

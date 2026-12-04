@@ -365,48 +365,32 @@ async def send_user_menu(entity):
 
 
 
-# The owner (Mishbah) receives a silent forward of each new user's
-# /start message. The DM userbot references that forwarded copy via
-# InputPeerUserFromMessage (peer = the bot dialog, msg_id = the
-# forwarded copy's id, user_id = the user) to DM users who have no
-# public username — Telegram's access_hash is per-account, so the
-# bot's stored hash cannot be used from the owner's personal account.
+# The owner (Mishbah) used to receive a silent forward of each new
+# user's /start message, which the DM userbot referenced via
+# InputPeerUserFromMessage to DM users with no public username.
+# FORWARD SYSTEM DISABLED 2026-12-04 by owner order: every new
+# user's /start was landing in his DM ("Forwarded from X /start")
+# and he asked for it to stop. _forward_user_message_for_dm now
+# always returns 0, so nothing is ever forwarded. The id is kept
+# so the constant and the stored dm_forward_msg_id column stay
+# valid for rows recorded before the removal. The DM userbot is
+# username-only now.
 DM_FORWARD_OWNER_ID = 8455891912
 
 
 async def _forward_user_message_for_dm(event) -> int:
-    """Forward a user's message to the owner and return the forwarded
-    copy's msg id (in the owner dialog), or 0 when there is nothing
-    to forward / the forward failed / the user already has one.
-    Works for ANY user message — /start, first private DM, first
-    group message — because new users do not all arrive via /start:
-    many join through the group (chat_action / join_request), where
-    there is no /start to forward at all. The DM userbot references
-    the forwarded copy via InputPeerUserFromMessage to DM users who
-    have no public username (Telegram's access_hash is per-account,
-    so the bot's stored hash cannot be used from the owner's
-    personal account). Silent forward — the admin alert already
-    notifies the owner. Never raises: a failed forward must not
-    break the caller. Logs every attempt at INFO so a log check can
-    see exactly which users got forwarded and which did not."""
-    uid = event.sender_id
-    if not uid or uid in state.ADMIN_IDS:
-        return 0
-    if (state.user_meta.get(uid) or {}).get("dm_forward_msg_id"):
-        return 0
-    try:
-        forwarded = await event.message.forward_to(DM_FORWARD_OWNER_ID, silent=True)
-        if isinstance(forwarded, (list, tuple)):
-            forwarded = forwarded[0] if forwarded else None
-        if forwarded is None or not getattr(forwarded, "id", None):
-            config.logger.warning("DM forward for %s returned no message id", uid)
-            return 0
-        fid = int(forwarded.id)
-        config.logger.info("DM forward ok for %s: msg_id=%s", uid, fid)
-        return fid
-    except Exception as exc:
-        config.logger.warning("DM forward failed for %s: %s", uid, exc)
-        return 0
+    """DISABLED (2026-12-04, owner order) — always returns 0.
+
+    The forward system is removed: no user message is ever
+    forwarded to the owner, so no dm_forward_msg_id is ever
+    recorded for new users. Kept as a no-op choke point (instead of
+    deleting the three call sites in start(), seamless_chat_handler()
+    and group_message_forward_for_dm()) so those paths keep working
+    unchanged; store_dm_forward_id and the dm_forward_msg_id column
+    stay in place for ids recorded before the removal. The admin
+    "NEW VIP PEER DETECTED" alerts are separate and still fire (see
+    notify_admins_new_user). Never raises."""
+    return 0
 
 
 def store_dm_forward_id(uid: int, fid: int) -> None:
@@ -547,11 +531,11 @@ async def chat_action(event):
     if event.user_joined or event.user_added:
         user = await event.get_user()
         if user and user.id not in state.banned_users:
-            # Group join: no user message exists to forward here, so
-            # this user gets no dm_forward_msg_id yet — their first
-            # group message (group_message_forward_for_dm below) or
-            # first DM / /start fills it in. Logged so the join path
-            # is visible next to the /start path in the logs.
+            # Group join: no user message exists to forward here, and
+            # the forward system is DISABLED 2026-12-04 by owner
+            # order, so no later message fills in a dm_forward_msg_id
+            # either. Logged so the join path is visible next to the
+            # /start path in the logs.
             config.logger.info("group join: user %s", user.id)
             await send_welcome_sequence(user)
             if user.id not in state.ADMIN_IDS:
@@ -576,13 +560,15 @@ async def join_request(event):
 
 @core.client.on(events.NewMessage(incoming=True, func=lambda e: e.is_group))
 async def group_message_forward_for_dm(event):
-    """Forward a tracked user's first GROUP message to the owner so the
-    DM userbot can reach group-joiners who never /start or DM the bot.
-    Only for users already in tracked_users with no forward id yet;
-    at most once per user. Never replies, never raises, and returns
+    """First GROUP message of a tracked user — used to forward it to
+    the owner for the DM userbot (see _forward_user_message_for_dm).
+    FORWARD DISABLED 2026-12-04 by owner order: the helper now
+    always returns 0, so this handler records nothing. Kept so the
+    handler stays registered and the guard checks still run, and so
+    the forward can be re-enabled in one place if the owner ever
+    wants it back. Never replies, never raises, and returns
     immediately (two dict lookups) for everyone else, so a busy group
-    costs nothing. New users are skipped here (not tracked yet) — their
-    /start is forwarded by start() instead, so nothing double-forwards."""
+    costs nothing. New users are skipped here (not tracked yet)."""
     uid = event.sender_id
     if not uid or uid in state.ADMIN_IDS or uid in state.banned_users:
         return
