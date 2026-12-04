@@ -2646,11 +2646,18 @@ class TestContactSupportMessageButton(unittest.IsolatedAsyncioTestCase):
         bot.init_db()
         bot.custom_buttons.clear()
         bot.user_chat_state.clear()
+        # HIDE_SUPPORT_BUTTON is read at menu-build time; keep it out
+        # of every test here except the ones that set it explicitly.
+        self._old_hide_support = os.environ.pop("HIDE_SUPPORT_BUTTON", None)
 
     def tearDown(self):
         bot.custom_buttons.clear()
         bot.user_chat_state.clear()
         bot.DB_PATH = self._old_db_path
+        if self._old_hide_support is None:
+            os.environ.pop("HIDE_SUPPORT_BUTTON", None)
+        else:
+            os.environ["HIDE_SUPPORT_BUTTON"] = self._old_hide_support
         try:
             os.remove(self._tmp_db)
         except OSError:
@@ -2667,6 +2674,37 @@ class TestContactSupportMessageButton(unittest.IsolatedAsyncioTestCase):
 
     def test_menu_rows_without_custom_buttons_is_only_support(self):
         rows = bot.build_user_menu_rows()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0][0].text, "Contact Support")
+
+    def test_menu_rows_hide_support_when_env_set(self):
+        # HIDE_SUPPORT_BUTTON=1 hides Contact Support but the
+        # admin-created custom buttons (e.g. Contact Expert) stay.
+        bot.create_custom_button("Bak", "Nuvvu", "grey", 111)
+        os.environ["HIDE_SUPPORT_BUTTON"] = "1"
+        try:
+            rows = bot.build_user_menu_rows()
+        finally:
+            del os.environ["HIDE_SUPPORT_BUTTON"]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0][0].text, "Bak")
+        texts = [b.text for row in rows for b in row]
+        self.assertNotIn("Contact Support", texts)
+
+    def test_menu_rows_hide_support_strips_whitespace(self):
+        os.environ["HIDE_SUPPORT_BUTTON"] = " 1 "
+        try:
+            rows = bot.build_user_menu_rows()
+        finally:
+            del os.environ["HIDE_SUPPORT_BUTTON"]
+        self.assertEqual(rows, [])
+
+    def test_menu_rows_support_shown_when_env_empty(self):
+        os.environ["HIDE_SUPPORT_BUTTON"] = ""
+        try:
+            rows = bot.build_user_menu_rows()
+        finally:
+            del os.environ["HIDE_SUPPORT_BUTTON"]
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0][0].text, "Contact Support")
 

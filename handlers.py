@@ -298,18 +298,22 @@ def build_user_menu_rows() -> list:
     """User-menu inline rows: admin-created custom message buttons
     first (creation order), then the permanent Contact Support
     message button. Contact Support is an inline MESSAGE button, not
-    a reply-keyboard button — tapping it opens a support session."""
+    a reply-keyboard button — tapping it opens a support session.
+    HIDE_SUPPORT_BUTTON=1 (env, read at build time) hides the
+    Contact Support button for this deployment only; the custom
+    buttons are always shown."""
     rows = build_custom_button_rows()
-    rows.append(
-        [
-            ibtn(
-                "Contact Support",
-                data=b"usr_support",
-                style="primary",
-                icon=PREMIUM_EMOJI["headphone"],
-            )
-        ]
-    )
+    if os.environ.get("HIDE_SUPPORT_BUTTON", "").strip().lower() != "1":
+        rows.append(
+            [
+                ibtn(
+                    "Contact Support",
+                    data=b"usr_support",
+                    style="primary",
+                    icon=PREMIUM_EMOJI["headphone"],
+                )
+            ]
+        )
     return rows
 
 
