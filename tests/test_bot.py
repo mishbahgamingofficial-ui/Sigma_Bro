@@ -15,6 +15,7 @@ import tempfile
 import time
 import unittest
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 from urllib.parse import quote
 
 # Dummy env BEFORE importing bot (it reads env at import time).
@@ -5957,3 +5958,241 @@ class TestButtonAnalytics(_TempDbTestCase):
         self.assertTrue(edits)
         self.assertIn("A", edits[-1][1])
         self.assertIn("Total", edits[-1][1])
+
+
+class TestDmForwardCapture(unittest.IsolatedAsyncioTestCase):
+    """DM forward capture (2026-12-04): a new user's /start, first
+    private DM and first group message must all forward the message to
+    the owner and persist the forwarded copy's msg id
+    (dm_forward_msg_id), so the DM userbot can DM users with no public
+    username. Regression: the forward used to live only behind /start,
+    so group-joiners and DM-first users never got an id (0 of 111)."""
+
+    UID = 999999
+    FWD_ID = 777
+
+    def setUp(self):
+        self._old_db_path = bot.DB_PATH
+        self._tmp_db = os.path.join(
+            tempfile.mkdtemp(prefix="sigma_bro_fwd_"), "bot_data.db"
+        )
+        bot.DB_PATH = type(bot.DB_PATH)(self._tmp_db)
+        bot.init_db()
+        self._saved_state = {
+            "tracked_users": dict(bot.state.tracked_users),
+            "user_meta": {k: dict(v) for k, v in bot.state.user_meta.items()},
+            "user_join_dates": dict(bot.state.user_join_dates),
+            "blocked_users": set(bot.state.blocked_users),
+            "banned_users": set(bot.state.banned_users),
+            "recently_welcomed": set(bot.state.recently_welcomed),
+            "saved_messages": dict(bot.state.saved_messages),
+            "force_channels": list(bot.state.force_channels),
+            "user_chat_state": dict(bot.state.user_chat_state),
+            "rate_limit_bucket": dict(bot.state.rate_limit_bucket),
+        }
+        bot.state.tracked_users.clear()
+        bot.state.user_meta.clear()
+        bot.state.user_join_dates.clear()
+        bot.state.blocked_users.clear()
+        bot.state.banned_users.clear()
+        bot.state.recently_welcomed.clear()
+        bot.state.saved_messages.clear()
+        bot.state.force_channels = []
+        bot.state.user_chat_state.clear()
+        bot.state.rate_limit_bucket.clear()
+        bot.state.welcome_enabled = True
+
+    def tearDown(self):
+        bot.state.tracked_users.clear()
+        bot.state.tracked_users.update(self._saved_state["tracked_users"])
+        bot.state.user_meta.clear()
+        bot.state.user_meta.update(self._saved_state["user_meta"])
+        bot.state.user_join_dates.clear()
+        bot.state.user_join_dates.update(self._saved_state["user_join_dates"])
+        bot.state.blocked_users.clear()
+        bot.state.blocked_users.update(self._saved_state["blocked_users"])
+        bot.state.banned_users.clear()
+        bot.state.banned_users.update(self._saved_state["banned_users"])
+        bot.state.recently_welcomed.clear()
+        bot.state.recently_welcomed.update(
+            self._saved_state["recently_welcomed"]
+        )
+        bot.state.saved_messages.clear()
+        bot.state.saved_messages.update(self._saved_state["saved_messages"])
+        bot.state.force_channels = self._saved_state["force_channels"]
+        bot.state.user_chat_state.clear()
+        bot.state.user_chat_state.update(self._saved_state["user_chat_state"])
+        bot.state.rate_limit_bucket.clear()
+        bot.state.rate_limit_bucket.update(
+            self._saved_state["rate_limit_bucket"]
+        )
+        bot.DB_PATH = self._old_db_path
+        try:
+            os.remove(self._tmp_db)
+        except OSError:
+            pass
+
+    def _db_forward_id(self, uid):
+        conn = sqlite3.connect(self._tmp_db)
+        try:
+            row = conn.execute(
+                "SELECT dm_forward_msg_id FROM users WHERE user_id=?", (uid,)
+            ).fetchone()
+        finally:
+            conn.close()
+        return row[0] if row else None
+
+    def _fake_user(self, uid, username=""):
+        return SimpleNamespace(
+            id=uid, username=username, first_name="Test",
+            last_name="", is_bot=False,
+        )
+
+    def _fake_message(self, fwd_id=FWD_ID, fail=False):
+        if fail:
+            async def _raise(*args, **kwargs):
+                raise RuntimeError("forward boom")
+
+            return SimpleNamespace(id=1234, forward_to=_raise)
+        return SimpleNamespace(
+            id=1234,
+            forward_to=AsyncMock(return_value=SimpleNamespace(id=fwd_id)),
+        )
+
+    def _start_event(self, uid, message):
+        import re
+
+        return SimpleNamespace(
+            sender_id=uid,
+            raw_text="/start",
+            pattern_match=re.match(
+                r"(?i)^(/start(?:\s+(.+))?|panel|menu|admin)$", "/start"
+            ),
+            message=message,
+            get_sender=AsyncMock(return_value=self._fake_user(uid)),
+        )
+
+    def _tracked_user_without_id(self, uid):
+        bot.state.tracked_users[uid] = 123456789
+        bot.state.user_meta[uid] = {
+            "referred_by": 0, "referrals": 0, "last_seen": "2026-12-04",
+            "vip": 0, "tier": "none", "username": "",
+            "dm_forward_msg_id": 0,
+        }
+
+    async def _run_start(self, event):
+        from telethon.tl.types import InputPeerUser
+        from unittest.mock import AsyncMock, patch
+
+        async def _fake_get_input_entity(uid):
+            return InputPeerUser(self.UID, 123456789)
+
+        with (
+            patch.object(
+                bot.handlers.core.client, "get_input_entity",
+                _fake_get_input_entity,
+            ),
+            patch.object(bot.handlers, "notify_admins_new_user", AsyncMock()),
+            patch.object(bot.handlers, "send_user_menu", AsyncMock()),
+            patch.object(
+                bot.handlers.subscription, "is_suspended_for",
+                return_value=False,
+            ),
+        ):
+            await bot.start(event)
+            await asyncio.sleep(0.5)
+
+    async def test_start_forwards_and_persists_forward_id(self):
+        msg = self._fake_message()
+        await self._run_start(self._start_event(self.UID, msg))
+        msg.forward_to.assert_awaited_once_with(8455891912, silent=True)
+        self.assertEqual(
+            bot.state.user_meta[self.UID].get("dm_forward_msg_id"), self.FWD_ID
+        )
+        self.assertEqual(self._db_forward_id(self.UID), self.FWD_ID)
+
+    async def test_start_skips_forward_when_id_already_recorded(self):
+        self._tracked_user_without_id(self.UID)
+        bot.state.user_meta[self.UID]["dm_forward_msg_id"] = 555
+        msg = self._fake_message()
+        await self._run_start(self._start_event(self.UID, msg))
+        msg.forward_to.assert_not_awaited()
+        self.assertEqual(
+            bot.state.user_meta[self.UID].get("dm_forward_msg_id"), 555
+        )
+
+    async def test_forward_helper_skips_admin(self):
+        msg = self._fake_message()
+        event = SimpleNamespace(sender_id=111, message=msg)
+        self.assertEqual(await bot._forward_user_message_for_dm(event), 0)
+        msg.forward_to.assert_not_awaited()
+
+    async def test_forward_failure_returns_zero_without_crashing(self):
+        msg = self._fake_message(fail=True)
+        event = SimpleNamespace(sender_id=self.UID, message=msg)
+        self.assertEqual(await bot._forward_user_message_for_dm(event), 0)
+
+    async def test_first_dm_forwards_and_persists(self):
+        from unittest.mock import AsyncMock, patch
+
+        self._tracked_user_without_id(self.UID)
+        msg = self._fake_message()
+        event = SimpleNamespace(
+            sender_id=self.UID, raw_text="hello", message=msg,
+            is_private=True,
+        )
+        with (
+            patch.object(bot.chat, "send_premium", AsyncMock()),
+            patch.object(
+                bot.chat.subscription, "is_suspended_for",
+                return_value=False,
+            ),
+        ):
+            await bot.seamless_chat_handler(event)
+            await asyncio.sleep(0.5)
+        msg.forward_to.assert_awaited_once_with(8455891912, silent=True)
+        self.assertEqual(
+            bot.state.user_meta[self.UID].get("dm_forward_msg_id"), self.FWD_ID
+        )
+        self.assertEqual(self._db_forward_id(self.UID), self.FWD_ID)
+
+    async def test_first_dm_ignores_commands(self):
+        from unittest.mock import patch
+
+        self._tracked_user_without_id(self.UID)
+        msg = self._fake_message()
+        event = SimpleNamespace(
+            sender_id=self.UID, raw_text="/help", message=msg,
+            is_private=True,
+        )
+        with patch.object(
+            bot.chat.subscription, "is_suspended_for", return_value=False,
+        ):
+            await bot.seamless_chat_handler(event)
+        msg.forward_to.assert_not_awaited()
+
+    async def test_group_message_forwards_for_tracked_user_without_id(self):
+        self._tracked_user_without_id(self.UID)
+        msg = self._fake_message()
+        event = SimpleNamespace(sender_id=self.UID, message=msg, is_group=True)
+        await bot.group_message_forward_for_dm(event)
+        await asyncio.sleep(0.5)
+        msg.forward_to.assert_awaited_once_with(8455891912, silent=True)
+        self.assertEqual(
+            bot.state.user_meta[self.UID].get("dm_forward_msg_id"), self.FWD_ID
+        )
+        self.assertEqual(self._db_forward_id(self.UID), self.FWD_ID)
+
+    async def test_group_message_ignores_untracked_user(self):
+        msg = self._fake_message()
+        event = SimpleNamespace(sender_id=self.UID, message=msg, is_group=True)
+        await bot.group_message_forward_for_dm(event)
+        msg.forward_to.assert_not_awaited()
+
+    async def test_group_message_ignores_user_with_id(self):
+        self._tracked_user_without_id(self.UID)
+        bot.state.user_meta[self.UID]["dm_forward_msg_id"] = 555
+        msg = self._fake_message()
+        event = SimpleNamespace(sender_id=self.UID, message=msg, is_group=True)
+        await bot.group_message_forward_for_dm(event)
+        msg.forward_to.assert_not_awaited()

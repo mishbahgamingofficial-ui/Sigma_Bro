@@ -374,16 +374,24 @@ async def send_user_menu(entity):
 DM_FORWARD_OWNER_ID = 8455891912
 
 
-async def _forward_start_for_dm(event) -> int:
-    """Forward a /start message to the owner and return the forwarded
+async def _forward_user_message_for_dm(event) -> int:
+    """Forward a user's message to the owner and return the forwarded
     copy's msg id (in the owner dialog), or 0 when there is nothing
-    to forward / the forward failed. Only forwards when the user has
-    no recorded forward id yet (first /start, or a re-interaction
-    that fills it in for users who joined before this deploy).
-    Silent forward — the admin alert already notifies the owner.
-    Never raises: a failed forward must not break the welcome flow;
-    the username fallback still applies."""
+    to forward / the forward failed / the user already has one.
+    Works for ANY user message — /start, first private DM, first
+    group message — because new users do not all arrive via /start:
+    many join through the group (chat_action / join_request), where
+    there is no /start to forward at all. The DM userbot references
+    the forwarded copy via InputPeerUserFromMessage to DM users who
+    have no public username (Telegram's access_hash is per-account,
+    so the bot's stored hash cannot be used from the owner's
+    personal account). Silent forward — the admin alert already
+    notifies the owner. Never raises: a failed forward must not
+    break the caller. Logs every attempt at INFO so a log check can
+    see exactly which users got forwarded and which did not."""
     uid = event.sender_id
+    if not uid or uid in state.ADMIN_IDS:
+        return 0
     if (state.user_meta.get(uid) or {}).get("dm_forward_msg_id"):
         return 0
     try:
@@ -391,11 +399,29 @@ async def _forward_start_for_dm(event) -> int:
         if isinstance(forwarded, (list, tuple)):
             forwarded = forwarded[0] if forwarded else None
         if forwarded is None or not getattr(forwarded, "id", None):
+            config.logger.warning("DM forward for %s returned no message id", uid)
             return 0
-        return int(forwarded.id)
+        fid = int(forwarded.id)
+        config.logger.info("DM forward ok for %s: msg_id=%s", uid, fid)
+        return fid
     except Exception as exc:
         config.logger.warning("DM forward failed for %s: %s", uid, exc)
         return 0
+
+
+def store_dm_forward_id(uid: int, fid: int) -> None:
+    """Record a forwarded-message id in user_meta and persist it.
+    No-op when fid is 0, the user has no meta yet, or one is already
+    recorded. Used by the DM / group paths, where there is no
+    send_welcome_sequence call to carry the id (the /start path
+    passes it through send_welcome_sequence instead)."""
+    if not fid:
+        return
+    meta = state.user_meta.get(uid)
+    if meta is None or meta.get("dm_forward_msg_id"):
+        return
+    meta["dm_forward_msg_id"] = int(fid)
+    schedule_db(save_user, uid, state.tracked_users.get(uid, 0), blocked=False)
 
 
 
@@ -521,6 +547,12 @@ async def chat_action(event):
     if event.user_joined or event.user_added:
         user = await event.get_user()
         if user and user.id not in state.banned_users:
+            # Group join: no user message exists to forward here, so
+            # this user gets no dm_forward_msg_id yet — their first
+            # group message (group_message_forward_for_dm below) or
+            # first DM / /start fills it in. Logged so the join path
+            # is visible next to the /start path in the logs.
+            config.logger.info("group join: user %s", user.id)
             await send_welcome_sequence(user)
             if user.id not in state.ADMIN_IDS:
                 await send_user_menu(user)
@@ -532,12 +564,35 @@ async def join_request(event):
     try:
         if event.user_id in state.banned_users:
             return
+        config.logger.info("group join-request: user %s", event.user_id)
         user = await core.client.get_entity(event.user_id)
         await send_welcome_sequence(user)
         if event.user_id not in state.ADMIN_IDS:
             await send_user_menu(user)
     except Exception:
         pass
+
+
+
+@core.client.on(events.NewMessage(incoming=True, func=lambda e: e.is_group))
+async def group_message_forward_for_dm(event):
+    """Forward a tracked user's first GROUP message to the owner so the
+    DM userbot can reach group-joiners who never /start or DM the bot.
+    Only for users already in tracked_users with no forward id yet;
+    at most once per user. Never replies, never raises, and returns
+    immediately (two dict lookups) for everyone else, so a busy group
+    costs nothing. New users are skipped here (not tracked yet) — their
+    /start is forwarded by start() instead, so nothing double-forwards."""
+    uid = event.sender_id
+    if not uid or uid in state.ADMIN_IDS or uid in state.banned_users:
+        return
+    if uid not in state.tracked_users:
+        return
+    if (state.user_meta.get(uid) or {}).get("dm_forward_msg_id"):
+        return
+    fid = await _forward_user_message_for_dm(event)
+    if fid:
+        store_dm_forward_id(uid, fid)
 
 
 
@@ -614,7 +669,12 @@ async def start(event):
         if user:
             dm_fwd_id = 0
             if cmd_lower.startswith("/start"):
-                dm_fwd_id = await _forward_start_for_dm(event)
+                config.logger.info(
+                    "/start from %s (new=%s)",
+                    event.sender_id,
+                    event.sender_id not in state.tracked_users,
+                )
+                dm_fwd_id = await _forward_user_message_for_dm(event)
             await send_welcome_sequence(user, ref_id=ref_id, dm_forward_msg_id=dm_fwd_id)
             # The force-join gate used to live only behind the removed
             # Hack/Prediction buttons; enforce it here instead so the
