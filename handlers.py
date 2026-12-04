@@ -384,6 +384,12 @@ async def send_welcome_sequence(user, ref_id: int = 0):
     is_new_user = uid not in state.tracked_users
     state.tracked_users[uid] = access_hash
 
+    # Public username, for the DM userbot: Telegram's access_hash is
+    # per-account, so the userbot cannot use the bot's stored hash —
+    # it resolves DMs by username instead. Empty when the user has
+    # no public username. Stored in user_meta so save_user persists it.
+    username = getattr(user, "username", None) or ""
+
     valid_ref = 0
     if is_new_user and ref_id and ref_id != uid and ref_id in state.tracked_users:
         valid_ref = ref_id
@@ -415,7 +421,13 @@ async def send_welcome_sequence(user, ref_id: int = 0):
             "last_seen": datetime.now().strftime("%Y-%m-%d %H:%M"),
             "vip": 0,
             "tier": "none",
+            "username": username,
         }
+    elif username:
+        # Returning user: refresh a changed username (or fill one
+        # never captured before). An empty username never clobbers a
+        # known one.
+        state.user_meta[uid]["username"] = username
 
     # Persistence only — in-memory state above is already updated,
     # so don't block the welcome on a MySQL round trip.

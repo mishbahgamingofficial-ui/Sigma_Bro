@@ -100,7 +100,7 @@ _MYSQL_DDL = {
         "blocked BIGINT DEFAULT 0, joined_date TEXT, "
         "referred_by BIGINT DEFAULT 0, referrals BIGINT DEFAULT 0, "
         "last_seen TEXT, vip BIGINT DEFAULT 0, "
-        "tier TEXT DEFAULT 'none') "
+        "tier TEXT DEFAULT 'none', username VARCHAR(32) DEFAULT '') "
         "DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci"
     ),
     "messages": (
@@ -1013,6 +1013,11 @@ def init_db():
             ("last_seen", "TEXT"),
             ("vip", "INTEGER DEFAULT 0"),
             ("tier", "TEXT DEFAULT 'none'"),
+            # Public username (2026-12-04): the DM userbot resolves
+            # users by username — Telegram's access_hash is per-account,
+            # so the bot's stored hash is unusable from a user account.
+            # VARCHAR (not TEXT): MySQL forbids DEFAULT on TEXT.
+            ("username", "VARCHAR(32) DEFAULT ''"),
         ]
         for col_name, col_def in migrations:
             if col_name not in existing_cols:
@@ -1097,12 +1102,14 @@ def load_from_db():
 
         _user_cols = table_columns(conn, "users")
         _has_tier = "tier" in _user_cols
+        _has_username = "username" in _user_cols
         cur.execute(
             "SELECT user_id, access_hash, blocked, joined_date, referred_by, referrals, last_seen, vip "
             + (", tier " if _has_tier else ", 'none' ")
+            + (", username " if _has_username else ", '' ")
             + "FROM users"
         )
-        for uid, hsh, blk, jdate, ref_by, refs, lseen, vip_flag, tier_val in cur.fetchall():
+        for uid, hsh, blk, jdate, ref_by, refs, lseen, vip_flag, tier_val, username_val in cur.fetchall():
             state.tracked_users[uid] = hsh
             if jdate:
                 state.user_join_dates[uid] = jdate[:10]
@@ -1122,6 +1129,7 @@ def load_from_db():
                 "last_seen": lseen or (jdate[:10] if jdate else "Unknown"),
                 "vip": int(vip_flag or 0),
                 "tier": _tier if _tier is not None else ("diamond" if vip_flag else "none"),
+                "username": username_val or "",
             }
 
         cur.execute("SELECT step, msg_type, text, msg_id, from_chat FROM messages")
@@ -1308,11 +1316,16 @@ def save_user(uid: int, access_hash: int, blocked: bool = False):
     meta["tier"] = tier
     vip_flag = 1 if tier == "diamond" else 0
     meta["vip"] = vip_flag
+    # Public username, captured at /start (see send_welcome_sequence):
+    # the DM userbot resolves users by username because Telegram's
+    # access_hash is per-account. Empty when the user has none.
+    # Telegram usernames are at most 32 chars.
+    username = (meta.get("username") or "")[:32]
     with get_connection() as conn:
         conn.execute(
             """INSERT OR REPLACE INTO users 
-               (user_id, access_hash, blocked, joined_date, referred_by, referrals, last_seen, vip, tier)
-               VALUES (?,?,?,?,?,?,?,?,?)""",
+               (user_id, access_hash, blocked, joined_date, referred_by, referrals, last_seen, vip, tier, username)
+               VALUES (?,?,?,?,?,?,?,?,?,?)""",
             (
                 uid,
                 access_hash,
@@ -1323,6 +1336,7 @@ def save_user(uid: int, access_hash: int, blocked: bool = False):
                 meta["last_seen"],
                 vip_flag,
                 tier,
+                username,
             ),
         )
 
@@ -1744,6 +1758,16 @@ def restore_from_dict(data: dict):
                 )
             except Exception:
                 pass
+        # Users gained a username column (2026-12-04, DM userbot
+        # username resolution); same pattern. VARCHAR: MySQL forbids
+        # DEFAULT on TEXT.
+        if "username" not in _u_cols:
+            try:
+                conn.execute(
+                    "ALTER TABLE users ADD COLUMN username VARCHAR(32) DEFAULT ''"
+                )
+            except Exception:
+                pass
 
         _user_rows = []
         for uid, hsh in state.tracked_users.items():
@@ -1763,13 +1787,14 @@ def restore_from_dict(data: dict):
                     meta.get("last_seen", jdate),
                     1 if _rtier == "diamond" else 0,
                     _rtier,
+                    (meta.get("username") or "")[:32],
                 )
             )
         _bulk_execute(
             conn,
             """INSERT OR REPLACE INTO users
-               (user_id, access_hash, blocked, joined_date, referred_by, referrals, last_seen, vip, tier)
-               VALUES (?,?,?,?,?,?,?,?,?)""",
+               (user_id, access_hash, blocked, joined_date, referred_by, referrals, last_seen, vip, tier, username)
+               VALUES (?,?,?,?,?,?,?,?,?,?)""",
             _user_rows,
         )
         for uid in state.banned_users:
