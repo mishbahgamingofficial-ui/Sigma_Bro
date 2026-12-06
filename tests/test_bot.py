@@ -2624,6 +2624,29 @@ class TestBackupRecovery(unittest.TestCase):
         self.assertEqual(bot.user_menu_text, "👇 Custom menu")
         self.assertEqual(bot.support_username, "@TestSupport")
 
+    def test_old_hindi_menu_prompt_migrates_to_english(self):
+        # 2026-12-06 owner order: a stored Hindi menu prompt is
+        # replaced with "Select An Option Below 👇" on load, and the
+        # replacement is persisted; any other stored text is left alone.
+        data = bot.build_backup_data()
+        data["user_menu_text"] = (
+            "🏠 Sigma Bro\nMember menu\n\n"
+            "Neeche se option chuno.\n"
+            "Apna tier aur invites /vip mein dekho."
+        )
+        bot.restore_from_dict(data)
+        bot.user_menu_text = "default"
+        bot.load_from_db()
+        self.assertEqual(bot.user_menu_text, "Select An Option Below 👇")
+        self.assertEqual(
+            bot.get_setting("user_menu_text"), "Select An Option Below 👇"
+        )
+        # A later admin-panel text is never overwritten by the migration.
+        bot.set_setting("user_menu_text", "👇 Custom menu")
+        bot.user_menu_text = "default"
+        bot.load_from_db()
+        self.assertEqual(bot.user_menu_text, "👇 Custom menu")
+
     def test_old_backup_without_uid_submissions_keeps_live_ones(self):
         self._seed_uid_submissions()
         data = bot.build_backup_data()

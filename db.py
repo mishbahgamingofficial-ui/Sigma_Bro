@@ -1308,6 +1308,15 @@ def load_from_db():
         f"Loaded {len(state.tracked_users)} users, {len(state.auto_replies)} auto-replies, {len(state.ADMIN_IDS)} admins."
     )
 
+    # 2026-12-06 (owner order): the member-menu prompt changes from
+    # the old Hindi text to "Select An Option Below 👇". One-time
+    # migration — it only fires when the stored text is the old
+    # prompt, so a later admin-panel edit is never overwritten.
+    if "Neeche se option chuno" in (state.user_menu_text or ""):
+        state.user_menu_text = "Select An Option Below 👇"
+        set_setting("user_menu_text", state.user_menu_text)
+        config.logger.info("Menu prompt migrated to the new English text.")
+
 
 
 def save_user(uid: int, access_hash: int, blocked: bool = False):
