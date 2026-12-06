@@ -12,7 +12,7 @@ import time
 from buttons import build_custom_buttons_payload, get_growth_metrics
 from db import VIP_TIERS, VIP_TIER_LABELS, _clean_button_media, build_backup_data, get_connection, normalise_user_tier, run_db, schedule_db, set_setting, user_tier_label
 from emojis import PREMIUM_EMOJI, edit_premium, ibtn, reply_premium, respond_premium
-from handlers import admin_only, get_admin_group_keyboard, get_admin_keyboard
+from handlers import admin_only, build_admin_home_text, get_admin_group_keyboard, get_admin_keyboard
 from tickets import build_tickets_payload
 from ui import CANCEL_BTN, HOME_BACK_ROW, admin_header, admin_section, get_uptime, make_bar, play_animation
 
@@ -540,7 +540,7 @@ def build_menu_banner_payload() -> tuple[str, list]:
         + admin_section(
             "🎨 CURRENT BRANDING",
             [
-                f"Prompt Text — `{state.user_menu_text}`",
+                f"Prompt Text — `{state.custom_menu_prompt() or 'Default member menu'}`",
                 f"Media Banner — `{b_stat}`",
                 f"Concierge ID — `{state.support_username}`",
                 f"Motion FX — `{anim_stat}`",
@@ -897,8 +897,10 @@ def build_content_group_payload() -> tuple[str, list]:
         HOME_BACK_ROW,
     ]
     text = (
-        f"{admin_header('🎨 CONTENT', 'MENU · BUTTONS · THEME')}\n\n"
-        "👇 *User ko kya dikhta hai — wahi sab yahan hai:*"
+        f"{admin_header('🎨 CONTENT', 'Member menu aur welcome messages')}\n\n"
+        f"**Custom buttons**  `{len(state.custom_buttons)}`\n"
+        f"**Welcome steps**  `{len(state.saved_messages)}`\n"
+        f"**Menu banner**  {'Set' if state.banner_config.get('msg_id') else 'Empty'}"
     )
     return text, btns
 
@@ -918,8 +920,10 @@ def build_users_group_payload() -> tuple[str, list]:
         HOME_BACK_ROW,
     ]
     text = (
-        f"{admin_header('👥 USERS', 'FIND · ADMINS · MESSAGES')}\n\n"
-        "👇 *Kisi user ko dhoondo, admin banao, ya message bhejo:*"
+        f"{admin_header('👥 USERS', 'Members aur channel access')}\n\n"
+        f"**Members**  `{len(state.tracked_users):,}`\n"
+        f"**Admins**  `{len(state.ADMIN_IDS)}`\n"
+        f"**Required channels**  `{len(state.force_channels)}`"
     )
     return text, btns
 
@@ -956,8 +960,10 @@ def build_system_group_payload() -> tuple[str, list]:
         HOME_BACK_ROW,
     ]
     text = (
-        f"{admin_header('⚙️ SYSTEM', 'STATUS · BACKUP · SETTINGS')}\n\n"
-        "👇 *Bot ki health, backup aur settings yahan hai:*"
+        f"{admin_header('⚙️ SYSTEM', 'Bot settings aur recovery')}\n\n"
+        f"**Uptime**  `{get_uptime()}`\n"
+        f"**Maintenance**  {'On' if state.maintenance_mode else 'Off'}\n"
+        f"**Welcome messages**  {'On' if state.welcome_enabled else 'Off'}"
     )
     return text, btns
 
@@ -983,10 +989,8 @@ async def tickets_btn(event):
 @admin_only
 async def content_group_btn(event):
     state.admin_chat_state.pop(event.sender_id, None)
-    await reply_premium(event,
-        "🎨 **Content** — user ko kya dikhta hai, wahi sab yahan hai.\n\n👇 *Neeche se chuno:*",
-        buttons=get_admin_group_keyboard("content"),
-    )
+    text, _ = build_content_group_payload()
+    await reply_premium(event, text, buttons=get_admin_group_keyboard("content"))
 
 
 
@@ -994,10 +998,8 @@ async def content_group_btn(event):
 @admin_only
 async def users_group_btn(event):
     state.admin_chat_state.pop(event.sender_id, None)
-    await reply_premium(event,
-        "👥 **Users** — admins, force join aur messages.\n\n👇 *Neeche se chuno:*",
-        buttons=get_admin_group_keyboard("users"),
-    )
+    text, _ = build_users_group_payload()
+    await reply_premium(event, text, buttons=get_admin_group_keyboard("users"))
 
 
 
@@ -1005,10 +1007,8 @@ async def users_group_btn(event):
 @admin_only
 async def system_group_btn(event):
     state.admin_chat_state.pop(event.sender_id, None)
-    await reply_premium(event,
-        "⚙️ **System** — backup, restore aur bot ki settings.\n\n👇 *Neeche se chuno:*",
-        buttons=get_admin_group_keyboard("system"),
-    )
+    text, _ = build_system_group_payload()
+    await reply_premium(event, text, buttons=get_admin_group_keyboard("system"))
 
 
 
@@ -1039,6 +1039,6 @@ async def buttons_menu_btn(event):
 async def admin_back_btn(event):
     state.admin_chat_state.pop(event.sender_id, None)
     await reply_premium(event,
-        "🏠 **Admin Home** — kya karna hai?",
+        build_admin_home_text(),
         buttons=get_admin_keyboard(),
     )
