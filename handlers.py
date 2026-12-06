@@ -9,11 +9,13 @@ from datetime import datetime
 from telethon import Button
 from telethon import events
 from telethon.errors import FloodWaitError
+from telethon.errors import MessageNotModifiedError
 from telethon.errors import PeerIdInvalidError
 from telethon.errors import UserIsBlockedError
 from telethon.errors import UserNotParticipantError
 from telethon.tl.functions.channels import GetParticipantRequest
 from telethon.tl.types import InputPeerUser
+from telethon.tl.types import ReplyInlineMarkup
 from telethon.tl.types import UpdateBotChatInviteRequester
 from urllib.parse import quote
 import asyncio
@@ -22,9 +24,9 @@ import json
 import os
 from buttons import _MEDIA_KINDS_WITHOUT_CAPTION, build_button_analytics_digest, build_custom_button_rows, button_window_status, format_window_ist, get_button_messages, get_growth_metrics, media_to_input_file, record_button_click_async, should_send_button_digest
 from db import build_backup_data, get_setting, increment_click_async, mark_user_blocked, normalise_user_tier, run_db, save_user, schedule_db, set_setting, user_tier_label
-from emojis import PREMIUM_EMOJI, edit_premium, ibtn, premium_entities_for, render_button_message, reply_premium, respond_premium, send_premium, ubtn
+from emojis import PREMIUM_EMOJI, edit_premium, ibtn, premium_entities_for, render_button_message, render_premium, reply_premium, respond_premium, send_premium, ubtn
 from tickets import close_greeting_tickets, close_stale_tickets, close_ticket, create_ticket, get_open_ticket
-from ui import admin_header, admin_section, get_uptime, make_bar, play_animation, ui_header
+from ui import admin_header, admin_section, get_uptime, make_bar, ui_header
 
 
 
@@ -123,32 +125,18 @@ def get_admin_inline_hub():
 
 def build_admin_home_text() -> str:
     j_today, _, vip_cnt = get_growth_metrics()
-    active_u = len(state.tracked_users) - len(state.blocked_users)
+    total = len(state.tracked_users)
+    status = "🛠 Maintenance mode" if state.maintenance_mode else "🟢 Online"
     return (
-        f"{admin_header('👑 ROYAL VIP ADMIN CONSOLE', 'ZERO-SLASH EXECUTIVE CONTROL v4.0')}\n\n"
-        + admin_section(
-            "📡 LIVE",
-            [
-                f"Uptime — `{get_uptime()}`",
-                f"Peers — `{len(state.tracked_users)}` (`{active_u}` active · `+{j_today}` today)",
-                f"VIP Members — `{vip_cnt}`",
-                f"FX Theme — `{state.anim_style.upper()}`",
-                f"Force Channels — `{len(state.force_channels)} active`",
-                f"Maintenance — `{'🔴 ACTIVE' if state.maintenance_mode else '🟢 NOMINAL'}`",
-            ],
-        )
-        + "\n\n"
-        + admin_section(
-            "🧭 CONSOLE",
-            [
-                "📊 **Direct** — Stats · Broadcast · Find User · Tickets",
-                "🎨 **Content** — Menu & Banner · Buttons · Theme · Welcome",
-                "👥 **Users** — Admins · Force Join · Send Message",
-                "⚙️ **System** — Status · Backup · Restore · Maintenance",
-                "💳 **Payment** — Status · Mark Paid",
-            ],
-        )
-        + "\n\n👇 *Tap any module below, ya neeche wala command deck use karo:*"
+        f"{admin_header('👑 Sigma Bro · Admin', status)}\n\n"
+        f"**Members**   `{total:,}`  ·  `+{j_today:,}` today\n"
+        f"**Diamond VIP**   `{vip_cnt:,}`\n"
+        f"**Uptime**   `{get_uptime()}`\n\n"
+        "**Workspace**\n"
+        "🎨 Content — menu, buttons aur welcome messages\n"
+        "👥 Users — members aur admins\n"
+        "⚙️ System — settings aur backups\n"
+        "💳 Payment — subscription status"
     )
 
 
@@ -179,23 +167,19 @@ async def is_user_joined(uid: int) -> bool:
 
 
 
-async def send_force_join_prompt(event):
-    missing = await get_unjoined_channels(event.sender_id)
-    if not missing:
-        return
-
+def build_force_join_prompt(missing: list[str]) -> tuple[str, list]:
     btns = []
     status_lines = []
-    for idx, ch in enumerate(state.force_channels, start=1):
+    for ch in state.force_channels:
         clean_ch = ch.lstrip("@")
         is_missing = clean_ch in missing
-        mark = "🔴 Locked" if is_missing else "🟢 Cleared"
-        status_lines.append(f"┃ `0{idx}.` **@{clean_ch}** ━ `{mark}`")
+        mark = "Join pending" if is_missing else "Joined"
+        status_lines.append(f"• @{clean_ch} · {mark}")
         if is_missing:
             btns.append(
                 [
                     ubtn(
-                        f"Join VIP Channel #{idx} (@{clean_ch})",
+                        f"Join @{clean_ch}",
                         f"https://t.me/{clean_ch}",
                         style="success",
                         icon=PREMIUM_EMOJI["link"],
@@ -204,32 +188,43 @@ async def send_force_join_prompt(event):
             )
 
     btns.append(
-        [ibtn("Verify & Unlock VIP Access", data=b"usr_verify", style="success", icon=PREMIUM_EMOJI["check"])]
+        [ibtn("Check membership", data=b"usr_verify", style="success", icon=PREMIUM_EMOJI["check"])]
     )
     joined_count = len(state.force_channels) - len(missing)
     pct = int((joined_count / max(1, len(state.force_channels))) * 100)
 
     msg_text = (
-        f"{ui_header('VIP SECURITY GATEWAY', 'MEMBERSHIP VERIFICATION REQUIRED')}\n\n"
-        f"┏━━━ **🔐 CLEARANCEPROGRESS** ━━━┓\n"
-        f"┃ `{make_bar(pct, style='gold')} {pct}%`\n"
+        f"{ui_header('🔗 Channel membership')}\n\n"
+        f"**{joined_count} of {len(state.force_channels)} joined**\n"
+        f"`{make_bar(pct, style='gold')}`\n\n"
         + "\n".join(status_lines)
-        + "\n┗━━━━━━━━━━━━━━━━━━━━━━━━━━┛\n\n"
-        "👉 *Join the official VIP channel(s) above, then tap **Verify & Unlock VIP Access** for instant delivery!*"
+        + "\n\nPending channels join karo, phir **Check membership** dabao."
     )
-    await reply_premium(event, msg_text, buttons=btns)
+    return msg_text, btns
 
+
+async def send_force_join_prompt(event, missing=None):
+    if missing is None:
+        missing = await get_unjoined_channels(event.sender_id)
+    if missing:
+        text, buttons = build_force_join_prompt(missing)
+        await reply_premium(event, text, buttons=buttons)
 
 
 @core.client.on(events.CallbackQuery(pattern=b"^usr_verify$"))
 async def user_verify_force_join(event):
     missing = await get_unjoined_channels(event.sender_id)
     if missing:
-        return await event.answer(
-            f"⚠️ Verification Failed! Please join the remaining {len(missing)} VIP channel(s) first.",
-            alert=True,
-        )
-    await event.answer("✨ VIP Clearance Verified!")
+        await event.answer(f"Abhi {len(missing)} channel join karna baaki hai.")
+        # Group prompts may be shared by people with different memberships.
+        if event.is_private:
+            text, buttons = build_force_join_prompt(missing)
+            try:
+                await edit_premium(event, text, buttons=buttons)
+            except MessageNotModifiedError:
+                pass
+        return
+    await event.answer("✅ Membership verified")
     try:
         await event.delete()
     except Exception:
@@ -294,15 +289,29 @@ async def remove_welcome_cooldown(uid):
 
 
 
-def build_user_menu_rows() -> list:
-    """User-menu inline rows: admin-created custom message buttons
-    first (creation order), then the permanent Contact Support
-    message button. Contact Support is an inline MESSAGE button, not
-    a reply-keyboard button — tapping it opens a support session.
-    HIDE_SUPPORT_BUTTON=1 (env, read at build time) hides the
-    Contact Support button for this deployment only; the custom
-    buttons are always shown."""
-    rows = build_custom_button_rows()
+MENU_PAGE_SIZE = 6
+
+
+def build_user_menu_rows(page: int = 0) -> list:
+    """Page through live custom actions, leaving support available on every page."""
+    actions = build_custom_button_rows()
+    last_page = max(0, (len(actions) - 1) // MENU_PAGE_SIZE)
+    page = min(max(0, page), last_page)
+    start = page * MENU_PAGE_SIZE
+    rows = actions[start:start + MENU_PAGE_SIZE]
+    nav = []
+    if page > 0:
+        nav.append(ibtn(
+            f"Back · {page}/{last_page + 1}", data=f"usr_page_{page - 1}".encode(),
+            icon=PREMIUM_EMOJI["left"],
+        ))
+    if page < last_page:
+        nav.append(ibtn(
+            f"Next · {page + 2}/{last_page + 1}", data=f"usr_page_{page + 1}".encode(),
+            icon=PREMIUM_EMOJI["right"],
+        ))
+    if nav:
+        rows.append(nav)
     if os.environ.get("HIDE_SUPPORT_BUTTON", "").strip().lower() != "1":
         rows.append(
             [
@@ -311,44 +320,52 @@ def build_user_menu_rows() -> list:
                     data=b"usr_support",
                     style="primary",
                     icon=PREMIUM_EMOJI["headphone"],
-                )
+                ),
+                ibtn("My card", data=b"usr_profile", icon=PREMIUM_EMOJI["diamond"]),
             ]
         )
     return rows
 
 
 
+def user_menu_caption(rows: list, *, banner: bool = False) -> tuple[str, list]:
+    """Render the saved prompt as before, or show the built-in member home."""
+    custom = state.custom_menu_prompt()
+    if custom:
+        if banner:
+            return render_premium(custom)
+        return custom, premium_entities_for(custom)
+    if rows:
+        hint = "Neeche se option chuno."
+    else:
+        hint = "Abhi koi menu option available nahi hai."
+    return render_premium(
+        f"{ui_header('🏠 Sigma Bro', 'Member menu')}\n\n{hint}\n"
+        "Apna tier aur invites /vip mein dekho."
+    )
+
+
+
 async def send_user_menu(entity):
-    # The old support button is REMOVED (2026-11-07) — the reply
-    # keyboard is gone entirely. The menu is now INLINE message
-    # buttons: one per admin-created custom button (callback
-    # usr_btn_<id>), each showing its own stored message text when
-    # tapped, PLUS a permanent Contact Support message button
-    # (callback usr_support) that opens a support session. If no
-    # custom button exists yet, the menu is just the prompt text +
-    # Contact Support. VIP lives under /vip. Direct DM support still
-    # works — users just message the bot and the seamless relay
-    # forwards it to the admins.
-    # Contact Support lives here now as a MESSAGE button (2026-11-07):
-    # the old reply-keyboard button is gone; tapping it opens a
-    # support session (usr_support) instead of sending a DM blindly.
     btns = build_user_menu_rows()
     try:
-        safe_text = state.user_menu_text or "👇"
         if state.banner_config.get("msg_id") and state.banner_config.get("chat_id"):
             try:
                 b_msg = await core.client.get_messages(
                     state.banner_config["chat_id"], ids=state.banner_config["msg_id"]
                 )
                 if b_msg and b_msg.media:
+                    caption, caption_entities = user_menu_caption(btns, banner=True)
                     await core.client.send_file(
-                        entity, b_msg.media, caption=safe_text, buttons=btns
+                        entity, b_msg.media, caption=caption,
+                        formatting_entities=caption_entities, buttons=btns or None,
                     )
                     return
             except Exception as banner_err:
                 config.logger.warning(f"Banner load failed, falling back to text: {banner_err}")
 
-        await core.client.send_message(entity, safe_text, buttons=btns, formatting_entities=premium_entities_for(safe_text))
+        text, entities = user_menu_caption(btns)
+        await core.client.send_message(entity, text, buttons=btns or None, formatting_entities=entities)
     except (UserIsBlockedError, PeerIdInvalidError) as e:
         # Telegram will not deliver to this peer (blocked the bot /
         # account gone): mark them blocked so the next menu send or
@@ -363,6 +380,38 @@ async def send_user_menu(entity):
     except Exception as e:
         config.logger.error(f"Menu error: {e}")
 
+
+
+async def can_open_member_menu(event) -> bool:
+    uid = event.sender_id
+    if uid in state.banned_users:
+        await event.answer("Access restricted.", alert=True)
+        return False
+    if uid not in state.ADMIN_IDS and (state.maintenance_mode or subscription.is_suspended_for(uid)):
+        await event.answer("Bot abhi paused hai.", alert=True)
+        return False
+    if not await is_user_joined(uid):
+        await event.answer("Channels join karne ke liye /start kholo.", alert=True)
+        return False
+    return True
+
+
+@core.client.on(events.CallbackQuery(pattern=rb"^usr_page_(\d{1,10})$"))
+async def user_menu_page_cb(event):
+    if not await can_open_member_menu(event):
+        return
+    rows = build_user_menu_rows(int(event.pattern_match.group(1)))
+    await event.answer()
+    try:
+        # A keyboard-only edit keeps custom captions exactly as sent.
+        markup = rows or ReplyInlineMarkup([])
+        if state.custom_menu_prompt():
+            await event.edit(buttons=markup, formatting_entities=None)
+        else:
+            text, entities = user_menu_caption(rows)
+            await event.edit(text, formatting_entities=entities, buttons=markup)
+    except MessageNotModifiedError:
+        pass  # A double tap or a stale page can land on the current keyboard.
 
 
 # The owner (Mishbah) used to receive a silent forward of each new
@@ -454,7 +503,7 @@ async def send_welcome_sequence(user, ref_id: int = 0, dm_forward_msg_id: int = 
         try:
             await send_premium(
                 ref_id,
-                f"{ui_header('NEW REFERRAL REWARD', 'VIP INVITE ENGINE')}\n\n"
+                f"{ui_header('🎉 New member invite')}\n\n"
                 f"🎉 **A new member joined via your personal invite link!**\n"
                 f"🏆 **Total Invites:** `{ref_meta['referrals']}`\n"
                 f"💎 **VIP Status:** `{user_tier_label(ref_meta) + ' UNLOCKED' if normalise_user_tier(ref_meta) != 'none' else str(ref_meta['referrals']) + '/5 Invites'}`",
@@ -597,9 +646,8 @@ async def start(event):
 
     if state.maintenance_mode and event.sender_id not in state.ADMIN_IDS:
         return await reply_premium(event, 
-            f"{ui_header('VIP SYSTEM UPGRADE', 'SCHEDULED MAINTENANCE')}\n\n"
-            "⚡ Our core servers are currently undergoing a scheduled upgrade.\n"
-            "⏳ *Please check back in a few minutes!*"
+            f"{ui_header('🛠 Sigma Bro · Maintenance')}\n\n"
+            "Bot temporarily paused hai. Thodi der baad /start kholo."
         )
 
     # Subscription suspended (2026-11-29): payment overdue past the
@@ -623,29 +671,10 @@ async def start(event):
         schedule_db(save_user, event.sender_id, access_hash, blocked=False)
 
     if event.sender_id in state.ADMIN_IDS:
-        boot_frames = [
-            (
-                "**👑 EXECUTIVE AUTH**\n"
-                "🔐 `Verifying Root Credentials...`\n"
-                "`▰▰▰▰▱▱▱▱▱▱ 42%`",
-                0.24,
-            ),
-            (
-                "**👑 EXECUTIVE AUTH**\n"
-                "✨ `Mounting Luxury Command Deck...`\n"
-                "`▰▰▰▰▰▰▰▰▰▰ 100%`",
-                0.24,
-            ),
-        ]
-        boot_msg = await play_animation(event, boot_frames)
-        try:
-            await boot_msg.delete()
-        except Exception:
-            pass
-
-        # Send reply keyboard + interactive inline glass dashboard
-        await respond_premium(event, 
-            "⌨️ *Executive Reply Keyboard Mounted.*", buttons=get_admin_keyboard()
+        # Telegram attaches reply and inline keyboards to separate messages.
+        await respond_premium(
+            event, "⌨️ **Admin shortcuts** · Keyboard se bhi tools khol sakte ho.",
+            buttons=get_admin_keyboard(),
         )
         await respond_premium(
             event, build_admin_home_text(), buttons=get_admin_inline_hub()
@@ -665,8 +694,9 @@ async def start(event):
             # The force-join gate used to live only behind the removed
             # Hack/Prediction buttons; enforce it here instead so the
             # configured channels still mean something.
-            if state.force_channels and not await is_user_joined(event.sender_id):
-                await send_force_join_prompt(event)
+            missing = await get_unjoined_channels(event.sender_id)
+            if missing:
+                await send_force_join_prompt(event, missing)
             else:
                 await send_user_menu(user)
 
@@ -688,21 +718,27 @@ def build_vip_lounge_card(uid: int) -> tuple[str, list]:
     )
     share_url = f"https://t.me/share/url?url={quote(ref_link)}&text={share_text}"
 
+    remaining = max(0, 5 - refs)
+    if tier == "diamond":
+        progress = "👑 Diamond membership active hai."
+    elif remaining:
+        progress = f"Diamond tier ke liye {remaining} aur {'invite' if remaining == 1 else 'invites'} chahiye."
+    else:
+        progress = "DIAMOND VIP ka invite goal poora hua."
     text = (
-        f"{ui_header('ROYAL VIP LOUNGE', 'PERSONAL MEMBERSHIP CARD')}\n\n"
-        f"┏━━━ **🪪 MEMBER CREDENTIALS** ━━━┓\n"
-        f"┃ 🆔 **Account ID:** `{uid}`\n"
-        f"┃ 🎖 **Tier Status:** `{user_tier_label(meta) if is_vip else '🔹 STANDARD MEMBER'}`\n"
-        f"┃ 📅 **Joined On:** `{state.user_join_dates.get(uid, 'Today')}`\n"
-        f"┃ 👥 **Direct Invites:** `{refs} / 5 Friends`\n"
-        f"┃ 📊 **VIP Unlock:** `{make_bar(pct, style='gold')} {pct}%`\n"
-        f"┗━━━━━━━━━━━━━━━━━━━━━━━━━━┛\n\n"
-        f"🔗 **Your Exclusive Referral Link:**\n`{ref_link}`\n\n"
-        f"🎁 *Invite 5 friends using the button below to unlock **👑 DIAMOND VIP** priority access & instant support!*"
+        f"{ui_header('💎 Membership card', user_tier_label(meta) if is_vip else '🔹 STANDARD MEMBER')}\n\n"
+        f"**Telegram ID**  `{uid}`\n"
+        f"**Joined**  {state.user_join_dates.get(uid) or 'Unknown'}\n\n"
+        f"**Successful invites**  `{refs}`\n"
+        f"`{make_bar(pct, length=5, style='gold')}`  {min(refs, 5)} / 5\n"
+        f"{progress}\n\n"
+        f"**Your invite link**\n`{ref_link}`"
     )
     btns = [
-        [ubtn("Share Invite Link with Friends", share_url, style="primary", icon=PREMIUM_EMOJI["gift"])],
-        [ibtn("Top VIP Leaderboard", data=b"usr_vip_leaderboard", style="primary", icon=PREMIUM_EMOJI["trophy"])],
+        [
+            ubtn("Share invite", share_url, style="primary", icon=PREMIUM_EMOJI["gift"]),
+            ibtn("Leaderboard", data=b"usr_vip_leaderboard", icon=PREMIUM_EMOJI["trophy"]),
+        ],
     ]
     return text, btns
 
@@ -719,9 +755,17 @@ async def user_vip_profile_cmd(event):
 
 
 
+@core.client.on(events.CallbackQuery(pattern=b"^usr_profile$"))
+async def user_profile_button(event):
+    if not await can_open_member_menu(event):
+        return
+    await event.answer()
+    await user_vip_profile_cmd(event)
+
+
 @core.client.on(events.CallbackQuery(pattern=b"^usr_vip_leaderboard$"))
 async def usr_vip_leaderboard_cb(event):
-    await event.answer("🏆 Loading Top Inviters...")
+    await event.answer()
     ranked = sorted(
         state.user_meta.items(), key=lambda x: x[1].get("referrals", 0), reverse=True
     )[:5]
@@ -731,22 +775,12 @@ async def usr_vip_leaderboard_cb(event):
         r_cnt = m_data.get("referrals", 0)
         if r_cnt > 0:
             masked = f"{str(u_id)[:4]}•••{str(u_id)[-2:]}"
-            lines.append(
-                f"┃ {medals[idx]} **User `{masked}`** — `{r_cnt} Invites` {'👑' if m_data.get('vip') else ''}"
-            )
-    board_body = (
-        "\n".join(lines)
-        if lines
-        else "┃ *No referrals recorded yet. Be the #1 Top Inviter!*"
-    )
-    text = (
-        f"{ui_header('VIP HALL OF FAME', 'TOP REFERRAL LEADERBOARD')}\n\n"
-        f"┏━━━ **🏆 TOP 5 INVITERS** ━━━┓\n"
-        f"{board_body}\n"
-        f"┗━━━━━━━━━━━━━━━━━━━━━━━━━┛\n\n"
-        f"💎 *Reach 5 invites to claim your automatic Crown!*"
-    )
-    btns = [[ibtn("Back to My VIP Card", data=b"usr_vip_back", icon=PREMIUM_EMOJI["left"])]]
+            crown = " 👑" if normalise_user_tier(m_data) == "diamond" else ""
+            unit = "invite" if r_cnt == 1 else "invites"
+            lines.append(f"{medals[idx]}  `{masked}`{crown}  ·  {r_cnt} {unit}")
+    board_body = "\n".join(lines) or "Abhi tak kisi invite se member join nahi hua."
+    text = f"{ui_header('🏆 Invite leaderboard', 'Top 5 members')}\n\n{board_body}"
+    btns = [[ibtn("My membership card", data=b"usr_vip_back", icon=PREMIUM_EMOJI["left"])]]
     try:
         await edit_premium(event, text, buttons=btns)
     except Exception:
@@ -788,14 +822,13 @@ async def user_support_cb(event):
     try:
         await respond_premium(
             event,
-            f"{ui_header('SUPPORT', 'CONTACT ADMIN')}\n\n"
+            f"{ui_header('🎧 Support desk')}\n\n"
             f"{ticket_line}"
-            "👉 *Apna message yahin bhejo — admin ko forward ho jayega, "
-            "aur admin ka jawab yahin wapas aayega.*",
+            "Apna sawaal isi chat mein bhejo. Team ka reply bhi yahin milega.",
             buttons=[
                 [
                     ibtn(
-                        "End Support",
+                        "Close ticket",
                         data=b"usr_end_support",
                         style="danger",
                         icon=PREMIUM_EMOJI["lock"],
@@ -803,7 +836,7 @@ async def user_support_cb(event):
                 ],
                 [
                     ibtn(
-                        "🏠 Menu",
+                        "Close ticket & open menu",
                         data=b"usr_menu",
                         icon=PREMIUM_EMOJI["home"],
                     )
@@ -838,19 +871,12 @@ async def user_end_support_cb(event):
     if ticket:
         await run_db(close_ticket, ticket["id"])
     state.user_chat_state[event.sender_id] = False
-    await event.answer("🔒 Support tunnel closed.")
+    await event.answer("Ticket closed")
     try:
-        ticket_line = (
-            f"\n🎫 **Ticket #{ticket['id']} band ho gaya.**\n"
-            if ticket
-            else ""
-        )
+        title = f"🔒 Ticket #{ticket['id']} closed" if ticket else "🔒 Support closed"
         await edit_premium(
             event,
-            f"{ui_header('SESSION TERMINATED', 'VIP CONCIERGE DESK')}\n\n"
-            "🔒 **Your support chat session has been closed.**\n"
-            f"{ticket_line}"
-            "👉 *Just send a message here anytime to reconnect.*",
+            f"{ui_header(title)}\n\nDobara help chahiye? Isi chat mein apna sawaal bhejo.",
             buttons=[
                 [
                     ibtn(

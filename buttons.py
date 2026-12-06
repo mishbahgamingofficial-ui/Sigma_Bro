@@ -515,15 +515,13 @@ def button_window_line(btn: dict, now=None) -> str:
     if not live_from and not live_until:
         return ""
     status, _when = button_window_status(btn, now)
+    if live_from and live_until:
+        label = {"expired": "⏰ Expired", "future": "⏳ Scheduled", "live": "🗓 Live"}[status]
+        return f"{label} · `{format_window_ist(live_from)}` → `{format_window_ist(live_until)}`"
     if status == "expired":
         return f"⏰ Expired — `{format_window_ist(live_until)}` tak live tha"
     if status == "future":
         return f"⏳ Live hoga — `{format_window_ist(live_from)}` se"
-    if live_from and live_until:
-        return (
-            f"🗓 `{format_window_ist(live_from)}` → "
-            f"`{format_window_ist(live_until)}`"
-        )
     if live_from:
         return f"🗓 `{format_window_ist(live_from)}` se live"
     return f"🗓 `{format_window_ist(live_until)}` tak live"

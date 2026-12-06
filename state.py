@@ -34,8 +34,13 @@ broadcast_cancel_flag = False
 bot_username_cache = ""
 
 
-# Default "👇" रखा है जैसा तेरे इस कोड में था (Admin Panel से बदल भी सकते हो)
+# The original arrow still selects the built-in menu in settings and backups.
 user_menu_text = "👇"
+
+
+def custom_menu_prompt() -> str | None:
+    return None if user_menu_text == "👇" else user_menu_text or None
+
 
 support_username = "@SAHILOFFICIAL_0"
 

@@ -1,5 +1,4 @@
-"""Luxury UI box, admin console design system, animation engine
-(split from bot.py)."""
+"""Telegram screen headings, navigation buttons and animation helpers."""
 
 import config
 import state
@@ -52,13 +51,9 @@ SPINNER_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇",
 
 
 
-# ------------------ LUXURY UI BOX & PROGRESS HELPERS ------------------
-def ui_header(title: str, subtitle: str = "PROBOT-X LUXURY SUITE") -> str:
-    return (
-        f"╭━━━✦ **💎 {title}** ✦━━━╮\n"
-        f"┆  *{subtitle}*\n"
-        f"╰━━━━━━━━━━━━━━━━━━━━━━━╯"
-    )
+# Keep headings short so Telegram can wrap them at the user's font size.
+def ui_header(title: str, subtitle: str = "") -> str:
+    return f"**{title}**" + (f"\n{subtitle}" if subtitle else "")
 
 
 
@@ -68,21 +63,13 @@ def ui_divider() -> str:
 
 
 # ------------------ ADMIN CONSOLE DESIGN SYSTEM ------------------
-# ONE look for every admin screen (2026-11-07 admin UI upgrade):
-# slim header, light section labels, bullet key-value rows, thin
-# rules. The old heavy ASCII boxes (╭━━━✦ ... ┏━━━ ... ┗━━━)
-# rendered noisy on phone screens. ui_header() is left untouched —
-# user-facing screens still use it; only admin screens use these.
-ADMIN_RULE = "─────────────────────"
+ADMIN_RULE = "────────────"
 
 
 
 def admin_header(title: str, subtitle: str = "") -> str:
     """Slim admin header: bold title, small subtitle, thin rule."""
-    head = f"**{title}**"
-    if subtitle:
-        head += f"\n*{subtitle}*"
-    return f"{head}\n{ADMIN_RULE}"
+    return f"{ui_header(title, subtitle)}\n{ADMIN_RULE}"
 
 
 

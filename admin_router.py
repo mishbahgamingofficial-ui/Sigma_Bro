@@ -818,9 +818,9 @@ async def admin_callback_router(event):
         await event.answer()
         await edit_premium(event, 
             f"{admin_header('✍️ EDIT MENU PROMPT', 'USER KEYBOARD CAPTION')}\n\n"
-            f"📌 **Current Text:**\n{state.user_menu_text}\n"
+            f"📌 **Current text**\n{state.custom_menu_prompt() or 'Default member menu'}\n"
             f"{ui_divider()}\n"
-            "👉 **Send the new Menu Text (send `👇` for default minimal style):**",
+            "👉 **Naya menu text bhejo. Default member menu ke liye `👇` bhejo.**",
             buttons=CANCEL_BTN,
         )
         state.admin_chat_state[admin_id] = {"step": "set_menu_text"}
@@ -1473,7 +1473,7 @@ async def handle_admin_chat_state(event):
         state.user_menu_text = raw_txt
         schedule_db(set_setting, "user_menu_text", state.user_menu_text)
         await reply_premium(event, 
-            f"✅ **User Menu Prompt Updated!**\n\nPreview:\n{state.user_menu_text}",
+            "✅ **Menu text saved.** Menu & Banner mein **Preview Menu** se dekho.",
             buttons=[HOME_BACK_ROW],
         )
 

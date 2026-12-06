@@ -15,7 +15,7 @@ import tempfile
 import time
 import unittest
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 from urllib.parse import quote
 
 # Dummy env BEFORE importing bot (it reads env at import time).
@@ -2338,9 +2338,10 @@ class TestTrailingCustomEmoji(unittest.TestCase):
             f"{bot.ui_header('BUTTON NAME LOCKED', f'NAME: {name}')}\n\n"
             "👉 **Step 2/4: Ab wo MESSAGE TEXT bhejo:**"
         )
-        _, ents = bot.render_premium_with_name(msg, name, name_ents)
+        plain, ents = bot.render_premium_with_name(msg, name, name_ents)
         custom = [(e.offset, e.length, e.document_id) for e in ents if type(e).__name__ == "MessageEntityCustomEmoji"]
-        self.assertIn((48, 2, ghost), custom)
+        emoji_offset = bot._utf16_len(plain[:plain.index("👻")])
+        self.assertIn((emoji_offset, 2, ghost), custom)
 
     def test_manage_list_shows_admins_premium_emoji(self):
         # THE failing case: the Manage list must show the admin's
@@ -2673,10 +2674,10 @@ class TestContactSupportMessageButton(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(support.text, "Contact Support")
         self.assertEqual(support.style.icon, bot.PREMIUM_EMOJI["headphone"])
 
-    def test_menu_rows_without_custom_buttons_is_only_support(self):
+    def test_default_footer_opens_support_and_profile(self):
         rows = bot.build_user_menu_rows()
         self.assertEqual(len(rows), 1)
-        self.assertEqual(rows[0][0].text, "Contact Support")
+        self.assertEqual([btn.type.data for btn in rows[0]], [b"usr_support", b"usr_profile"])
 
     def test_menu_rows_hide_support_when_env_set(self):
         # HIDE_SUPPORT_BUTTON=1 hides Contact Support but the
@@ -2708,6 +2709,87 @@ class TestContactSupportMessageButton(unittest.IsolatedAsyncioTestCase):
             del os.environ["HIDE_SUPPORT_BUTTON"]
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0][0].text, "Contact Support")
+
+    async def test_pages_keep_live_actions_in_order_and_leave_custom_caption_alone(self):
+        import re
+        import handlers
+
+        ids = [bot.create_custom_button(f"Option {n}", "Info", "blue", 111) for n in range(14)]
+        bot.set_button_window(ids[1], None, "2000-01-01T00:00:00Z")
+        expected = [f"usr_btn_{bid}".encode() for bid in ids if bid != ids[1]]
+
+        def callbacks(rows):
+            return [button.type.data for row in rows for button in row]
+
+        first = callbacks(bot.build_user_menu_rows())
+        self.assertEqual(first, expected[:6] + [b"usr_page_1", b"usr_support", b"usr_profile"])
+        event = _FakeCallbackEvent(b"usr_page_1", sender_id=111)
+        event.pattern_match = re.fullmatch(rb"usr_page_(\d+)", event.data)
+        event.edit = AsyncMock()
+        with patch.object(handlers.state, "user_menu_text", "My own caption"):
+            await handlers.user_menu_page_cb(event)
+        args, kwargs = event.edit.await_args
+        self.assertFalse(args)  # A markup-only edit keeps banner media and caption.
+        self.assertEqual(callbacks(kwargs["buttons"]),
+                         expected[6:12] + [b"usr_page_0", b"usr_page_2", b"usr_support", b"usr_profile"])
+        last = callbacks(bot.build_user_menu_rows(2))
+        self.assertEqual(last, expected[12:] + [b"usr_page_1", b"usr_support", b"usr_profile"])
+        self.assertEqual(callbacks(bot.build_user_menu_rows(99)), last)
+
+    async def test_menu_caption_and_banner_fallback(self):
+        import handlers
+
+        client = AsyncMock()
+        client.get_messages.return_value = SimpleNamespace(media="banner")
+        with (patch.object(handlers.core, "client", client),
+              patch.object(handlers.state, "banner_config", {"chat_id": 3, "msg_id": 4}),
+              patch.object(handlers.state, "user_menu_text", "👇")):
+            await bot.send_user_menu(999)
+            caption = client.send_file.await_args.kwargs["caption"]
+            self.assertIn("Sigma Bro", caption)
+            self.assertIn("/vip", caption)
+            self.assertIn("MessageEntityBold", [type(e).__name__ for e in
+                                                client.send_file.await_args.kwargs["formatting_entities"]])
+            client.get_messages.return_value = None
+            await bot.send_user_menu(999)
+            self.assertEqual(client.send_message.await_args.args, (999, caption))
+            with patch.object(handlers.state, "user_menu_text", "**My menu**"):
+                await bot.send_user_menu(999)
+                self.assertEqual(client.send_message.await_args.args, (999, "**My menu**"))
+            with patch.dict(os.environ, HIDE_SUPPORT_BUTTON="1"):
+                await bot.send_user_menu(999)
+                self.assertIn("koi menu option", client.send_message.await_args.args[1])
+                self.assertIsNone(client.send_message.await_args.kwargs["buttons"])
+
+    async def test_profile_shortcut_opens_card_and_respects_membership(self):
+        import handlers
+
+        event = _FakeCallbackEvent(b"usr_profile", sender_id=999)
+        with (patch.object(handlers.subscription, "is_suspended_for", return_value=False),
+              patch.object(handlers, "is_user_joined", new_callable=AsyncMock) as joined,
+              patch.object(handlers, "increment_click_async", new_callable=AsyncMock)):
+            joined.return_value = False
+            await handlers.user_profile_button(event)
+            self.assertFalse(any(call[0] == "reply" for call in event.calls))
+            joined.return_value = True
+            await handlers.user_profile_button(event)
+            self.assertTrue(any(call[0] == "reply" and "Membership card" in call[1]
+                                for call in event.calls))
+
+    async def test_membership_recheck_updates_remaining_join_buttons(self):
+        import handlers
+
+        event = _FakeCallbackEvent(b"usr_verify", sender_id=999)
+        event.is_private = True
+        with (patch.object(handlers.state, "force_channels", ["first", "second"]),
+              patch.object(handlers, "get_unjoined_channels", new_callable=AsyncMock,
+                           return_value=["second"])):
+            await handlers.user_verify_force_join(event)
+        edits = [call for call in event.calls if call[0] == "edit"]
+        self.assertEqual(len(edits), 1)
+        self.assertIn("1 of 2 joined", edits[0][1])
+        buttons = [btn.text for row in edits[0][2]["buttons"] for btn in row]
+        self.assertEqual(buttons, ["Join @second", "Check membership"])
 
     async def test_support_tap_opens_session_and_replies(self):
         event = _FakeEvent()
@@ -3579,12 +3661,10 @@ class TestAdminDesignSystem(unittest.TestCase):
 
     def test_home_text_has_live_card_and_section_map(self):
         text = bot.build_admin_home_text()
-        self.assertIn("ROYAL VIP ADMIN CONSOLE", text)
-        self.assertIn("**📡 LIVE**", text)
-        self.assertIn("Peers —", text)
-        self.assertIn("**🧭 CONSOLE**", text)
-        for section in ("Direct", "Content", "Users", "System", "Payment"):
-            self.assertIn(section, text)
+        self.assertIn("Sigma Bro · Admin", text)
+        self.assertIn(f"`{len(bot.tracked_users):,}`", text)
+        for label in ("Members", "Diamond VIP", "Uptime", "Content", "Users", "System", "Payment"):
+            self.assertIn(label, text)
         self.assertNoOldBoxes(text, "admin home")
 
     # --- Payload screens: sections, no old boxes ---
