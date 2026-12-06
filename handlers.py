@@ -336,13 +336,8 @@ def user_menu_caption(rows: list, *, banner: bool = False) -> tuple[str, list]:
             return render_premium(custom)
         return custom, premium_entities_for(custom)
     if rows:
-        hint = "Neeche se option chuno."
-    else:
-        hint = "Abhi koi menu option available nahi hai."
-    return render_premium(
-        f"{ui_header('🏠 Sigma Bro', 'Member menu')}\n\n{hint}\n"
-        "Apna tier aur invites /vip mein dekho."
-    )
+        return render_premium("Select An Option Below 👇")
+    return render_premium("Abhi koi menu option available nahi hai. Apna tier aur invites /vip mein dekho.")
 
 
 

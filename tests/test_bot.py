@@ -2746,10 +2746,7 @@ class TestContactSupportMessageButton(unittest.IsolatedAsyncioTestCase):
               patch.object(handlers.state, "user_menu_text", "👇")):
             await bot.send_user_menu(999)
             caption = client.send_file.await_args.kwargs["caption"]
-            self.assertIn("Sigma Bro", caption)
-            self.assertIn("/vip", caption)
-            self.assertIn("MessageEntityBold", [type(e).__name__ for e in
-                                                client.send_file.await_args.kwargs["formatting_entities"]])
+            self.assertEqual(caption, "Select An Option Below 👇")
             client.get_messages.return_value = None
             await bot.send_user_menu(999)
             self.assertEqual(client.send_message.await_args.args, (999, caption))
