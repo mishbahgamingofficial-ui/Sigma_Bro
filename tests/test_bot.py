@@ -6384,3 +6384,47 @@ class TestDmForwardCapture(unittest.IsolatedAsyncioTestCase):
         event = SimpleNamespace(sender_id=self.UID, message=msg, is_group=True)
         await bot.group_message_forward_for_dm(event)
         msg.forward_to.assert_not_awaited()
+
+
+class TestAuroraOperations(unittest.IsolatedAsyncioTestCase):
+    async def test_snapshot_requires_token_and_has_no_fake_reachability(self):
+        import dashboard
+
+        with patch.object(dashboard.config, "DASHBOARD_TOKEN", "test-dashboard-token"), \
+             patch.object(dashboard.state, "tracked_users", {}), \
+             patch.object(dashboard.state, "blocked_users", {999}), \
+             patch.object(dashboard, "get_growth_metrics", return_value=(0, 0, 0)):
+            denied = await dashboard.web_handler(SimpleNamespace(query={}, headers={}))
+            self.assertEqual(denied.status, 401)
+            resp = await dashboard.web_handler(SimpleNamespace(
+                query={"token": "test-dashboard-token"}, headers={}
+            ))
+            self.assertEqual(resp.status, 200)
+            self.assertIn('"reachability_pct": null', resp.text)
+            self.assertIn('id="exportSnapshot"', resp.text)
+            self.assertIn('id="refreshInterval"', resp.text)
+            self.assertEqual(resp.headers["Cache-Control"], "no-store")
+            self.assertNotIn("test-dashboard-token", resp.text)
+
+    def test_ops_snapshot_uses_only_tracked_blocked_users(self):
+        import admin_slash
+
+        with patch.object(admin_slash.state, "tracked_users", {101: 0, 102: 0}), \
+             patch.object(admin_slash.state, "blocked_users", {102, 999}), \
+             patch.object(admin_slash, "get_growth_metrics", return_value=(1, 2, 0)):
+            text = admin_slash.build_ops_snapshot()
+            self.assertIn("Not marked blocked** — `1`", text)
+            self.assertNotIn("999", text)
+            self.assertNotIn("102", text)
+
+    async def test_ops_command_denies_non_admin(self):
+        import admin_slash
+        import handlers
+
+        event = SimpleNamespace(sender_id=-999)
+        with patch.object(handlers.state, "ADMIN_IDS", [111]), \
+             patch.object(handlers, "reply_premium", new_callable=AsyncMock) as denied, \
+             patch.object(admin_slash, "reply_premium", new_callable=AsyncMock) as report:
+            await admin_slash.ops_snapshot_cmd(event)
+            denied.assert_awaited_once()
+            report.assert_not_awaited()
