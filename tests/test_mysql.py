@@ -305,9 +305,12 @@ class TestMySQLCore(unittest.TestCase):
     def test_no_explicit_commit_on_block_exit(self):
         # Perf (2026-11-07): the pool runs in autocommit mode, so a
         # `with` block must NOT send COMMIT on exit — that was a whole
-        # wasted round trip per block. Com_commit is per-session; the
-        # pool is FIFO with size 2, so borrowing twice cycles back to
-        # the same physical connection.
+        # wasted round trip per block. Com_commit is per-session, so
+        # the measurement must be taken on the SAME physical session
+        # before and after the block. (The old code assumed the pool
+        # was FIFO with size 2 and "borrowing twice cycles back" —
+        # the pool is now size 5, so the re-borrowed connection was
+        # a different session carrying other tests' commits.)
         def _com_commit(conn):
             return int(
                 conn.execute(
@@ -317,6 +320,7 @@ class TestMySQLCore(unittest.TestCase):
 
         conn = bot.get_connection()
         before = _com_commit(conn)
+        session_id = conn._cnx.connection_id
         conn.__enter__()
         conn.execute(
             "INSERT OR REPLACE INTO settings (`key`, value) "
@@ -326,18 +330,33 @@ class TestMySQLCore(unittest.TestCase):
         # The other pooled connection must already see the row:
         # autocommit persisted it without any explicit COMMIT.
         other = bot.get_connection()
-        row = other.execute(
-            "SELECT value FROM settings WHERE `key`='perf_probe'"
-        ).fetchone()
-        self.assertEqual(row[0], "1")
-        # Cycle back to the first session: its Com_commit must be
-        # unchanged — the write block sent no COMMIT.
-        again = bot.get_connection()
         try:
-            self.assertEqual(_com_commit(again), before)
+            row = other.execute(
+                "SELECT value FROM settings WHERE `key`='perf_probe'"
+            ).fetchone()
+            self.assertEqual(row[0], "1")
         finally:
             other.close()
-            again.close()
+        # Borrow until the SAME physical session comes back (at most
+        # pool-size borrows — the session was just returned to the
+        # pool): its Com_commit must be unchanged — the write block
+        # sent no COMMIT.
+        held = []
+        again = None
+        try:
+            for _ in range(bot._MYSQL_POOL_SIZE):
+                candidate = bot.get_connection()
+                if candidate._cnx.connection_id == session_id:
+                    again = candidate
+                    break
+                held.append(candidate)
+            self.assertIsNotNone(again, "original session not in pool")
+            self.assertEqual(_com_commit(again), before)
+        finally:
+            for c in held:
+                c.close()
+            if again is not None:
+                again.close()
 
     def test_ticket_flow(self):
         ticket, created = bot.create_ticket(555)
