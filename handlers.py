@@ -128,14 +128,16 @@ def build_admin_home_text() -> str:
     total = len(state.tracked_users)
     status = "🛠 Maintenance mode" if state.maintenance_mode else "🟢 Online"
     return (
-        f"{admin_header('👑 Sigma Bro · Admin', status)}\n\n"
-        f"**Members**   `{total:,}`  ·  `+{j_today:,}` today\n"
-        f"**Diamond VIP**   `{vip_cnt:,}`\n"
+        f"{admin_header('👑 Sigma Bro · Admin', 'AURORA / COMMAND CENTER')}\n\n"
+        f"**⚙️ System status** · {status}\n"
         f"**Uptime**   `{get_uptime()}`\n\n"
+        f"**📊 Overview**\n"
+        f"Members   `{total:,}`  ·  `+{j_today:,}` today\n"
+        f"Diamond VIP   `{vip_cnt:,}`\n\n"
         "**Workspace**\n"
-        "🎨 Content — menu, buttons aur welcome messages\n"
-        "👥 Users — members aur admins\n"
-        "⚙️ System — settings aur backups\n"
+        "🎨 Content — menu & messages\n"
+        "👥 Users — members & permissions\n"
+        "⚙️ System — settings & backups\n"
         "💳 Payment — subscription status"
     )
 

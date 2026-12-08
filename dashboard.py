@@ -58,7 +58,7 @@ async def web_handler(request):
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <meta http-equiv="refresh" content="15">
-<title>PROBOT-X // ROYAL TELEMETRY</title>
+<title>Sigma Bro | AURORA TELEMETRY</title>
 <style>
   :root {{
     --bg: #05070d;
@@ -177,15 +177,107 @@ async def web_handler(request):
   .btn-danger:hover {{ background: #e11d48; box-shadow: 0 6px 18px rgba(244, 63, 94, 0.35); }}
   .btn-neutral {{ background: #2a2e39; color: #f3f4f6; border-color: #3f4654; }}
   .btn-neutral:hover {{ background: #3f4654; }}
+
+  /* Aurora: local CSS only, no tracking, no new dependencies. */
+  :root {{
+    color-scheme: dark;
+    --bg: #080b15;
+    --card: rgba(17, 24, 43, .93);
+    --accent: #a5b4fc;
+    --border: rgba(170, 189, 255, .16);
+    --muted: #aab7d0;
+  }}
+  body {{
+    background: radial-gradient(ellipse at 12% 5%, #29265c 0%, transparent 42%),
+                radial-gradient(ellipse at 100% 100%, #10394a 0%, transparent 45%), var(--bg);
+    align-items: flex-start;
+    padding: clamp(14px, 5vw, 64px) 16px;
+  }}
+  .shell {{
+    max-width: 920px;
+    padding: clamp(18px, 4vw, 38px);
+    border-radius: 28px;
+    position: relative;
+    overflow: hidden;
+    backdrop-filter: none;
+    box-shadow: 0 24px 80px #0008;
+    animation: aurora-enter .45s ease-out both;
+  }}
+  .shell::before {{
+    content: "";
+    position: absolute;
+    inset: 0 0 auto;
+    height: 2px;
+    background: linear-gradient(90deg, transparent, #a5b4fc, #67e8f9, transparent);
+    pointer-events: none;
+  }}
+  .top {{ align-items: center; margin-bottom: 28px; }}
+  .brand-icon {{
+    width: 52px; height: 52px; flex-shrink: 0;
+    border-radius: 17px;
+    color: #fff;
+    background: linear-gradient(145deg, #6366f1, #312e81);
+    box-shadow: 0 8px 26px #6366f155;
+    font-size: 27px; font-weight: 800;
+  }}
+  h1 {{ font-size: clamp(19px, 3.5vw, 27px); letter-spacing: -.045em; }}
+  .sub {{ line-height: 1.65; letter-spacing: .07em; overflow-wrap: anywhere; }}
+  .pill {{ background: #101828; white-space: nowrap; }}
+  .grid {{ grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }}
+  .kpi, .bar-wrap {{
+    background: linear-gradient(150deg, #ffffff0b, #ffffff03);
+    border-radius: 19px;
+    min-width: 0;
+    padding: clamp(14px, 3vw, 23px);
+  }}
+  .kpi {{
+    transition: transform .18s ease, border-color .18s ease, background .18s ease;
+    animation: aurora-enter .45s ease-out both;
+  }}
+  .kpi:nth-child(2) {{ animation-delay: .045s; }}
+  .kpi:nth-child(3) {{ animation-delay: .09s; }}
+  .kpi:nth-child(4) {{ animation-delay: .135s; }}
+  .kpi-label {{ font-size: 11px; font-weight: 700; letter-spacing: .085em; }}
+  .kpi-val {{ font-size: clamp(24px, 5vw, 42px); line-height: 1.2; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }}
+  .kpi-sub {{ color: var(--muted); line-height: 1.55; overflow-wrap: anywhere; }}
+  .bar-head {{ gap: 12px; align-items: baseline; line-height: 1.5; }}
+  .progress {{ height: 12px; }}
+  .fill {{
+    background: linear-gradient(90deg, #818cf8, #67e8f9);
+    transform-origin: left center;
+    animation: aurora-grow .65s .12s ease-out both;
+  }}
+  .actions {{ margin-top: 20px; gap: 10px; }}
+  .btn {{ min-height: 44px; border-radius: 13px; justify-content: center; }}
+  .btn:active {{ transform: scale(.98); }}
+  .footer {{ border-top: 1px solid var(--border); padding-top: 18px; line-height: 1.6; }}
+  @keyframes aurora-enter {{
+    from {{ opacity: 0; transform: translateY(8px); }}
+    to {{ opacity: 1; transform: translateY(0); }}
+  }}
+  @keyframes aurora-grow {{
+    from {{ transform: scaleX(0); }}
+    to {{ transform: scaleX(1); }}
+  }}
+  @media (hover: hover) {{
+    .kpi:hover {{ transform: translateY(-2px); border-color: #a5b4fc88; background: #ffffff0b; }}
+  }}
+  @media (max-width: 360px) {{
+    .grid {{ grid-template-columns: 1fr; }}
+    .actions .btn {{ flex: 1 1 100%; }}
+  }}
+  @media (prefers-reduced-motion: reduce) {{
+    *, *::before, *::after {{ animation: none !important; transition: none !important; transform: none !important; }}
+  }}
 </style>
 </head>
 <body>
-  <div class="shell">
+  <main class="shell">
     <div class="top">
       <div class="brand">
-        <div class="brand-icon">👑</div>
+        <div class="brand-icon" aria-hidden="true">Σ</div>
         <div>
-          <h1>PROBOT-X LUXURY TELEMETRY</h1>
+          <h1>Sigma Bro · Aurora</h1>
           <div class="sub">@{state.bot_username_cache or 'VIP_BOT'} • Theme: {state.anim_style.upper()}</div>
         </div>
       </div>
@@ -220,7 +312,7 @@ async def web_handler(request):
         <span><strong>Database Reachability Index</strong> ({active_users} active / {len(state.blocked_users)} blocked)</span>
         <span><strong>{reach_pct}%</strong></span>
       </div>
-      <div class="progress"><div class="fill"></div></div>
+      <div class="progress" role="progressbar" aria-label="Database reachability" aria-valuemin="0" aria-valuemax="100" aria-valuenow="{reach_pct}"><div class="fill"></div></div>
     </div>
 
     <div class="actions">
@@ -233,7 +325,7 @@ async def web_handler(request):
       <span>⏱ Live Server Uptime: <strong>{get_uptime()}</strong></span>
       <span>🔄 Auto-refreshes every 15s • JSON API: <code>/health</code></span>
     </div>
-  </div>
+  </main>
 </body>
 </html>"""
     return web.Response(text=html, content_type="text/html")
