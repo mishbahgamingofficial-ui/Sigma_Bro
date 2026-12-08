@@ -1100,8 +1100,9 @@ async def periodic_backup():
             # stalls every tap for seconds — run it in a thread.
             data = await run_db(build_backup_data)
             file = "auto_backup.json"
-            with open(file, "w") as f:
+            with open(file + ".tmp", "w", encoding="utf-8") as f:
                 json.dump(data, f)
+            os.replace(file + ".tmp", file)
 
             caption = (
                 f"📁 **PROBOT-X 6-HOUR AUTO SNAPSHOT**\n"
@@ -1114,8 +1115,6 @@ async def periodic_backup():
                     config.logger.error(
                         f"Failed to send periodic backup to admin {admin_id}: {e}"
                     )
-            if os.path.exists(file):
-                os.remove(file)
 
             config.logger.info("Automatic 6-hour backup generated and sent to admins.")
         except Exception as e:

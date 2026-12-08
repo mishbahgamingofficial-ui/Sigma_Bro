@@ -89,6 +89,7 @@ from datetime import date, datetime, timedelta
 import config
 import core
 import state
+import threading
 from telethon import events
 
 # ------------------------------------------------------------------
@@ -566,22 +567,21 @@ def is_utr_used(utr: str) -> bool:
         return cur.fetchone() is not None
 
 
-def record_utr(utr: str, amount: int, months: int, sender: str) -> None:
-    """Record a used UTR. Raises on a duplicate (utr is the PK)."""
+def record_utr(utr, amount, months, sender, *, conn=None):
+    """Store a receipt, optionally within the caller's transaction."""
+    from contextlib import nullcontext
     from db import get_connection
 
-    with get_connection() as conn:
-        conn.execute(
+    with (nullcontext(conn) if conn is not None else get_connection()) as connection:
+        connection.execute(
             "INSERT INTO subscription_utrs (utr, amount, months, sender, used_at) "
             "VALUES (?, ?, ?, ?, ?)",
-            (
-                str(utr).strip(),
-                int(amount),
-                int(months),
-                str(sender or "")[:120],
-                datetime.now(config.IST).strftime("%Y-%m-%d %H:%M:%S"),
-            ),
+            (str(utr).strip(), int(amount), int(months), str(sender or "")[:120],
+             datetime.now(config.IST).strftime("%Y-%m-%d %H:%M:%S")),
         )
+
+
+_receipt_lock = threading.Lock()
 
 
 def confirm_payment_sync(months, utr, amount, sender, today: date | None = None) -> dict:
@@ -602,25 +602,34 @@ def confirm_payment_sync(months, utr, amount, sender, today: date | None = None)
         return {"ok": False, "error": "amount does not match months."}
     if not validate_utr(utr):
         return {"ok": False, "error": "UTR must be exactly 12 digits."}
-    try:
-        if is_utr_used(utr):
+    return _apply_receipt(months, utr, amount, sender, today)
+
+
+def _apply_receipt(months, utr, amount, sender, today=None, *, pending=False):
+    import sqlite3
+    from contextlib import nullcontext
+    from db import get_connection, mysql_enabled
+
+    with _receipt_lock:
+        sub = get_subscription()
+        if pending:
+            result = approve_pending_utr(sub, utr, today)
+            if not result["ok"]:
+                return result
+            months, amount = result["months"], result["amount"]
+        else:
+            mark_paid(sub, months, today)
+        try:
+            with get_connection() as conn:
+                with conn.transaction() if mysql_enabled() else nullcontext():
+                    record_utr(utr, amount, months, sender, conn=conn)
+                    _write_subscription(conn, sub)
+        except sqlite3.IntegrityError:
             return {"ok": False, "error": "UTR already used."}
-    except Exception as exc:
-        config.logger.error(f"Subscription UTR lookup failed: {exc}")
-        return {"ok": False, "error": "UTR check failed, try again."}
-    sub = get_subscription()
-    mark_paid(sub, months, today)
-    try:
-        save_subscription(sub)
-    except Exception as exc:
-        config.logger.error(f"Subscription save after confirm failed: {exc}")
-        return {"ok": False, "error": "Could not save payment, try again."}
-    try:
-        record_utr(utr, amount, months, sender)
-    except Exception as exc:
-        # Payment is already applied + saved; a failed UTR record only
-        # loses the replay-guard for this one UTR — log, do not fail.
-        config.logger.error(f"Subscription UTR record failed: {exc}")
+        except Exception:
+            config.logger.exception("Payment transaction failed")
+            return {"ok": False, "error": "Could not save payment, try again."}
+        state.subscription = sub
     return {
         "ok": True,
         "next_due": sub["due_date"],
@@ -802,40 +811,43 @@ def build_status_text(sub: dict, today: date | None = None) -> str:
 # translated to MySQL REPLACE by _translate_sql)
 # ------------------------------------------------------------------
 def save_subscription(sub: dict | None = None) -> None:
-    """Persist the subscription row (sync — call via run_db off the
-    event loop, exactly like set_setting)."""
     from db import get_connection
 
     sub = sub or get_subscription()
-    state.subscription = dict(sub)
-    payer_ids = ",".join(str(p) for p in resolve_payer_ids(sub))
     with get_connection() as conn:
-        conn.execute(
-            "INSERT OR REPLACE INTO subscription "
-            "(id, payer_id, payer_ids, due_date, cycle_start, last_paid_date, "
-            "last_paid_by, months_paid, status, last_reminder_date, "
-            "last_reminder_kind, pending_utr, pending_amount, "
-            "pending_months, pending_at, pending_payer_id) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (
-                1,
-                int(sub["payer_id"]),
-                payer_ids,
-                sub["due_date"],
-                sub.get("cycle_start") or CYCLE_START,
-                sub.get("last_paid_date") or "",
-                int(sub.get("last_paid_by") or 0),
-                int(sub.get("months_paid") or 0),
-                sub.get("status") or "active",
-                sub.get("last_reminder_date") or "",
-                sub.get("last_reminder_kind") or "",
-                str(sub.get("pending_utr") or ""),
-                int(sub.get("pending_amount") or 0),
-                int(sub.get("pending_months") or 0),
-                str(sub.get("pending_at") or ""),
-                int(sub.get("pending_payer_id") or 0),
-            ),
-        )
+        _write_subscription(conn, sub)
+    state.subscription = dict(sub)
+
+
+def _write_subscription(conn, sub):
+    payer_ids = ",".join(str(p) for p in resolve_payer_ids(sub))
+    conn.execute(
+        "INSERT OR REPLACE INTO subscription "
+        "(id, payer_id, payer_ids, due_date, cycle_start, last_paid_date, "
+        "last_paid_by, months_paid, status, last_reminder_date, "
+        "last_reminder_kind, pending_utr, pending_amount, "
+        "pending_months, pending_at, pending_payer_id) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            1,
+            int(sub["payer_id"]),
+            payer_ids,
+            sub["due_date"],
+            sub.get("cycle_start") or CYCLE_START,
+            sub.get("last_paid_date") or "",
+            int(sub.get("last_paid_by") or 0),
+            int(sub.get("months_paid") or 0),
+            sub.get("status") or "active",
+            sub.get("last_reminder_date") or "",
+            sub.get("last_reminder_kind") or "",
+            str(sub.get("pending_utr") or ""),
+            int(sub.get("pending_amount") or 0),
+            int(sub.get("pending_months") or 0),
+            str(sub.get("pending_at") or ""),
+            int(sub.get("pending_payer_id") or 0),
+        ),
+    )
+
 
 
 def load_subscription_row(conn) -> None:
@@ -1330,16 +1342,9 @@ async def subscription_utr_review_cb(event):
     # Capture the submitting payer BEFORE approve/reject clears it.
     pending_payer = int(sub.get("pending_payer_id") or 0) or None
     if action == "ok":
-        result = approve_pending_utr(sub, utr)
+        result = await run_db(_apply_receipt, None, utr, None, PAYER_NAME, pending=True)
         if not result.get("ok"):
             return await event.answer(result["error"], alert=True)
-        await run_db(save_subscription, dict(sub))
-        try:
-            record_utr(utr, result["amount"], result["months"], PAYER_NAME)
-        except Exception as exc:
-            # Payment is applied + saved; a failed UTR record only
-            # loses the replay-guard for this one UTR.
-            config.logger.error(f"Subscription UTR record failed: {exc}")
         await event.answer("✅ Approved.")
         payer_text = (
             f"✅ **Payment confirmed — {result['months']} month"

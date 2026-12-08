@@ -87,6 +87,8 @@ async def send_dm_manual(event):
             )
         elif text_msg:
             await send_premium(peer, text_msg.strip())
+        else:
+            return await reply_premium(event, "Message text bhejo ya kisi message par reply karo.")
         state.user_chat_state[target_uid] = True
         await reply_premium(event, f"✅ **Message successfully delivered to `{target_uid}`!**")
     except UserIsBlockedError:
@@ -145,6 +147,8 @@ async def setmsg_slash(event):
 @core.client.on(events.NewMessage(pattern=r"^/addadmin\s+(\d+)"))
 @admin_only
 async def add_admin_slash(event):
+    if event.sender_id not in config.ROOT_ADMINS:
+        return await reply_premium(event, "Root admin access required.")
     new_admin_id = int(event.pattern_match.group(1))
     if new_admin_id in state.ADMIN_IDS:
         return await reply_premium(event, f"⚠️ User `{new_admin_id}` pehle se hi admin hai.")
@@ -160,6 +164,8 @@ async def add_admin_slash(event):
 @core.client.on(events.NewMessage(pattern=r"^/deladmin\s+(\d+)"))
 @admin_only
 async def del_admin_slash(event):
+    if event.sender_id not in config.ROOT_ADMINS:
+        return await reply_premium(event, "Root admin access required.")
     target_admin_id = int(event.pattern_match.group(1))
     if target_admin_id in config.ROOT_ADMINS:
         return await reply_premium(event, "❌ Root Admin ko remove nahi kiya ja sakta.")
@@ -467,6 +473,8 @@ async def del_button_slash(event):
 @core.client.on(events.NewMessage(pattern=r"^/restore$"))
 @admin_only
 async def restore_slash(event):
+    if event.sender_id not in config.ROOT_ADMINS:
+        return await reply_premium(event, "Root admin access required.")
     if not event.is_reply:
         return await reply_premium(event, "❌ Please reply to a `.json` backup file.")
     rep = await event.get_reply_message()
