@@ -45,12 +45,17 @@ async def main():
             "env vars (see .env.example) before starting."
         )
         raise SystemExit(1)
+    # Start the health server FIRST: Render's health check needs the port
+    # bound within seconds. Telegram connect + DB init/load below can stall
+    # for minutes (PR #10 deploy dep-dcbqj1gm7kps73d4q100 hung 15 min before
+    # binding a port); /health touches no DB/state, so it is safe to bind
+    # before any of that.
+    await start_web()
     await core.client.start(bot_token=config.BOT_TOKEN)
     me = await core.client.get_me()
     state.bot_username_cache = getattr(me, "username", "") or "bot"
     init_db()
     load_from_db()
-    await start_web()
     asyncio.create_task(admin_router.scheduled_broadcast_worker())
     asyncio.create_task(periodic_backup())
     asyncio.create_task(daily_button_analytics_digest())
