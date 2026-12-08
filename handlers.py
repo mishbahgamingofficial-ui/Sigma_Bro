@@ -5,7 +5,8 @@ import config
 import core
 import state
 import subscription
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
+from db import get_setting
 from telethon import Button
 from telethon import events
 from telethon.errors import FloodWaitError
@@ -123,6 +124,20 @@ def get_admin_inline_hub():
 
 
 
+def _schedule_summary():
+    raw = get_setting("scheduled_broadcast")
+    if not raw:
+        return "No scheduled broadcast"
+    try:
+        job = json.loads(raw)
+        ist = timezone(timedelta(hours=5, minutes=30))
+        due = datetime.fromtimestamp(job["due"], ist)
+        audience = job["audience"].title()
+        return f"{audience} · {due:%d %b, %I:%M %p} IST"
+    except (ValueError, TypeError, KeyError, AttributeError, OverflowError, OSError):
+        return "Schedule unavailable"
+
+
 def build_admin_home_text() -> str:
     j_today, _, vip_cnt = get_growth_metrics()
     total = len(state.tracked_users)
@@ -132,6 +147,9 @@ def build_admin_home_text() -> str:
         f"**Members**   `{total:,}`  ·  `+{j_today:,}` today\n"
         f"**Diamond VIP**   `{vip_cnt:,}`\n"
         f"**Uptime**   `{get_uptime()}`\n\n"
+        f"**Broadcast**  {_schedule_summary()}\n"
+        f"**Welcome**  {'On' if state.welcome_enabled else 'Off'}  ·  "
+        f"**Blocked**  {len(state.blocked_users):,}\n\n"
         "**Workspace**\n"
         "🎨 Content — menu, buttons aur welcome messages\n"
         "👥 Users — members aur admins\n"
