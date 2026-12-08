@@ -12,10 +12,39 @@ from admin_router import preview_broadcast, preview_restore_upload, cancel_broad
 from buttons import _apply_stored_button_entities, create_custom_button, delete_custom_button, get_button_messages, parse_createbutton_args, resolve_custom_button
 from db import get_connection, list_custom_buttons, save_message_step, save_user, schedule_db
 from emojis import _utf16_len, button_icon_from_entities, extract_message_entities, pipe_part_starts, prepare_button_text, render_premium, render_premium_with_name, reply_premium, respond_premium, send_premium, shift_entities
-from handlers import admin_only
+from handlers import admin_only, get_admin_inline_hub
+from ui import admin_header, get_uptime
+from buttons import get_growth_metrics
 from tickets import build_tickets_payload
 
 
+
+
+def build_ops_snapshot():
+    """Read-only operational overview; never includes IDs or secrets."""
+    tracked = len(state.tracked_users)
+    blocked = sum(uid in state.blocked_users for uid in state.tracked_users)
+    today, yesterday, _ = get_growth_metrics()
+    return (
+        f"{admin_header('⚙️ Sigma Bro · Ops', 'AURORA / QUICK REPORT')}\n\n"
+        f"**System** — {'Maintenance' if state.maintenance_mode else 'Online'}\n"
+        f"**Uptime** — `{get_uptime()}`\n"
+        f"**Tracked members** — `{tracked:,}`\n"
+        f"**Not marked blocked** — `{tracked - blocked:,}`\n"
+        f"**New today / yesterday** — `{today:,} / {yesterday:,}`\n\n"
+        f"**Welcome** — {'On' if state.welcome_enabled else 'Off'}\n"
+        f"**Animations** — {'On' if state.animations_enabled else 'Off'}\n"
+        f"**Membership channels** — `{len(state.force_channels)}`\n"
+        f"**Configured menu actions** — `{len(state.custom_buttons)}`\n"
+        f"**Configured auto-replies** — `{len(state.auto_replies)}`\n\n"
+        "Stored block status is not a live delivery check."
+    )
+
+
+@core.client.on(events.NewMessage(pattern=r"^/ops$", incoming=True, func=lambda e: e.is_private))
+@admin_only
+async def ops_snapshot_cmd(event):
+    await reply_premium(event, build_ops_snapshot(), buttons=get_admin_inline_hub())
 
 
 # =====================================================================
