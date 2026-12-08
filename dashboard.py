@@ -265,7 +265,7 @@ def validate_init_data(init_data: str, bot_token: str):
         if auth_date <= 0 or time.time() - auth_date > 86400:
             return None
         data_check = "\n".join(f"{k}={pairs[k]}" for k in sorted(pairs))
-        secret = hashlib.sha256(bot_token.encode()).digest()
+        secret = hmac.digest(b"WebAppData", bot_token.encode(), "sha256")
         expected = hmac.new(
             secret, data_check.encode(), hashlib.sha256
         ).hexdigest()

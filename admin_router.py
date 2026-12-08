@@ -165,6 +165,12 @@ async def admin_callback_router(event):
     admin_id = event.sender_id
     data = event.data.decode("utf-8")
 
+    if admin_id not in config.ROOT_ADMINS and (
+        data in {"adm_sec_addadmin", "adm_sec_deladmin", "adm_open_restore"}
+        or data.startswith(("adm_secdelid_", "adm_res_"))
+    ):
+        return await event.answer("Root admin access required.", alert=True)
+
     if data.startswith("adm_bc_stop_"):
         result = cancel_broadcast(admin_id, data.removeprefix("adm_bc_stop_"))
         await event.answer(result or "This broadcast is no longer pending.", alert=True)
@@ -800,6 +806,8 @@ async def admin_callback_router(event):
         ticket = await run_db(reopen_ticket, ticket_id)
         if not ticket:
             return await event.answer("❌ Ticket nahi mila.", alert=True)
+        if ticket["id"] != ticket_id:
+            return await event.answer(f"Ticket #{ticket['id']} is already open.", alert=True)
         state.user_chat_state[ticket["user_id"]] = True
         try:
             await send_premium(
@@ -1207,7 +1215,7 @@ async def admin_callback_router(event):
         state.admin_chat_state.pop(admin_id, None)
         await event.answer()
         try:
-            extra_admins = restore_from_dict(draft["backup"])
+            extra_admins = await run_db(restore_from_dict, draft["backup"])
         except Exception as exc:
             await edit_premium(event, f"Restore failed: {exc}", buttons=[HOME_BACK_ROW])
         else:
@@ -1544,6 +1552,10 @@ async def handle_admin_chat_state(event):
     if chat_state is None:
         return
     step = chat_state.get("step")
+
+    if step in {"sec_add_admin", "restore_upload_json"} and admin_id not in config.ROOT_ADMINS:
+        state.admin_chat_state.pop(admin_id, None)
+        return await reply_premium(event, "Root admin access required.")
 
     # 0. Inspect User ID
     if step == "inspect_user_id":

@@ -646,6 +646,19 @@ class TestConfirmEndpoint(unittest.IsolatedAsyncioTestCase):
 
         return _FakeRequest(payload, token, header)
 
+    def test_payment_write_failures_roll_back(self):
+        from unittest.mock import patch
+
+        before = subscription.get_subscription()
+        utr = "123456789012"
+        for helper in ("record_utr", "_write_subscription"):
+            with self.subTest(helper=helper), patch.object(subscription, helper, side_effect=OSError):
+                result = subscription.confirm_payment_sync(1, utr, 300, "test payer")
+                self.assertFalse(result["ok"])
+                self.assertFalse(subscription.is_utr_used(utr))
+                self.assertEqual(subscription.get_subscription(), before)
+        self.assertTrue(subscription.confirm_payment_sync(1, utr, 300, "test payer")["ok"])
+
     async def test_valid_confirm_marks_paid(self):
         import dashboard
         import json

@@ -61,7 +61,7 @@ def _signed_init_data(token, user, auth_date=None):
         "user": json.dumps(user, separators=(",", ":")),
     }
     check = "\n".join(f"{k}={pairs[k]}" for k in sorted(pairs))
-    secret = hashlib.sha256(token.encode()).digest()
+    secret = hmac.new(b"WebAppData", token.encode(), hashlib.sha256).digest()
     digest = hmac.new(secret, check.encode(), hashlib.sha256).hexdigest()
     return "&".join(
         f"{k}={quote(v, safe='')}"
@@ -2879,6 +2879,13 @@ class TestSupportTickets(unittest.TestCase):
         except OSError:
             pass
 
+    def test_reopen_preserves_newer_open_ticket(self):
+        first, _ = bot.create_ticket(999)
+        bot.close_ticket(first["id"])
+        current, _ = bot.create_ticket(999)
+        self.assertEqual(bot.reopen_ticket(first["id"])["id"], current["id"])
+        self.assertEqual(bot.get_ticket(first["id"])["status"], "closed")
+
     def test_create_and_reuse_one_open_ticket(self):
         first, created = bot.create_ticket(999)
         self.assertTrue(created)
@@ -4555,6 +4562,24 @@ class TestAdminEasyToUseRouter(_TempDbTestCase):
         edits = [c for c in ev.calls if c[0] == "edit"]
         self.assertTrue(edits, ev.calls)
         return edits[-1][1]
+
+    async def test_sensitive_actions_require_root_admin(self):
+        with patch("state.ADMIN_IDS", [111, 555]), patch("config.ROOT_ADMINS", [111]):
+            for action in (b"adm_sec_addadmin", b"adm_secdelid_111", b"adm_res_confirm_old"):
+                event = await self._drive_router(action, sender_id=555)
+                self.assertEqual(event.calls[-1][1], "Root admin access required.")
+            self.assertNotIn(555, bot.admin_chat_state)
+
+    async def test_empty_send_reports_missing_message(self):
+        import admin_slash
+
+        event = SimpleNamespace(sender_id=111, is_reply=False,
+                                pattern_match=SimpleNamespace(group=lambda n: "999" if n == 1 else None))
+        with patch.object(admin_slash, "send_premium", new_callable=AsyncMock) as send:
+            with patch.object(admin_slash, "reply_premium", new_callable=AsyncMock) as reply:
+                await admin_slash.send_dm_manual(event)
+        send.assert_not_awaited()
+        self.assertIn("Message text", reply.await_args.args[1])
 
     async def test_open_content_users_system_pages(self):
         for data, marker in (

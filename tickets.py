@@ -1,5 +1,6 @@
 """Support ticket system (split from bot.py)."""
 
+import threading
 import re
 import state
 from datetime import datetime, timedelta
@@ -117,7 +118,15 @@ def list_tickets(status: str | None = None) -> list[dict]:
 
 
 
+_ticket_open_lock = threading.Lock()
+
+
 def create_ticket(user_id: int) -> tuple[dict, bool]:
+    with _ticket_open_lock:
+        return _create_ticket(user_id)
+
+
+def _create_ticket(user_id: int) -> tuple[dict, bool]:
     """Open a ticket for the user — or reuse their open one.
     Returns (ticket, created_now)."""
     existing = get_open_ticket(user_id)
@@ -173,11 +182,19 @@ def close_ticket(ticket_id: int) -> dict | None:
 
 
 def reopen_ticket(ticket_id: int) -> dict | None:
+    with _ticket_open_lock:
+        return _reopen_ticket(ticket_id)
+
+
+def _reopen_ticket(ticket_id: int) -> dict | None:
     """Reopen a closed ticket. Returns the ticket, or None when it
     does not exist."""
     ticket = get_ticket(ticket_id)
     if not ticket:
         return None
+    existing = get_open_ticket(ticket["user_id"])
+    if existing and existing["id"] != ticket_id:
+        return existing
     now = _ticket_now()
     with get_connection() as conn:
         conn.execute(
