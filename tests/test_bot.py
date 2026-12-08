@@ -4678,9 +4678,65 @@ class TestAdminEasyToUseRouter(_TempDbTestCase):
         bot.user_join_dates[9001] = "2026-11-29"
         bot.blocked_users.add(9001)
         ev = await self._drive_router(b"adm_open_cleanup")
-        self.assertIn("DATABASE OPTIMIZED", self._edit_text(ev))
+        self.assertIn("Remove blocked users?", self._edit_text(ev))
+        self.assertIn(9001, bot.blocked_users)
+        ev = await self._drive_router(b"adm_confirm_cleanup")
+        self.assertIn("Removed 1 blocked user records", self._edit_text(ev))
         self.assertNotIn(9001, bot.blocked_users)
         self.assertNotIn(9001, bot.tracked_users)
+
+    def test_invalid_restore_leaves_users_in_db_and_memory(self):
+        bot.save_user(101, 777)
+        bot.tracked_users[101] = 777
+        for payload in ({}, {"tracked": {"202": 888}, "blocked": ["bad"]},
+                        {"tracked": {"202": 888}, "messages": {"1": None}}):
+            with self.assertRaises((ValueError, AttributeError)):
+                bot.restore_from_dict(payload)
+            self.assertEqual(bot.tracked_users, {101: 777})
+            with bot.get_connection() as conn:
+                self.assertEqual(conn.execute("SELECT user_id FROM users").fetchall(), [(101,)])
+
+    async def test_broadcast_preview_requires_one_matching_confirmation(self):
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock, patch
+        import admin_router
+
+        bot.tracked_users[101] = 777
+        event = SimpleNamespace(sender_id=111, raw_text="Hello", media=None, reply=AsyncMock())
+        with patch.object(admin_router, "execute_broadcast", new_callable=AsyncMock) as send:
+            await admin_router.preview_broadcast(event, False)
+            send.assert_not_awaited()
+            confirm = bot.admin_chat_state[111]["confirm"].encode()
+            await self._drive_router(b"adm_bc_confirm_stale")
+            send.assert_not_awaited()
+            await self._drive_router(confirm)
+            await self._drive_router(confirm)
+            send.assert_awaited_once()
+
+    async def test_scheduled_broadcast_uses_persisted_job_and_claims_once(self):
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock, patch
+        import admin_router
+        import json
+
+        source = SimpleNamespace(chat_id=111, id=42, edit_date=None)
+        draft = {"event": source, "delay_minutes": 1, "audience": "all", "should_pin": False}
+        job_id = admin_router._queue_broadcast(111, draft)
+        self.assertIsNotNone(job_id)
+        self.assertIsNone(admin_router._queue_broadcast(111, draft))
+        self.assertIsNone(admin_router.cancel_broadcast(111, "stale"))
+        self.assertEqual(admin_router.cancel_broadcast(111, job_id), "Scheduled broadcast cancelled.")
+        job_id = admin_router._queue_broadcast(111, draft)
+        job = json.loads(bot.get_setting(admin_router._SCHEDULE_KEY))
+        job["due"] = 0
+        bot.set_setting(admin_router._SCHEDULE_KEY, json.dumps(job))
+        with patch.object(admin_router.core.client, "get_messages", new=AsyncMock(return_value=source)):
+            with patch.object(admin_router, "execute_broadcast", new_callable=AsyncMock) as send:
+                await admin_router.run_due_broadcast()
+                await admin_router.run_due_broadcast()
+                send.assert_awaited_once_with(
+                    source, False, audience="all", admin_id=111, run_id=job_id
+                )
 
     async def test_open_welcome_toggles(self):
         import state

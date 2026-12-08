@@ -668,8 +668,7 @@ async def start(event):
     if event.sender_id in state.ADMIN_IDS:
         # Telegram attaches reply and inline keyboards to separate messages.
         await respond_premium(
-            event, "⌨️ **Admin shortcuts** · Keyboard se bhi tools khol sakte ho.",
-            buttons=get_admin_keyboard(),
+            event, "Admin panel", buttons=Button.clear(),
         )
         await respond_premium(
             event, build_admin_home_text(), buttons=get_admin_inline_hub()

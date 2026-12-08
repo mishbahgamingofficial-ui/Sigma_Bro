@@ -51,6 +51,7 @@ async def main():
     init_db()
     load_from_db()
     await start_web()
+    asyncio.create_task(admin_router.scheduled_broadcast_worker())
     asyncio.create_task(periodic_backup())
     asyncio.create_task(daily_button_analytics_digest())
     # Subscription reminders (2026-11-29): hourly self-check, at most
@@ -452,7 +453,6 @@ _IMPORTERS = {
     "edit_premium": ["handlers", "admin", "admin_router", "chat"],
     "entity_from_dict": ["buttons"],
     "entity_to_dict": ["buttons"],
-    "execute_broadcast": ["admin_slash"],
     "extract_entities_for_text": ["admin_router"],
     "extract_media_reference": ["admin_router"],
     "extract_message_entities": ["admin_slash"],
@@ -494,7 +494,7 @@ _IMPORTERS = {
     "reply_premium": ["handlers", "admin", "admin_router", "admin_slash", "chat"],
     "resolve_custom_button": ["admin_slash"],
     "respond_premium": ["handlers", "admin", "admin_router", "admin_slash"],
-    "restore_from_dict": ["admin_router", "admin_slash"],
+    "restore_from_dict": ["admin_router"],
     "run_db": ["handlers", "admin"],
     "save_message_step": ["admin_router", "admin_slash"],
     "save_user": ["handlers", "admin_router", "admin_slash", "chat"],

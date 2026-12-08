@@ -1,6 +1,10 @@
 """Database backend (SQLite/MySQL), DDL, init, users/settings CRUD,
 tiers, backup/restore (split from bot.py)."""
 
+from contextlib import contextmanager, nullcontext
+from copy import deepcopy
+from types import SimpleNamespace
+
 import config
 import state
 from datetime import datetime
@@ -480,7 +484,7 @@ class _MySQLCursor:
         except _mc.errors.IntegrityError as exc:
             raise sqlite3.IntegrityError(str(exc)) from exc
         except _mc.errors.OperationalError as exc:
-            if exc.errno in self._GONE_AWAY:
+            if exc.errno in self._GONE_AWAY and not self._conn._in_transaction:
                 self._reconnect()
                 try:
                     self._cur.execute(sql, params)
@@ -499,7 +503,7 @@ class _MySQLCursor:
         except _mc.errors.IntegrityError as exc:
             raise sqlite3.IntegrityError(str(exc)) from exc
         except _mc.errors.OperationalError as exc:
-            if exc.errno in self._GONE_AWAY:
+            if exc.errno in self._GONE_AWAY and not self._conn._in_transaction:
                 self._reconnect()
                 try:
                     self._cur.executemany(sql, seq_of_params)
@@ -514,6 +518,10 @@ class _MySQLCursor:
 
     def fetchall(self):
         return self._cur.fetchall()
+
+    @property
+    def rowcount(self):
+        return self._cur.rowcount
 
     @property
     def lastrowid(self):
@@ -579,6 +587,7 @@ class _MySQLConnection:
         # close() from releasing a slot that was never acquired.
         self._slot_held = slot_held
         self._closed = False
+        self._in_transaction = False
         _configure_mysql_session(cnx)
 
     def _reacquire(self):
@@ -611,6 +620,19 @@ class _MySQLConnection:
             if stmt.strip():
                 cur.execute(stmt)
         return cur
+
+    @contextmanager
+    def transaction(self):
+        self.execute("START TRANSACTION")
+        self._in_transaction = True
+        try:
+            yield
+            self.commit()
+        except BaseException:
+            self.rollback()
+            raise
+        finally:
+            self._in_transaction = False
 
     def commit(self):
         self._cnx.commit()
@@ -1674,57 +1696,103 @@ def list_custom_buttons() -> list[dict]:
 
 
 
-def restore_from_dict(data: dict):
+def validate_backup(data: dict):
+    """Check the snapshot shape before offering to replace existing data."""
+    if not isinstance(data, dict) or not isinstance(data.get("tracked"), dict):
+        raise ValueError("Backup must contain a tracked users mapping.")
+    for key in ("join_dates", "user_meta", "messages", "click_stats", "auto_replies", "banner_config"):
+        if key in data and not isinstance(data[key], dict):
+            raise ValueError(f"Invalid backup section: {key}")
+    for key in ("blocked", "banned", "db_admins"):
+        if key in data and not isinstance(data[key], list):
+            raise ValueError(f"Invalid backup section: {key}")
+        for uid in data.get(key, []):
+            int(uid)
+    for uid, access_hash in data["tracked"].items():
+        int(uid)
+        int(access_hash)
+    for key in ("custom_buttons", "uid_submissions", "support_tickets", "button_click_events"):
+        if data.get(key) is not None and not isinstance(data[key], list):
+            raise ValueError(f"Invalid backup section: {key}")
 
-    state.tracked_users = {int(k): int(v) for k, v in data.get("tracked", {}).items()}
-    state.blocked_users = set(int(u) for u in data.get("blocked", []))
-    state.banned_users = set(int(u) for u in data.get("banned", []))
-    state.user_join_dates = {int(k): str(v) for k, v in data.get("join_dates", {}).items()}
-    state.user_meta = {int(k): v for k, v in data.get("user_meta", {}).items()}
+
+def restore_from_dict(data: dict):
+    validate_backup(data)
+    fields = (
+        "ADMIN_IDS",
+        "anim_style",
+        "animations_enabled",
+        "auto_replies",
+        "banned_users",
+        "banner_config",
+        "blocked_users",
+        "click_stats",
+        "custom_buttons",
+        "force_channels",
+        "maintenance_mode",
+        "saved_messages",
+        "support_username",
+        "tracked_users",
+        "user_join_dates",
+        "user_menu_text",
+        "user_meta",
+        "welcome_enabled",
+    )
+    restored = SimpleNamespace(**{name: getattr(state, name) for name in fields})
+    restored.click_stats = state.click_stats.copy()
+    restored.custom_buttons = deepcopy(state.custom_buttons)
+
+    restored.tracked_users = {int(k): int(v) for k, v in data.get("tracked", {}).items()}
+    restored.blocked_users = set(int(u) for u in data.get("blocked", []))
+    restored.banned_users = set(int(u) for u in data.get("banned", []))
+    restored.user_join_dates = {int(k): str(v) for k, v in data.get("join_dates", {}).items()}
+    restored.user_meta = {int(k): deepcopy(v) for k, v in data.get("user_meta", {}).items()}
     # Old backups pre-date tiers: give every restored meta an
     # explicit tier (vip=1 -> diamond) so the in-memory shape is
     # uniform; normalise_user_tier would also cover it.
-    for _m in state.user_meta.values():
+    for _m in restored.user_meta.values():
         if isinstance(_m, dict):
             _m["tier"] = normalise_user_tier(_m)
             _m["vip"] = 1 if _m["tier"] == "diamond" else 0
-    state.saved_messages = {int(k): v for k, v in data.get("messages", {}).items()}
-    state.welcome_enabled = data.get("welcome", True)
-    state.animations_enabled = data.get("animations_enabled", True)
-    state.maintenance_mode = data.get("maintenance_mode", False)
-    state.anim_style = data.get("anim_style", "royal_gold")
-    state.user_menu_text = data.get("user_menu_text", state.user_menu_text)
-    state.support_username = data.get("support_username", state.support_username)
+    restored.saved_messages = {int(k): v for k, v in data.get("messages", {}).items()}
+    restored.welcome_enabled = data.get("welcome", True)
+    restored.animations_enabled = data.get("animations_enabled", True)
+    restored.maintenance_mode = data.get("maintenance_mode", False)
+    restored.anim_style = data.get("anim_style", "royal_gold")
+    restored.user_menu_text = data.get("user_menu_text", restored.user_menu_text)
+    restored.support_username = data.get("support_username", restored.support_username)
 
     raw_fc = data.get("force_channel", "")
     if isinstance(raw_fc, list):
-        state.force_channels = [str(c).lstrip("@") for c in raw_fc if c]
+        restored.force_channels = [str(c).lstrip("@") for c in raw_fc if c]
     elif isinstance(raw_fc, str) and raw_fc:
         try:
             parsed = json.loads(raw_fc)
-            state.force_channels = (
+            restored.force_channels = (
                 [str(c).lstrip("@") for c in parsed if c]
                 if isinstance(parsed, list)
                 else [raw_fc.lstrip("@")]
             )
         except Exception:
-            state.force_channels = [
+            restored.force_channels = [
                 c.strip().lstrip("@") for c in raw_fc.split(",") if c.strip()
             ]
     else:
-        state.force_channels = []
+        restored.force_channels = []
 
-    state.banner_config = data.get("banner_config", {"msg_id": 0, "chat_id": 0})
-    state.click_stats.update(
-        {k: v for k, v in data.get("click_stats", {}).items() if k in state.click_stats}
+    restored.banner_config = data.get("banner_config", {"msg_id": 0, "chat_id": 0})
+    restored.click_stats.update(
+        {k: v for k, v in data.get("click_stats", {}).items() if k in restored.click_stats}
     )
-    state.auto_replies = data.get("auto_replies", {})
+    restored.auto_replies = data.get("auto_replies", {})
     db_admins = data.get("db_admins", [])
     # Custom buttons: only touch them when the backup actually has
     # them — old backups (pre-2026-11-07) without the key must still
     # restore fine and must not wipe the live buttons.
     restored_buttons = data.get("custom_buttons")
 
+    restored_tickets = data.get("support_tickets")
+    restored_events = data.get("button_click_events")
     with get_connection() as conn:
         conn.execute(
             _ddl_for(
@@ -1766,11 +1834,6 @@ def restore_from_dict(data: dict):
                 )
             except Exception:
                 pass
-        conn.execute("DELETE FROM users")
-        conn.execute("DELETE FROM messages")
-        conn.execute("DELETE FROM auto_replies")
-        conn.execute("DELETE FROM admins")
-        conn.execute("DELETE FROM banned")
         # Users gained a tier column (2026-11-07 VIP tiers); old DBs
         # get it before the INSERTs below use it.
         _u_cols = table_columns(conn, "users")
@@ -1801,203 +1864,6 @@ def restore_from_dict(data: dict):
             except Exception:
                 pass
 
-        _user_rows = []
-        for uid, hsh in state.tracked_users.items():
-            jdate = state.user_join_dates.get(uid, datetime.now().strftime("%Y-%m-%d"))
-            meta = state.user_meta.get(
-                uid, {"referred_by": 0, "referrals": 0, "last_seen": jdate, "vip": 0}
-            )
-            _rtier = normalise_user_tier(meta)
-            _user_rows.append(
-                (
-                    uid,
-                    hsh,
-                    int(uid in state.blocked_users),
-                    jdate,
-                    meta.get("referred_by", 0),
-                    meta.get("referrals", 0),
-                    meta.get("last_seen", jdate),
-                    1 if _rtier == "diamond" else 0,
-                    _rtier,
-                    (meta.get("username") or "")[:32],
-                    int(meta.get("dm_forward_msg_id") or 0),
-                )
-            )
-        _bulk_execute(
-            conn,
-            """INSERT OR REPLACE INTO users
-               (user_id, access_hash, blocked, joined_date, referred_by, referrals, last_seen, vip, tier, username, dm_forward_msg_id)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
-            _user_rows,
-        )
-        for uid in state.banned_users:
-            conn.execute("INSERT OR IGNORE INTO banned (user_id) VALUES (?)", (uid,))
-        for step, d in state.saved_messages.items():
-            conn.execute(
-                "INSERT OR REPLACE INTO messages (step, msg_type, text, msg_id, from_chat) VALUES (?,?,?,?,?)",
-                (step, d.get("type"), d.get("text"), d.get("msg_id"), d.get("from_chat")),
-            )
-        for kw, resp in state.auto_replies.items():
-            conn.execute(
-                "INSERT OR REPLACE INTO auto_replies (keyword, response) VALUES (?,?)",
-                (kw, resp),
-            )
-        if restored_buttons is not None:
-            conn.execute("DELETE FROM custom_button_messages")
-            conn.execute("DELETE FROM custom_buttons")
-            state.custom_buttons.clear()
-            for b in restored_buttons:
-                try:
-                    style = b.get("style") if isinstance(b, dict) else None
-                    if style not in VALID_COLOUR_NAMES:
-                        style = "blue"
-                    restored_entities = b.get("entities") or b.get("entities_json") or []
-                    if isinstance(restored_entities, str):
-                        try:
-                            restored_entities = json.loads(restored_entities)
-                        except Exception:
-                            restored_entities = []
-                    if not isinstance(restored_entities, list):
-                        restored_entities = []
-                    restored_icon = b.get("icon")
-                    if not isinstance(restored_icon, int) or restored_icon <= 0:
-                        restored_icon = None
-                    restored_name_entities = b.get("name_entities") or []
-                    if isinstance(restored_name_entities, str):
-                        try:
-                            restored_name_entities = json.loads(restored_name_entities)
-                        except Exception:
-                            restored_name_entities = []
-                    if not isinstance(restored_name_entities, list):
-                        restored_name_entities = []
-                    restored_name_entities = [
-                        d
-                        for d in restored_name_entities
-                        if isinstance(d, dict)
-                        and isinstance(d.get("offset"), int)
-                        and isinstance(d.get("length"), int)
-                    ]
-                    # Multi-messages: the backup's "messages" list if
-                    # present, else the button's single text (old
-                    # backups pre-date multi-messages). A message
-                    # counts with text OR media — a media-only message
-                    # has no text (2026-11-07 video fix); backups
-                    # pre-dating media just have no "media" key.
-                    raw_msgs = b.get("messages")
-                    norm_msgs = []
-                    if isinstance(raw_msgs, list):
-                        for m in raw_msgs:
-                            if isinstance(m, dict) and (
-                                m.get("text") or m.get("media")
-                            ):
-                                ments = m.get("entities")
-                                if not isinstance(ments, list):
-                                    ments = []
-                                norm_msgs.append(
-                                    {
-                                        "text": m.get("text") or "",
-                                        "entities": ments,
-                                        "media": _clean_button_media(
-                                            m.get("media")
-                                        ),
-                                    }
-                                )
-                    if not norm_msgs:
-                        norm_msgs = [
-                            {
-                                "text": b["text"],
-                                "entities": restored_entities,
-                                "media": None,
-                            }
-                        ]
-                    # Clicks + live window (2026-11-07 buttons
-                    # advance): the backed-up count is kept, never
-                    # silently reset; old backups without the keys
-                    # restore as 0 clicks and no window.
-                    try:
-                        restored_clicks = int(b.get("clicks") or 0)
-                    except (TypeError, ValueError):
-                        restored_clicks = 0
-                    restored_from = b.get("live_from")
-                    if not isinstance(restored_from, str) or not restored_from:
-                        restored_from = None
-                    restored_until = b.get("live_until")
-                    if not isinstance(restored_until, str) or not restored_until:
-                        restored_until = None
-                    cur = conn.execute(
-                        "INSERT INTO custom_buttons (name, text, style, created_by, created_at, icon, entities_json, name_entities_json, clicks, live_from, live_until) "
-                        "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-                        (
-                            b["name"],
-                            b["text"],
-                            style,
-                            b.get("created_by", 0),
-                            b.get("created_at", ""),
-                            restored_icon,
-                            json.dumps(restored_entities),
-                            json.dumps(restored_name_entities),
-                            restored_clicks,
-                            restored_from,
-                            restored_until,
-                        ),
-                    )
-                    for pos, m in enumerate(norm_msgs):
-                        conn.execute(
-                            "INSERT INTO custom_button_messages (button_id, position, text, entities_json, media_json) "
-                            "VALUES (?,?,?,?,?)",
-                            (
-                                cur.lastrowid,
-                                pos,
-                                m["text"],
-                                json.dumps(m["entities"]),
-                                json.dumps(m.get("media"))
-                                if m.get("media")
-                                else "",
-                            ),
-                        )
-                    state.custom_buttons[cur.lastrowid] = {
-                        "name": b["name"],
-                        "text": b["text"],
-                        "style": style,
-                        "created_by": b.get("created_by", 0),
-                        "created_at": b.get("created_at", ""),
-                        "icon": restored_icon,
-                        "entities": restored_entities,
-                        "messages": norm_msgs,
-                        "name_entities": restored_name_entities,
-                        "clicks": restored_clicks,
-                        "live_from": restored_from,
-                        "live_until": restored_until,
-                    }
-                except Exception:
-                    continue
-        # UID submissions: only touch them when the backup actually
-        # has them — old backups (like the user's 4884-user file)
-        # pre-date UID verify and must still restore fine.
-        restored_subs = data.get("uid_submissions")
-        if restored_subs is not None:
-            conn.execute("DELETE FROM uid_submissions")
-            for s in restored_subs:
-                if not isinstance(s, dict):
-                    continue
-                try:
-                    conn.execute(
-                        "INSERT INTO uid_submissions "
-                        "(telegram_id, uid, status, created_at) "
-                        "VALUES (?,?,?,?)",
-                        (
-                            int(s["telegram_id"]),
-                            str(s["uid"]),
-                            str(s.get("status") or "pending"),
-                            str(s.get("created_at") or ""),
-                        ),
-                    )
-                except (KeyError, TypeError, ValueError):
-                    continue
-        # Support tickets: only touch them when the backup actually
-        # has them — old backups pre-date tickets and must still
-        # restore fine and keep live tickets.
-        restored_tickets = data.get("support_tickets")
         if restored_tickets is not None:
             conn.execute(
                 _ddl_for(
@@ -2016,56 +1882,6 @@ def restore_from_dict(data: dict):
                     "sender TEXT NOT NULL, text TEXT NOT NULL, created_at TEXT NOT NULL)",
                 )
             )
-            conn.execute("DELETE FROM support_ticket_messages")
-            conn.execute("DELETE FROM support_tickets")
-            _ticket_rows = []
-            _ticket_msg_rows = []
-            for t in restored_tickets:
-                if not isinstance(t, dict):
-                    continue
-                try:
-                    _ticket_rows.append(
-                        (
-                            int(t["id"]),
-                            int(t["user_id"]),
-                            str(t.get("status") or "open"),
-                            str(t.get("created_at") or ""),
-                            str(t.get("closed_at") or "") or None,
-                            str(t.get("last_message_at") or "") or None,
-                        )
-                    )
-                    for m in t.get("messages") or []:
-                        if not isinstance(m, dict) or not m.get("text"):
-                            continue
-                        _ticket_msg_rows.append(
-                            (
-                                int(t["id"]),
-                                "admin" if m.get("sender") == "admin" else "user",
-                                str(m["text"]),
-                                str(m.get("created_at") or ""),
-                            )
-                        )
-                except (KeyError, TypeError, ValueError):
-                    continue
-            _bulk_execute(
-                conn,
-                "INSERT INTO support_tickets "
-                "(id, user_id, status, created_at, closed_at, last_message_at) "
-                "VALUES (?,?,?,?,?,?)",
-                _ticket_rows,
-            )
-            _bulk_execute(
-                conn,
-                "INSERT INTO support_ticket_messages "
-                "(ticket_id, sender, text, created_at) "
-                "VALUES (?,?,?,?)",
-                _ticket_msg_rows,
-            )
-        # Button click events: only touch them when the backup has
-        # them — old backups pre-date analytics and must keep live
-        # events. Events restore even when their button is gone from
-        # the backup (the analytics screen labels those rows).
-        restored_events = data.get("button_click_events")
         if restored_events is not None:
             conn.execute(
                 _ddl_for(
@@ -2076,43 +1892,308 @@ def restore_from_dict(data: dict):
                     "clicked_at TEXT NOT NULL)",
                 )
             )
-            conn.execute("DELETE FROM button_click_events")
-            _event_rows = []
-            for ev in restored_events:
-                if not isinstance(ev, dict):
-                    continue
-                try:
-                    _event_rows.append(
-                        (
-                            int(ev["button_id"]),
-                            int(ev["user_id"]),
-                            str(ev.get("user_name") or ""),
-                            str(ev.get("clicked_at") or ""),
-                        )
+        transaction = conn.transaction() if isinstance(conn, _MySQLConnection) else nullcontext()
+        with transaction:
+            conn.execute("DELETE FROM users")
+            conn.execute("DELETE FROM messages")
+            conn.execute("DELETE FROM auto_replies")
+            conn.execute("DELETE FROM admins")
+            conn.execute("DELETE FROM banned")
+
+            _user_rows = []
+            for uid, hsh in restored.tracked_users.items():
+                jdate = restored.user_join_dates.get(uid, datetime.now().strftime("%Y-%m-%d"))
+                meta = restored.user_meta.get(
+                    uid, {"referred_by": 0, "referrals": 0, "last_seen": jdate, "vip": 0}
+                )
+                _rtier = normalise_user_tier(meta)
+                _user_rows.append(
+                    (
+                        uid,
+                        hsh,
+                        int(uid in restored.blocked_users),
+                        jdate,
+                        meta.get("referred_by", 0),
+                        meta.get("referrals", 0),
+                        meta.get("last_seen", jdate),
+                        1 if _rtier == "diamond" else 0,
+                        _rtier,
+                        (meta.get("username") or "")[:32],
+                        int(meta.get("dm_forward_msg_id") or 0),
                     )
-                except (KeyError, TypeError, ValueError):
-                    continue
+                )
             _bulk_execute(
                 conn,
-                "INSERT INTO button_click_events "
-                "(button_id, user_id, user_name, clicked_at) "
-                "VALUES (?,?,?,?)",
-                _event_rows,
+                """INSERT OR REPLACE INTO users
+                   (user_id, access_hash, blocked, joined_date, referred_by, referrals, last_seen, vip, tier, username, dm_forward_msg_id)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+                _user_rows,
             )
-        for admin_id in db_admins:
-            conn.execute(
-                "INSERT OR IGNORE INTO admins (user_id) VALUES (?)", (admin_id,)
-            )
-            if admin_id not in state.ADMIN_IDS:
-                state.ADMIN_IDS.append(admin_id)
+            for uid in restored.banned_users:
+                conn.execute("INSERT OR IGNORE INTO banned (user_id) VALUES (?)", (uid,))
+            for step, d in restored.saved_messages.items():
+                conn.execute(
+                    "INSERT OR REPLACE INTO messages (step, msg_type, text, msg_id, from_chat) VALUES (?,?,?,?,?)",
+                    (step, d.get("type"), d.get("text"), d.get("msg_id"), d.get("from_chat")),
+                )
+            for kw, resp in restored.auto_replies.items():
+                conn.execute(
+                    "INSERT OR REPLACE INTO auto_replies (keyword, response) VALUES (?,?)",
+                    (kw, resp),
+                )
+            if restored_buttons is not None:
+                conn.execute("DELETE FROM custom_button_messages")
+                conn.execute("DELETE FROM custom_buttons")
+                restored.custom_buttons.clear()
+                for b in restored_buttons:
+                    try:
+                        style = b.get("style") if isinstance(b, dict) else None
+                        if style not in VALID_COLOUR_NAMES:
+                            style = "blue"
+                        restored_entities = b.get("entities") or b.get("entities_json") or []
+                        if isinstance(restored_entities, str):
+                            try:
+                                restored_entities = json.loads(restored_entities)
+                            except Exception:
+                                restored_entities = []
+                        if not isinstance(restored_entities, list):
+                            restored_entities = []
+                        restored_icon = b.get("icon")
+                        if not isinstance(restored_icon, int) or restored_icon <= 0:
+                            restored_icon = None
+                        restored_name_entities = b.get("name_entities") or []
+                        if isinstance(restored_name_entities, str):
+                            try:
+                                restored_name_entities = json.loads(restored_name_entities)
+                            except Exception:
+                                restored_name_entities = []
+                        if not isinstance(restored_name_entities, list):
+                            restored_name_entities = []
+                        restored_name_entities = [
+                            d
+                            for d in restored_name_entities
+                            if isinstance(d, dict)
+                            and isinstance(d.get("offset"), int)
+                            and isinstance(d.get("length"), int)
+                        ]
+                        # Multi-messages: the backup's "messages" list if
+                        # present, else the button's single text (old
+                        # backups pre-date multi-messages). A message
+                        # counts with text OR media — a media-only message
+                        # has no text (2026-11-07 video fix); backups
+                        # pre-dating media just have no "media" key.
+                        raw_msgs = b.get("messages")
+                        norm_msgs = []
+                        if isinstance(raw_msgs, list):
+                            for m in raw_msgs:
+                                if isinstance(m, dict) and (
+                                    m.get("text") or m.get("media")
+                                ):
+                                    ments = m.get("entities")
+                                    if not isinstance(ments, list):
+                                        ments = []
+                                    norm_msgs.append(
+                                        {
+                                            "text": m.get("text") or "",
+                                            "entities": ments,
+                                            "media": _clean_button_media(
+                                                m.get("media")
+                                            ),
+                                        }
+                                    )
+                        if not norm_msgs:
+                            norm_msgs = [
+                                {
+                                    "text": b["text"],
+                                    "entities": restored_entities,
+                                    "media": None,
+                                }
+                            ]
+                        # Clicks + live window (2026-11-07 buttons
+                        # advance): the backed-up count is kept, never
+                        # silently reset; old backups without the keys
+                        # restore as 0 clicks and no window.
+                        try:
+                            restored_clicks = int(b.get("clicks") or 0)
+                        except (TypeError, ValueError):
+                            restored_clicks = 0
+                        restored_from = b.get("live_from")
+                        if not isinstance(restored_from, str) or not restored_from:
+                            restored_from = None
+                        restored_until = b.get("live_until")
+                        if not isinstance(restored_until, str) or not restored_until:
+                            restored_until = None
+                        cur = conn.execute(
+                            "INSERT INTO custom_buttons (name, text, style, created_by, created_at, icon, entities_json, name_entities_json, clicks, live_from, live_until) "
+                            "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                            (
+                                b["name"],
+                                b["text"],
+                                style,
+                                b.get("created_by", 0),
+                                b.get("created_at", ""),
+                                restored_icon,
+                                json.dumps(restored_entities),
+                                json.dumps(restored_name_entities),
+                                restored_clicks,
+                                restored_from,
+                                restored_until,
+                            ),
+                        )
+                        for pos, m in enumerate(norm_msgs):
+                            conn.execute(
+                                "INSERT INTO custom_button_messages (button_id, position, text, entities_json, media_json) "
+                                "VALUES (?,?,?,?,?)",
+                                (
+                                    cur.lastrowid,
+                                    pos,
+                                    m["text"],
+                                    json.dumps(m["entities"]),
+                                    json.dumps(m.get("media"))
+                                    if m.get("media")
+                                    else "",
+                                ),
+                            )
+                        restored.custom_buttons[cur.lastrowid] = {
+                            "name": b["name"],
+                            "text": b["text"],
+                            "style": style,
+                            "created_by": b.get("created_by", 0),
+                            "created_at": b.get("created_at", ""),
+                            "icon": restored_icon,
+                            "entities": restored_entities,
+                            "messages": norm_msgs,
+                            "name_entities": restored_name_entities,
+                            "clicks": restored_clicks,
+                            "live_from": restored_from,
+                            "live_until": restored_until,
+                        }
+                    except (KeyError, TypeError, ValueError) as exc:
+                        raise ValueError("Invalid custom button in backup.") from exc
+            # UID submissions: only touch them when the backup actually
+            # has them — old backups (like the user's 4884-user file)
+            # pre-date UID verify and must still restore fine.
+            restored_subs = data.get("uid_submissions")
+            if restored_subs is not None:
+                conn.execute("DELETE FROM uid_submissions")
+                for s in restored_subs:
+                    if not isinstance(s, dict):
+                        continue
+                    try:
+                        conn.execute(
+                            "INSERT INTO uid_submissions "
+                            "(telegram_id, uid, status, created_at) "
+                            "VALUES (?,?,?,?)",
+                            (
+                                int(s["telegram_id"]),
+                                str(s["uid"]),
+                                str(s.get("status") or "pending"),
+                                str(s.get("created_at") or ""),
+                            ),
+                        )
+                    except (KeyError, TypeError, ValueError):
+                        continue
+            # Support tickets: only touch them when the backup actually
+            # has them — old backups pre-date tickets and must still
+            # restore fine and keep live tickets.
+            if restored_tickets is not None:
+                conn.execute("DELETE FROM support_ticket_messages")
+                conn.execute("DELETE FROM support_tickets")
+                _ticket_rows = []
+                _ticket_msg_rows = []
+                for t in restored_tickets:
+                    if not isinstance(t, dict):
+                        continue
+                    try:
+                        _ticket_rows.append(
+                            (
+                                int(t["id"]),
+                                int(t["user_id"]),
+                                str(t.get("status") or "open"),
+                                str(t.get("created_at") or ""),
+                                str(t.get("closed_at") or "") or None,
+                                str(t.get("last_message_at") or "") or None,
+                            )
+                        )
+                        for m in t.get("messages") or []:
+                            if not isinstance(m, dict) or not m.get("text"):
+                                continue
+                            _ticket_msg_rows.append(
+                                (
+                                    int(t["id"]),
+                                    "admin" if m.get("sender") == "admin" else "user",
+                                    str(m["text"]),
+                                    str(m.get("created_at") or ""),
+                                )
+                            )
+                    except (KeyError, TypeError, ValueError):
+                        continue
+                _bulk_execute(
+                    conn,
+                    "INSERT INTO support_tickets "
+                    "(id, user_id, status, created_at, closed_at, last_message_at) "
+                    "VALUES (?,?,?,?,?,?)",
+                    _ticket_rows,
+                )
+                _bulk_execute(
+                    conn,
+                    "INSERT INTO support_ticket_messages "
+                    "(ticket_id, sender, text, created_at) "
+                    "VALUES (?,?,?,?)",
+                    _ticket_msg_rows,
+                )
+            # Button click events: only touch them when the backup has
+            # them — old backups pre-date analytics and must keep live
+            # events. Events restore even when their button is gone from
+            # the backup (the analytics screen labels those rows).
+            if restored_events is not None:
+                conn.execute("DELETE FROM button_click_events")
+                _event_rows = []
+                for ev in restored_events:
+                    if not isinstance(ev, dict):
+                        continue
+                    try:
+                        _event_rows.append(
+                            (
+                                int(ev["button_id"]),
+                                int(ev["user_id"]),
+                                str(ev.get("user_name") or ""),
+                                str(ev.get("clicked_at") or ""),
+                            )
+                        )
+                    except (KeyError, TypeError, ValueError):
+                        continue
+                _bulk_execute(
+                    conn,
+                    "INSERT INTO button_click_events "
+                    "(button_id, user_id, user_name, clicked_at) "
+                    "VALUES (?,?,?,?)",
+                    _event_rows,
+                )
+            restored.ADMIN_IDS = list(config.ROOT_ADMINS)
+            for admin_id in db_admins:
+                conn.execute(
+                    "INSERT OR IGNORE INTO admins (user_id) VALUES (?)", (admin_id,)
+                )
+                if admin_id not in restored.ADMIN_IDS:
+                    restored.ADMIN_IDS.append(admin_id)
 
-    set_setting("welcome_enabled", "1" if state.welcome_enabled else "0")
-    set_setting("animations_enabled", "1" if state.animations_enabled else "0")
-    set_setting("maintenance_mode", "1" if state.maintenance_mode else "0")
-    set_setting("anim_style", state.anim_style)
-    set_setting("user_menu_text", state.user_menu_text)
-    set_setting("support_username", state.support_username)
-    set_setting("force_channel", json.dumps(state.force_channels))
-    set_setting("banner_config", json.dumps(state.banner_config))
-    set_setting("click_stats", json.dumps(state.click_stats))
+            for key, value in (
+                ("welcome_enabled", "1" if restored.welcome_enabled else "0"),
+                ("animations_enabled", "1" if restored.animations_enabled else "0"),
+                ("maintenance_mode", "1" if restored.maintenance_mode else "0"),
+                ("anim_style", restored.anim_style),
+                ("user_menu_text", restored.user_menu_text),
+                ("support_username", restored.support_username),
+                ("force_channel", json.dumps(restored.force_channels)),
+                ("banner_config", json.dumps(restored.banner_config)),
+                ("click_stats", json.dumps(restored.click_stats)),
+            ):
+                conn.execute(
+                    "INSERT OR REPLACE INTO settings (`key`, value) VALUES (?,?)",
+                    (key, value),
+                )
+
+    for name in fields:
+        setattr(state, name, getattr(restored, name))
     return len(db_admins)
