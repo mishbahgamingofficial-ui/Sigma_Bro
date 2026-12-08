@@ -43,8 +43,10 @@ async def web_handler(request):
             status=401,
         )
     total_u = len(state.tracked_users)
-    active_users = total_u - len(state.blocked_users)
-    reach_pct = int((active_users / max(1, total_u)) * 100) if total_u else 100
+    blocked_count = sum(uid in state.blocked_users for uid in state.tracked_users)
+    active_users = total_u - blocked_count
+    reach_pct = int(active_users * 100 / total_u) if total_u else 0
+    reach_label = f"{reach_pct}%" if total_u else "No data"
     j_today, j_yest, vip_cnt = get_growth_metrics()
     total_clicks = sum(state.click_stats.values())
     sup_c = state.click_stats.get("support", 0)
@@ -52,12 +54,24 @@ async def web_handler(request):
     status_label = "MAINTENANCE" if state.maintenance_mode else "OPERATIONAL"
     status_color = "#f59e0b" if state.maintenance_mode else "#10b981"
 
+    snapshot_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    growth_delta = j_today - j_yest
+    growth_scale = max(j_today, j_yest, 1)
+    snapshot = json.dumps({
+        "captured_utc": snapshot_at, "tracked_users": total_u,
+        "not_marked_blocked": active_users, "blocked": blocked_count,
+        "reachability_pct": reach_pct if total_u else None,
+        "joined_today": j_today, "joined_yesterday": j_yest,
+        "vip_members": vip_cnt, "module_clicks": total_clicks,
+        "support_clicks": sup_c, "profile_clicks": vip_c,
+        "maintenance": bool(state.maintenance_mode),
+    })
     html = f"""<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<meta http-equiv="refresh" content="15">
+<meta name="referrer" content="no-referrer">
 <title>Sigma Bro | AURORA TELEMETRY</title>
 <style>
   :root {{
@@ -266,6 +280,15 @@ async def web_handler(request):
     .grid {{ grid-template-columns: 1fr; }}
     .actions .btn {{ flex: 1 1 100%; }}
   }}
+  .compare {{ display: grid; gap: 10px; margin-top: 14px; }}
+  .compare-row {{ display: grid; grid-template-columns: 78px 1fr 45px; gap: 10px; align-items: center; font-size: 13px; }}
+  .compare-row strong {{ text-align: right; font-variant-numeric: tabular-nums; }}
+  .compare-fill {{ height: 100%; background: #a5b4fc; border-radius: 999px; }}
+  .compare-row:nth-child(2) .compare-fill {{ background: #64748b; }}
+  .ops-note {{ color: var(--muted); font-size: 12px; line-height: 1.6; margin-top: 10px; }}
+  .ops-controls {{ display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin-top: 14px; }}
+  .ops-controls label {{ font-size: 13px; color: var(--muted); }}
+  .ops-controls select {{ color: var(--text); background: #20283c; padding: 10px; border: 1px solid var(--border); border-radius: 10px; }}
   @media (prefers-reduced-motion: reduce) {{
     *, *::before, *::after {{ animation: none !important; transition: none !important; transform: none !important; }}
   }}
@@ -291,9 +314,9 @@ async def web_handler(request):
         <div class="kpi-sub">+{j_today} joined today (Yest: +{j_yest})</div>
       </div>
       <div class="kpi">
-        <div class="kpi-label">ACTIVE REACHABLE</div>
+        <div class="kpi-label">NOT MARKED BLOCKED</div>
         <div class="kpi-val">{active_users}</div>
-        <div class="kpi-sub">{reach_pct}% delivery health</div>
+        <div class="kpi-sub">{reach_label} of tracked users</div>
       </div>
       <div class="kpi">
         <div class="kpi-label">DIAMOND VIPs</div>
@@ -309,26 +332,77 @@ async def web_handler(request):
 
     <div class="bar-wrap">
       <div class="bar-head">
-        <span><strong>Database Reachability Index</strong> ({active_users} active / {len(state.blocked_users)} blocked)</span>
-        <span><strong>{reach_pct}%</strong></span>
+        <span><strong>Database Reachability Index</strong> ({active_users} not marked blocked / {blocked_count} blocked)</span>
+        <span><strong>{reach_label}</strong></span>
       </div>
       <div class="progress" role="progressbar" aria-label="Database reachability" aria-valuemin="0" aria-valuemax="100" aria-valuenow="{reach_pct}"><div class="fill"></div></div>
     </div>
 
+    <div class="bar-wrap" style="margin-top:14px">
+      <div class="bar-head"><strong>Member growth</strong><span>{growth_delta:+,} vs yesterday</span></div>
+      <div class="compare">
+        <div class="compare-row"><span>Today</span><div class="progress" aria-hidden="true"><div class="compare-fill" style="width:{j_today * 100 / growth_scale:.2f}%"></div></div><strong>{j_today:,}</strong></div>
+        <div class="compare-row"><span>Yesterday</span><div class="progress" aria-hidden="true"><div class="compare-fill" style="width:{j_yest * 100 / growth_scale:.2f}%"></div></div><strong>{j_yest:,}</strong></div>
+      </div>
+      <p class="ops-note">Today is a partial day. Reachability is based on stored block status, not a live delivery test.</p>
+    </div>
+    <div class="ops-controls">
+      <label for="refreshInterval">Auto-refresh</label>
+      <select id="refreshInterval"><option value="15">15 seconds</option><option value="30">30 seconds</option><option value="60">60 seconds</option><option value="0">Off</option></select>
+      <span id="refreshState" class="ops-note">Manual refresh available</span>
+    </div>
     <div class="actions">
       <button class="btn btn-primary" onclick="location.reload()">⟳ Refresh</button>
+      <button class="btn btn-neutral" id="exportSnapshot" type="button">↓ Export CSV</button>
       <a class="btn btn-gold" href="/verify">💎 Open Verify Panel</a>
       <a class="btn btn-neutral" href="/health">● Health JSON</a>
     </div>
 
     <div class="footer">
       <span>⏱ Live Server Uptime: <strong>{get_uptime()}</strong></span>
-      <span>🔄 Auto-refreshes every 15s • JSON API: <code>/health</code></span>
+      <span>Snapshot: <time datetime="{snapshot_at}">{snapshot_at}</time></span>
     </div>
   </main>
+<script>
+(() => {{
+  const snapshot = {snapshot};
+  const interval = document.getElementById("refreshInterval");
+  const status = document.getElementById("refreshState");
+  const allowed = ["15", "30", "60", "0"];
+  try {{
+    const saved = sessionStorage.getItem("sigma.refreshInterval");
+    if (allowed.includes(saved)) interval.value = saved;
+  }} catch (_) {{}}
+  let due = 0;
+  function reset() {{ due = Date.now() + Number(interval.value) * 1000; }}
+  function tick() {{
+    if (interval.value === "0") {{ status.textContent = "Paused"; return; }}
+    if (document.hidden) {{ status.textContent = "Paused while hidden"; return; }}
+    const seconds = Math.ceil((due - Date.now()) / 1000);
+    if (seconds <= 0) {{ location.reload(); return; }}
+    status.textContent = "Next refresh in " + seconds + "s";
+  }}
+  interval.addEventListener("change", () => {{
+    try {{ sessionStorage.setItem("sigma.refreshInterval", interval.value); }} catch (_) {{}}
+    reset(); tick();
+  }});
+  document.addEventListener("visibilitychange", () => {{ reset(); tick(); }});
+  document.getElementById("exportSnapshot").addEventListener("click", () => {{
+    const csv = ["metric,value", ...Object.entries(snapshot).map(([key, value]) => key + "," + (value ?? ""))].join("\\r\\n");
+    const url = URL.createObjectURL(new Blob([csv], {{type: "text/csv;charset=utf-8"}}));
+    const link = document.createElement("a");
+    link.href = url; link.download = "sigma-analytics.csv";
+    document.body.appendChild(link); link.click(); link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }});
+  reset(); tick(); setInterval(tick, 1000);
+}})();
+</script>
 </body>
 </html>"""
-    return web.Response(text=html, content_type="text/html")
+    return web.Response(text=html, content_type="text/html", headers={
+        "Cache-Control": "no-store", "Referrer-Policy": "no-referrer",
+    })
 
 
 
