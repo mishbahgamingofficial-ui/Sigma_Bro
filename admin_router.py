@@ -10,17 +10,151 @@ from telethon.errors import FloodWaitError, PeerIdInvalidError, UserIsBlockedErr
 from telethon.tl.types import InputPeerUser
 import asyncio
 import json
-import os
+import secrets
 import time
-from admin import BROADCAST_AUDIENCES, _cb_more_prompt, _cb_state_messages, _cb_style_buttons, broadcast_targets, build_auto_replies_payload, build_broadcast_audience_payload, build_broadcast_hub_payload, build_content_group_payload, build_find_user_prompt, build_force_join_payload, build_manage_admins_payload, build_menu_banner_payload, build_restore_payload, build_send_dm_prompt, build_sequence_payload, build_set_tier_payload, build_stats_payload, build_diagnostics_text, build_system_group_payload, build_theme_studio_payload, build_users_group_payload, deliver_backup, purge_blocked_users, render_user_dossier
+from admin import BROADCAST_AUDIENCES, _cb_more_prompt, _cb_state_messages, _cb_style_buttons, broadcast_targets, build_auto_replies_payload, build_broadcast_audience_payload, build_broadcast_hub_payload, build_content_group_payload, build_cleanup_confirmation, build_find_user_prompt, build_force_join_payload, build_manage_admins_payload, build_menu_banner_payload, build_restore_payload, build_send_dm_prompt, build_sequence_payload, build_set_tier_payload, build_stats_payload, build_diagnostics_text, build_system_group_payload, build_theme_studio_payload, build_users_group_payload, deliver_backup, purge_blocked_users, render_user_dossier
 from buttons import _media_tag, build_button_analytics_payload, build_button_click_detail_payload, build_custom_button_detail_payload, build_custom_buttons_payload, button_window_line, create_custom_button, delete_custom_button, extract_media_reference, get_button_messages, parse_button_window, preview_custom_button_multi, render_text_with_button_entities, set_button_window, validate_button_colour
-from db import VIP_TIERS, VIP_TIER_LABELS, get_connection, mark_user_blocked, normalise_user_tier, restore_from_dict, run_db, save_message_step, save_user, schedule_db, set_setting, set_user_tier
+from db import VIP_TIERS, VIP_TIER_LABELS, get_connection, mark_user_blocked, normalise_user_tier, restore_from_dict, run_db, validate_backup, get_setting, save_message_step, save_user, schedule_db, set_setting, set_user_tier
 from emojis import PREMIUM_EMOJI, _shift_entity_objects, _utf16_len, button_icon_from_entities, edit_premium, extract_entities_for_text, ibtn, prepare_button_text, render_premium_with_name, reply_premium, respond_premium, send_premium
 from handlers import build_admin_home_text, get_admin_inline_hub, send_user_menu
 from tickets import build_ticket_detail_payload, build_tickets_payload, close_greeting_tickets, close_stale_tickets, close_ticket, reopen_ticket
 from ui import ADMIN_KB_LABELS, ADMIN_RULE, CANCEL_BTN, HOME_BACK_ROW, SPINNER_FRAMES, admin_header, admin_section, format_eta, make_bar, play_animation, ui_divider
 
 
+
+
+async def preview_restore(event, data, *, edit=False):
+    validate_backup(data)
+    confirm = f"adm_res_confirm_{secrets.token_hex(8)}"
+    state.admin_chat_state[event.sender_id] = {
+        "step": "restore_confirm", "confirm": confirm, "backup": data,
+    }
+    show = edit_premium if edit else reply_premium
+    await show(
+        event,
+        f"**Review backup restore**\n\n"
+        f"Current users: {len(state.tracked_users):,}\n"
+        f"Users in backup: {len(data['tracked']):,}\n\n"
+        "Confirm to replace the user list, admins, and settings from this backup.",
+        buttons=[[ibtn("Restore backup", data=confirm.encode(), style="danger", icon=PREMIUM_EMOJI["refresh"])], *CANCEL_BTN],
+    )
+
+
+async def preview_restore_upload(event, source):
+    try:
+        raw = await core.client.download_media(source.media, file=bytes)
+        await preview_restore(event, json.loads(raw))
+    except (TypeError, ValueError, OSError) as exc:
+        await reply_premium(event, f"Could not read backup: {exc}", buttons=CANCEL_BTN)
+
+
+_SCHEDULE_KEY = "scheduled_broadcast"
+_active_broadcast = None
+
+
+async def preview_broadcast(
+    event, should_pin, *, manual_text=None, reply_msg_obj=None, delay_minutes=0, audience="all"
+):
+    count = len(broadcast_targets(audience))
+    if not count:
+        return await reply_premium(event, "No reachable users in this audience.", buttons=CANCEL_BTN)
+    source = reply_msg_obj or event
+    content = manual_text if manual_text is not None else source.raw_text
+    media_label = f"\nAttachment: {type(source.media).__name__}" if source.media else ""
+    if not (content or source.media):
+        return await reply_premium(event, "Send text or an attachment.", buttons=CANCEL_BTN)
+    confirm = f"adm_bc_confirm_{secrets.token_hex(8)}"
+    state.admin_chat_state[event.sender_id] = {
+        "step": "broadcast_confirm", "confirm": confirm, "event": event,
+        "should_pin": should_pin, "manual_text": manual_text, "reply_msg_obj": reply_msg_obj,
+        "delay_minutes": delay_minutes, "audience": audience,
+    }
+    timing = f"In {delay_minutes} minutes" if delay_minutes else "Send now"
+    audience_label = BROADCAST_AUDIENCES[audience][0]
+    preview = (
+        f"Broadcast preview\n\nAudience: {audience_label} ({count:,} users)\n"
+        f"When: {timing}\nPin: {'Yes' if should_pin else 'No'}\n\n"
+        f"{(content or '')[:1500]}{media_label}"
+    )
+    await event.reply(preview, formatting_entities=[],
+        parse_mode=None, link_preview=False,
+        buttons=[[ibtn("Confirm broadcast", data=confirm.encode(), style="success", icon=PREMIUM_EMOJI["check"])], *CANCEL_BTN],
+    )
+
+
+def _remove_scheduled_broadcast(raw):
+    with get_connection() as conn:
+        result = conn.execute(
+            "DELETE FROM settings WHERE `key`=? AND value=?", (_SCHEDULE_KEY, raw)
+        )
+        return result.rowcount == 1
+
+
+def cancel_broadcast(admin_id, token=None):
+    if _active_broadcast and _active_broadcast[0] == admin_id:
+        if token is None or token == _active_broadcast[1]:
+            state.broadcast_cancel_flag = True
+            return "Stopping broadcast."
+    raw = get_setting(_SCHEDULE_KEY)
+    if raw:
+        job = json.loads(raw)
+        if job["admin_id"] == admin_id and (token is None or token == job["id"]):
+            if _remove_scheduled_broadcast(raw):
+                return "Scheduled broadcast cancelled."
+    return None
+
+
+def _queue_broadcast(admin_id, draft):
+    event = draft["event"]
+    job = {
+        "id": secrets.token_hex(8), "admin_id": admin_id,
+        "chat_id": event.chat_id, "message_id": event.id,
+        "edit_date": str(event.edit_date),
+        "due": time.time() + draft["delay_minutes"] * 60,
+        "audience": draft["audience"], "should_pin": draft["should_pin"],
+    }
+    with get_connection() as conn:
+        result = conn.execute(
+            "INSERT OR IGNORE INTO settings (`key`, value) VALUES (?,?)",
+            (_SCHEDULE_KEY, json.dumps(job)),
+        )
+        if result.rowcount != 1:
+            return None
+    return job["id"]
+
+
+async def run_due_broadcast():
+    raw = await run_db(get_setting, _SCHEDULE_KEY)
+    if not raw or _active_broadcast is not None:
+        return
+    job = json.loads(raw)
+    if job["due"] > time.time():
+        return
+
+    admin_id = job["admin_id"]
+    source = None
+    if admin_id in state.ADMIN_IDS:
+        source = await core.client.get_messages(job["chat_id"], ids=job["message_id"])
+    if _active_broadcast is not None or not _remove_scheduled_broadcast(raw):
+        return
+    if admin_id not in state.ADMIN_IDS:
+        return
+    if not source or str(source.edit_date) != job["edit_date"]:
+        await send_premium(admin_id, "Scheduled broadcast skipped. Its source message was deleted or edited.")
+        return
+    await execute_broadcast(
+        source, job["should_pin"], audience=job["audience"],
+        admin_id=admin_id, run_id=job["id"],
+    )
+
+
+async def scheduled_broadcast_worker():
+    while True:
+        try:
+            await run_due_broadcast()
+        except Exception:
+            config.logger.exception("Scheduled broadcast check failed")
+        await asyncio.sleep(5)
 
 
 @core.client.on(events.CallbackQuery(pattern=b"^adm_"))
@@ -31,9 +165,32 @@ async def admin_callback_router(event):
     admin_id = event.sender_id
     data = event.data.decode("utf-8")
 
-    if data == "adm_bc_stop":
-        state.broadcast_cancel_flag = True
-        await event.answer("🛑 Aborting broadcast...", alert=True)
+    if data.startswith("adm_bc_stop_"):
+        result = cancel_broadcast(admin_id, data.removeprefix("adm_bc_stop_"))
+        await event.answer(result or "This broadcast is no longer pending.", alert=True)
+        return
+
+    if data.startswith("adm_bc_confirm_"):
+        draft = state.admin_chat_state.get(admin_id, {})
+        if draft.get("step") != "broadcast_confirm" or data != draft.get("confirm"):
+            return await event.answer("Broadcast preview expired.", alert=True)
+        state.admin_chat_state.pop(admin_id, None)
+        await event.answer()
+        if draft["delay_minutes"]:
+            job_id = _queue_broadcast(admin_id, draft)
+            if not job_id:
+                return await edit_premium(event, "A broadcast is already scheduled.", buttons=[HOME_BACK_ROW])
+            await edit_premium(
+                event, f"Broadcast scheduled in {draft['delay_minutes']} minutes.",
+                buttons=[[ibtn("Cancel schedule", data=f"adm_bc_stop_{job_id}".encode(), style="danger", icon=PREMIUM_EMOJI["stop"])],
+                         HOME_BACK_ROW],
+            )
+        else:
+            await edit_premium(event, "Broadcast confirmed.", buttons=[HOME_BACK_ROW])
+            await execute_broadcast(
+                draft["event"], draft["should_pin"], manual_text=draft["manual_text"],
+                reply_msg_obj=draft["reply_msg_obj"], audience=draft["audience"],
+            )
         return
 
     if data == "adm_home":
@@ -229,20 +386,15 @@ async def admin_callback_router(event):
         return
 
     if data == "adm_open_cleanup":
-        await event.answer("🧹 Cleaning...")
+        await event.answer()
+        text, buttons = build_cleanup_confirmation()
+        await edit_premium(event, text, buttons=buttons)
+        return
+
+    if data == "adm_confirm_cleanup":
+        await event.answer()
         removed = purge_blocked_users()
-        await edit_premium(
-            event,
-            f"{admin_header('🧹 DATABASE OPTIMIZED', 'SQLITE VACUUM COMPLETE')}\n\n"
-            + admin_section(
-                "🗑 PURGE REPORT",
-                [
-                    f"Purged Dead Peers — `{removed}`",
-                    f"Active Clean Peers — `{len(state.tracked_users)}`",
-                ],
-            ),
-            buttons=[HOME_BACK_ROW],
-        )
+        await edit_premium(event, f"Removed {removed:,} blocked user records.", buttons=[HOME_BACK_ROW])
         return
 
     # --- Custom message buttons: manage / create / delete ---
@@ -1040,19 +1192,28 @@ async def admin_callback_router(event):
         return
 
     if data == "adm_res_auto":
-        await event.answer("Restoring from auto_backup.json...")
+        await event.answer()
         try:
-            with open("auto_backup.json", "r") as f:
-                bdata = json.load(f)
-            restore_from_dict(bdata)
-            await edit_premium(event, 
-                f"{admin_header('✅ RESTORE COMPLETE', 'AUTO-BACKUP LOADED')}\n\n"
-                f"✅ **Successfully restored `{len(state.tracked_users)}` peers!**",
+            with open("auto_backup.json", encoding="utf-8") as snapshot:
+                await preview_restore(event, json.load(snapshot), edit=True)
+        except (OSError, ValueError) as exc:
+            await edit_premium(event, f"Could not read backup: {exc}", buttons=[HOME_BACK_ROW])
+        return
+
+    if data.startswith("adm_res_confirm_"):
+        draft = state.admin_chat_state.get(admin_id, {})
+        if draft.get("step") != "restore_confirm" or data != draft.get("confirm"):
+            return await event.answer("Restore preview expired.", alert=True)
+        state.admin_chat_state.pop(admin_id, None)
+        await event.answer()
+        try:
+            extra_admins = restore_from_dict(draft["backup"])
+        except Exception as exc:
+            await edit_premium(event, f"Restore failed: {exc}", buttons=[HOME_BACK_ROW])
+        else:
+            await edit_premium(
+                event, f"Restored {len(state.tracked_users):,} users and {extra_admins:,} additional admins.",
                 buttons=[HOME_BACK_ROW],
-            )
-        except Exception as e:
-            await edit_premium(event, 
-                f"❌ **Auto-Restore Failed:** `{e}`", buttons=[HOME_BACK_ROW]
             )
         return
 
@@ -1097,6 +1258,8 @@ async def _bc_send_one(uid, *, should_pin, reply_msg_obj, manual_text, event, se
         if state.broadcast_cancel_flag:
             return "cancelled"
         for attempt in range(_BC_FLOOD_MAX_RETRIES + 1):
+            if state.broadcast_cancel_flag:
+                return "cancelled"
             try:
                 peer = await core.client.get_input_entity(uid)
                 if reply_msg_obj:
@@ -1149,12 +1312,30 @@ async def _bc_send_one(uid, *, should_pin, reply_msg_obj, manual_text, event, se
 
 
 async def execute_broadcast(
+    event, should_pin, manual_text=None, reply_msg_obj=None, delay_minutes=0,
+    audience="all", *, admin_id=None, run_id=None,
+):
+    global _active_broadcast
+    if _active_broadcast is not None:
+        return await reply_premium(event, "A broadcast is already running. Try again after it finishes.")
+    run_id = run_id or secrets.token_hex(8)
+    _active_broadcast = (admin_id or getattr(event, "sender_id", None), run_id)
+    try:
+        return await _execute_broadcast(
+            event, should_pin, manual_text, reply_msg_obj, delay_minutes, audience, run_id
+        )
+    finally:
+        _active_broadcast = None
+
+
+async def _execute_broadcast(
     event,
     should_pin: bool,
     manual_text: str = None,
     reply_msg_obj=None,
     delay_minutes: int = 0,
     audience: str = "all",
+    run_id: str = "",
 ):
     if not state.tracked_users:
         return await reply_premium(event, "❌ No tracked users in database.")
@@ -1191,7 +1372,7 @@ async def execute_broadcast(
             pass
 
     total_targets = len(targets)
-    stop_btn = [[ibtn("Abort Transmission", data=b"adm_bc_stop", style="danger", icon=PREMIUM_EMOJI["stop"])]]
+    stop_btn = [[ibtn("Abort Transmission", data=f"adm_bc_stop_{run_id}".encode(), style="danger", icon=PREMIUM_EMOJI["stop"])]]
 
     launch_frames = [
         (
@@ -1208,6 +1389,10 @@ async def execute_broadcast(
         ),
     ]
     status_msg = await play_animation(event, launch_frames)
+    try:
+        await edit_premium(status_msg, f"Broadcast started for {total_targets:,} users.", buttons=stop_btn)
+    except Exception:
+        pass
 
     # Counters: sent / failed / blocked / flood-limited / skipped.
     success = fail = skip = blocked_n = flood_n = 0
@@ -1421,9 +1606,9 @@ async def handle_admin_chat_state(event):
 
     # 3A. Scheduled Broadcast Step 1 (Minutes)
     elif step == "broadcast_sched_time":
-        if not raw_txt.isdigit() or int(raw_txt) <= 0:
+        if not raw_txt.isdecimal() or len(raw_txt) > 5 or not 1 <= int(raw_txt) <= 10080:
             return await reply_premium(event, 
-                "❌ **Invalid Time!** Enter positive minutes (e.g. `15`):",
+                "❌ **Invalid Time!** Enter 1 to 10,080 minutes:",
                 buttons=CANCEL_BTN,
             )
         mins = int(raw_txt)
@@ -1441,12 +1626,7 @@ async def handle_admin_chat_state(event):
         should_pin = chat_state.get("pin", False)
         delay_min = chat_state.get("delay_min", 0)
         audience = chat_state.get("audience", "all")
-        state.admin_chat_state.pop(admin_id, None)
-        asyncio.create_task(
-            execute_broadcast(
-                event, should_pin, delay_minutes=delay_min, audience=audience
-            )
-        )
+        await preview_broadcast(event, should_pin, delay_minutes=delay_min, audience=audience)
 
     # 4. Set Welcome Sequence Step
     elif step == "set_seq_step":
@@ -1757,22 +1937,6 @@ async def handle_admin_chat_state(event):
             return await reply_premium(event, 
                 "❌ Please upload a valid `.json` backup file:", buttons=CANCEL_BTN
             )
-        state.admin_chat_state.pop(admin_id, None)
-        path = await core.client.download_media(event.media)
-        try:
-            with open(path, "r") as f:
-                bdata = json.load(f)
-            extra_adm = restore_from_dict(bdata)
-            await reply_premium(event, 
-                f"✅ **Restore Complete!** Loaded `{len(state.tracked_users)}` peers and `{extra_adm}` sub-admins.",
-                buttons=[HOME_BACK_ROW],
-            )
-        except Exception as e:
-            await reply_premium(event, 
-                f"❌ **Restore Failed:** `{e}`", buttons=[HOME_BACK_ROW]
-            )
-        finally:
-            if os.path.exists(path):
-                os.remove(path)
+        await preview_restore_upload(event, event)
 
     raise events.StopPropagation

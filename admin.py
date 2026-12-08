@@ -6,13 +6,14 @@ import core
 import state
 import subscription
 from telethon import events
+from io import BytesIO
 import json
 import os
 import time
 from buttons import build_custom_buttons_payload, get_growth_metrics
 from db import VIP_TIERS, VIP_TIER_LABELS, _clean_button_media, build_backup_data, get_connection, normalise_user_tier, run_db, schedule_db, set_setting, user_tier_label
 from emojis import PREMIUM_EMOJI, edit_premium, ibtn, reply_premium, respond_premium
-from handlers import admin_only, build_admin_home_text, get_admin_group_keyboard, get_admin_keyboard
+from handlers import admin_only, build_admin_home_text, get_admin_inline_hub
 from tickets import build_tickets_payload
 from ui import CANCEL_BTN, HOME_BACK_ROW, admin_header, admin_section, get_uptime, make_bar, play_animation
 
@@ -255,24 +256,18 @@ def purge_blocked_users() -> int:
 @admin_only
 async def cleanup_btn(event):
     state.admin_chat_state.pop(event.sender_id, None)
-    clean_frames = [
-        ("🧹 `[VACUUM] Scanning database for dead/blocked accounts...`", 0.3),
-        ("🗑️ `[PURGE] Wiping unreachable peers & optimizing SQLite...`", 0.3),
-    ]
-    c_msg = await play_animation(event, clean_frames)
+    text, buttons = build_cleanup_confirmation()
+    await reply_premium(event, text, buttons=buttons)
 
-    removed = purge_blocked_users()
-    await edit_premium(c_msg, 
-        f"{admin_header('🧹 DATABASE OPTIMIZED', 'SQLITE VACUUM COMPLETE')}\n\n"
-        + admin_section(
-            "🗑 PURGE REPORT",
-            [
-                f"Purged Dead Peers — `{removed}`",
-                f"Active Clean Peers — `{len(state.tracked_users)}`",
-            ],
-        ),
-        buttons=[HOME_BACK_ROW],
+
+def build_cleanup_confirmation():
+    return (
+        f"**Remove blocked users?**\n\n"
+        f"Cleanup deletes {len(state.blocked_users):,} blocked user records.",
+        [[ibtn("Remove blocked users", data=b"adm_confirm_cleanup", style="danger", icon=PREMIUM_EMOJI["broom"])],
+         HOME_BACK_ROW],
     )
+
 
 
 
@@ -280,25 +275,17 @@ async def deliver_backup(admin_id: int) -> str:
     """Build backup.json and send it to the admin. Returns "sent"
     or an error line. Used by the Backup button and by the System
     group page — same file, same caption either way."""
-    data = await run_db(build_backup_data)
-    file = "backup.json"
-    with open(file, "w") as f:
-        json.dump(data, f)
     try:
+        data = await run_db(build_backup_data)
+        attachment = BytesIO(json.dumps(data).encode("utf-8"))
+        attachment.name = "backup.json"
         await core.client.send_file(
-            admin_id,
-            file,
-            caption=(
-                f"📁 **PROBOT-X MASTER BACKUP**\n"
-                f"Total Peers — `{len(state.tracked_users)}` · Uptime — `{get_uptime()}`"
-            ),
+            admin_id, attachment, caption=f"📁 **SIGMA BRO MASTER BACKUP** · {len(state.tracked_users)} users"
         )
         return "sent"
-    except Exception as e:
-        return f"❌ **Backup failed:** `{e}`"
-    finally:
-        if os.path.exists(file):
-            os.remove(file)
+    except Exception as exc:
+        return f"❌ **Backup failed:** `{exc}`"
+
 
 
 
@@ -316,7 +303,7 @@ async def backup_btn(event):
         await b_msg.delete()
     except Exception:
         pass
-    result = await deliver_backup(event.chat_id)
+    result = await deliver_backup(event.sender_id)
     if result != "sent":
         await reply_premium(event, result)
 
@@ -673,7 +660,7 @@ def build_restore_payload() -> tuple[str, list]:
             0,
             [
                 ibtn(
-                    "Instant Restore (auto_backup.json)", data=b"adm_res_auto", style="success",
+                    "Review auto backup", data=b"adm_res_auto", style="success",
                     icon=PREMIUM_EMOJI["refresh"],
                 )
             ],
@@ -989,8 +976,8 @@ async def tickets_btn(event):
 @admin_only
 async def content_group_btn(event):
     state.admin_chat_state.pop(event.sender_id, None)
-    text, _ = build_content_group_payload()
-    await reply_premium(event, text, buttons=get_admin_group_keyboard("content"))
+    text, buttons = build_content_group_payload()
+    await reply_premium(event, text, buttons=buttons)
 
 
 
@@ -998,8 +985,8 @@ async def content_group_btn(event):
 @admin_only
 async def users_group_btn(event):
     state.admin_chat_state.pop(event.sender_id, None)
-    text, _ = build_users_group_payload()
-    await reply_premium(event, text, buttons=get_admin_group_keyboard("users"))
+    text, buttons = build_users_group_payload()
+    await reply_premium(event, text, buttons=buttons)
 
 
 
@@ -1007,8 +994,8 @@ async def users_group_btn(event):
 @admin_only
 async def system_group_btn(event):
     state.admin_chat_state.pop(event.sender_id, None)
-    text, _ = build_system_group_payload()
-    await reply_premium(event, text, buttons=get_admin_group_keyboard("system"))
+    text, buttons = build_system_group_payload()
+    await reply_premium(event, text, buttons=buttons)
 
 
 
@@ -1040,5 +1027,5 @@ async def admin_back_btn(event):
     state.admin_chat_state.pop(event.sender_id, None)
     await reply_premium(event,
         build_admin_home_text(),
-        buttons=get_admin_keyboard(),
+        buttons=get_admin_inline_hub(),
     )

@@ -8,11 +8,9 @@ from telethon import events
 from telethon.errors import UserIsBlockedError
 from telethon.tl.types import InputPeerUser
 import asyncio
-import json
-import os
-from admin_router import execute_broadcast
+from admin_router import preview_broadcast, preview_restore_upload, cancel_broadcast
 from buttons import _apply_stored_button_entities, create_custom_button, delete_custom_button, get_button_messages, parse_createbutton_args, resolve_custom_button
-from db import get_connection, list_custom_buttons, restore_from_dict, save_message_step, save_user, schedule_db
+from db import get_connection, list_custom_buttons, save_message_step, save_user, schedule_db
 from emojis import _utf16_len, button_icon_from_entities, extract_message_entities, pipe_part_starts, prepare_button_text, render_premium, render_premium_with_name, reply_premium, respond_premium, send_premium, shift_entities
 from handlers import admin_only
 from tickets import build_tickets_payload
@@ -26,8 +24,10 @@ from tickets import build_tickets_payload
 @core.client.on(events.NewMessage(pattern=r"^/cancel$"))
 @admin_only
 async def cancel_state_cmd(event):
-    state.admin_chat_state.pop(event.sender_id, None)
-    await reply_premium(event, "🚫 `[Notice] Operation cancelled successfully.`")
+    if state.admin_chat_state.pop(event.sender_id, None) is not None:
+        return await reply_premium(event, "Draft cancelled.")
+    result = cancel_broadcast(event.sender_id)
+    await reply_premium(event, result or "No pending operation.")
 
 
 
@@ -98,21 +98,17 @@ async def send_dm_manual(event):
 
 
 
-@core.client.on(events.NewMessage(pattern=r"^/broadcast(_pin)?(?:\s+(.+))?"))
+@core.client.on(events.NewMessage(pattern=r"^/broadcast(_pin)?(?:\s+([\s\S]+))?$"))
 @admin_only
 async def broadcast_slash(event):
     should_pin = bool(event.pattern_match.group(1))
-    text = (
-        event.raw_text.replace("/broadcast_pin", "", 1)
-        .replace("/broadcast", "", 1)
-        .strip()
-    )
+    text = (event.pattern_match.group(2) or "").strip()
     if not text and not event.is_reply:
         return await reply_premium(event, 
             "❌ Message text dein ya kisi message par reply karein."
         )
     reply_msg = await event.get_reply_message() if event.is_reply else None
-    await execute_broadcast(
+    await preview_broadcast(
         event,
         should_pin,
         manual_text=text if not reply_msg else None,
@@ -468,24 +464,12 @@ async def del_button_slash(event):
 
 
 
-@core.client.on(events.NewMessage(pattern=r"^/restore"))
+@core.client.on(events.NewMessage(pattern=r"^/restore$"))
 @admin_only
 async def restore_slash(event):
     if not event.is_reply:
         return await reply_premium(event, "❌ Please reply to a `.json` backup file.")
     rep = await event.get_reply_message()
-    if not rep.file or not (rep.file.name or "").endswith(".json"):
+    if not rep or not rep.file or not (rep.file.name or "").endswith(".json"):
         return await reply_premium(event, "❌ Invalid file format.")
-    path = await core.client.download_media(rep.media)
-    try:
-        with open(path, "r") as f:
-            data = json.load(f)
-        extra_adm = restore_from_dict(data)
-        await reply_premium(event, 
-            f"✅ **Restore Successful:** Loaded `{len(state.tracked_users)}` users and `{extra_adm}` extra admins."
-        )
-    except Exception as e:
-        await reply_premium(event, f"❌ Restore failed: {e}")
-    finally:
-        if os.path.exists(path):
-            os.remove(path)
+    await preview_restore_upload(event, rep)
